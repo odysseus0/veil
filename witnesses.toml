@@ -1,16 +1,17 @@
 [witnesses.direct_field_read]
-claim = "FieldRepresentation.FinmapLike.get specialization + @[inline] instFieldRepresentation eliminates closure dispatch from Veil_anyLT_go invariant field reads"
-section = "Trial 2"
+claim = "@[macro_inline] instFieldRepresentation + FinmapLike.get specialization eliminates ALL closure dispatch and instFieldRepresentation calls from invariant field reads (direct lean_array_fget_borrowed)"
+section = "Trial 2 / Trial 7"
 command = ["cat", ".lake/build/ir/Benchmarks/PerfBench.c"]
 sources = ["Veil/Frontend/DSL/State/Concrete.lean", "Veil/Frontend/DSL/Module/Util/StateTheory.lean"]
-select = ["^LEAN_EXPORT uint8_t lp_veil_Veil_anyLT_go___at___00main_spec__4___redArg\\(.*\\)\\{$"]
+select = ["^LEAN_EXPORT uint8_t lp_veil_Veil_anyLT_go___at___00main_spec__0___redArg\\(.*\\)\\{$"]
 end = "^}"
 check = """
-CHECK: LEAN_EXPORT uint8_t lp_veil_Veil_anyLT_go___at___00main_spec__4___redArg(
+CHECK: LEAN_EXPORT uint8_t lp_veil_Veil_anyLT_go___at___00main_spec__0___redArg(
 CHECK-NOT: lean_apply_
 CHECK-NOT: IteratedArrow_curry
 CHECK-NOT: Function_comp
-CHECK: instFieldRepresentation
+CHECK-NOT: instFieldRepresentation
+CHECK: lean_array_fget_borrowed
 """
 
 [witnesses.array_fqueue_enqueue]
@@ -41,16 +42,17 @@ CHECK: lean_array_fget_borrowed
 """
 
 [witnesses.direct_transition_update]
-claim = "@[always_inline] instFieldRepresentation + FinmapLike.get/setSingle' compiles transition field reads and updates directly to lean_array_fget_borrowed and lean_array_fset"
-section = "Trial 6"
+claim = "@[macro_inline] instFieldRepresentation + @[always_inline] FinmapLike.get/setSingle' compiles transition field reads and updates directly to lean_array_fget_borrowed and lean_array_fset"
+section = "Trial 6 / Trial 7"
 command = ["cat", ".lake/build/ir/Benchmarks/PerfBench.c"]
 sources = ["Veil/Frontend/DSL/State/Concrete.lean", "Veil/Frontend/DSL/Module/Util/StateTheory.lean"]
-select = ["^LEAN_EXPORT lean_object\\* lp_veil_TwoPhaseCommit_RMPrepare_ext_fold___at___00main_spec__10___redArg\\(.*\\)\\{$"]
+select = ["^LEAN_EXPORT lean_object\\* lp_veil_TwoPhaseCommit_RMPrepare_ext_fold___at___00main_spec__8___redArg\\(.*\\)\\{$"]
 end = "^}"
 check = """
-CHECK: LEAN_EXPORT lean_object* lp_veil_TwoPhaseCommit_RMPrepare_ext_fold___at___00main_spec__10___redArg(
+CHECK: LEAN_EXPORT lean_object* lp_veil_TwoPhaseCommit_RMPrepare_ext_fold___at___00main_spec__8___redArg(
 CHECK: lean_array_fget_borrowed
 CHECK: lean_array_fset
 CHECK-NOT: FieldRepresentation_FinmapLike_setSingle
 CHECK-NOT: IteratedProd_foldMap
+CHECK-NOT: instFieldRepresentation
 """
