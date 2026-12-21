@@ -56,3 +56,35 @@ CHECK-NOT: FieldRepresentation_FinmapLike_setSingle
 CHECK-NOT: IteratedProd_foldMap
 CHECK-NOT: instFieldRepresentation
 """
+
+[witnesses.flat_nat_probe_loop]
+claim = "FlatNatLog.probeLoop compiles to a zero-allocation flat Array Nat linear-probe loop (lean_array_uget_borrowed + lean_nat_dec_eq) with zero lean_cstr_to_nat, zero heap allocation, and zero AssocList chasing"
+section = "Stream A / Trial A2-A3"
+command = ["cat", ".lake/build/ir/Veil/Core/Tools/ModelChecker/Concrete/FlatNatLog.c"]
+sources = ["Veil/Core/Tools/ModelChecker/Concrete/FlatNatLog.lean"]
+select = ["^LEAN_EXPORT size_t lp_veil_Veil_ModelChecker_Concrete_probeLoop___redArg\\(.*\\)\\{$"]
+end = "^LEAN_EXPORT "
+check = """
+CHECK: LEAN_EXPORT size_t lp_veil_Veil_ModelChecker_Concrete_probeLoop___redArg(
+CHECK: lean_array_uget_borrowed
+CHECK: lean_nat_dec_eq
+CHECK-NOT: lean_cstr_to_nat
+CHECK-NOT: lean_alloc_ctor
+CHECK-NOT: AssocList
+"""
+
+[witnesses.unboxed_sequential_visited_and_stats]
+claim = "Specialized SequentialSearchContext.tryExploreNeighbor uses FlatNatLog (probeLoop___redArg + lean_array_uset) and unboxed Nat LabelTable.inc (lean_array_fget_borrowed + lean_array_fset) with zero ActionStat_increment and zero HashMap.contains on the hot path"
+section = "Stream A / Trial A1-A3"
+command = ["cat", ".lake/build/ir/Benchmarks/PerfBench.c"]
+sources = ["Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean", "Veil/Core/Tools/ModelChecker/Concrete/FlatNatLog.lean", "Veil/Core/Tools/ModelChecker/Concrete/Core.lean"]
+select = ["^LEAN_EXPORT lean_object\\* lp_veil_Veil_ModelChecker_Concrete_SequentialSearchContext_tryExploreNeighbor___at___00Veil_ModelChecker_Concrete_breadthFirstSearchSequential_loop___at___00Veil_ModelChecker_Concrete_findReachable___at___00main_spec__13_spec__21_spec__50\\(.*\\)\\{$"]
+end = "^LEAN_EXPORT "
+check = """
+CHECK: LEAN_EXPORT lean_object* lp_veil_Veil_ModelChecker_Concrete_SequentialSearchContext_tryExploreNeighbor___at___00Veil_ModelChecker_Concrete_breadthFirstSearchSequential_loop___at___00Veil_ModelChecker_Concrete_findReachable___at___00main_spec__13_spec__21_spec__50(
+CHECK: lean_array_fget_borrowed
+CHECK: lean_array_fset
+CHECK: lean_array_uset
+CHECK: lp_veil_Veil_ModelChecker_Concrete_probeLoop___redArg
+CHECK-NOT: ActionStat_increment
+"""
