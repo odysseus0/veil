@@ -239,6 +239,32 @@ def checkViolationsAndMaybeTerminate
     | .cancelled => none  -- Cancellation is handled externally via cancel token, not through early termination conditions
   (newViolations, earlyTermination)
 
+omit fp in
+theorem checkViolationsAndMaybeTerminate_no_violation
+    (completedDepth : Nat)
+    (h_safe : (violatedInvariantNames params th curr).isEmpty = true)
+    (h_depth : (params.earlyTerminationConditions.any fun
+      | .reachedDepthBound bound => completedDepth >= bound
+      | _ => false) = false) :
+    checkViolationsAndMaybeTerminate params th fpSt curr completedDepth true
+      ([] : List (FailedTransition κ Int σ)) = ([], none) := by
+  unfold checkViolationsAndMaybeTerminate
+  simp only [h_safe, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.false_and,
+    List.map_nil, List.append_nil, List.head?_nil, Option.map_none]
+  refine Prod.ext rfl ?_
+  rw [List.findSome?_eq_none_iff]
+  intro c hc
+  cases c with
+  | foundViolatingState => rfl
+  | deadlockOccurred => rfl
+  | assertionFailed => rfl
+  | cancelled => rfl
+  | reachedDepthBound bound =>
+    have hnot : ¬ (completedDepth ≥ bound) := by
+      have h' := List.any_eq_false.mp h_depth (.reachedDepthBound bound) hc
+      simpa using h'
+    simp [hnot]
+
 /-- Process the current state, queuing its successors. `trs` is `sys.tr th curr`. -/
 -- @[inline, specialize]
 def BaseSearchContext.processState

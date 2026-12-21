@@ -287,6 +287,58 @@ def restrictSystemByStateConstraints {ρ σ κ : Type} {th₀ : ρ}
         failures := ts.failures.filter fun f => params.satisfiesConstraints th f.state }
   }
 
+private theorem foldlIdx_filter_succ {κ σ α : Type} (p : σ → Bool)
+    (onSuccess : Nat → α → κ → σ → α) (l : List (κ × σ)) (start i : Nat) (init : α) :
+    l.foldlIdx (fun _ (c, a) (lbl, s') =>
+      if p s' then (c + 1, onSuccess c a lbl s') else (c, a)) (i, init) start =
+      (i + (l.filter fun (_, s') => p s').length,
+       (l.filter fun (_, s') => p s').foldlIdx (fun j a (lbl, s') => onSuccess j a lbl s') init i) := by
+  induction l generalizing start i init with
+  | nil => simp
+  | cons hd tl ih =>
+    rcases hd with ⟨lbl, s'⟩
+    simp only [List.foldlIdx_cons, List.filter_cons]
+    cases h : p s'
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      exact ih (start + 1) i init
+    · simp only [↓reduceIte, List.length_cons, List.foldlIdx_cons]
+      rw [ih (start + 1) (i + 1) (onSuccess i init lbl s')]
+      exact Prod.ext (Nat.succ_add i _) rfl
+
+private theorem foldl_filter_fail {κ σ β : Type} (p : σ → Bool)
+    (onFailure : β → FailedTransition κ Int σ → β) (l : List (FailedTransition κ Int σ)) (init : β) :
+    l.foldl (fun b f => if p f.state then onFailure b f else b) init =
+      (l.filter fun f => p f.state).foldl onFailure init := by
+  induction l generalizing init with
+  | nil => rfl
+  | cons f fs ih =>
+    simp only [List.foldl_cons, List.filter_cons]
+    cases p f.state <;> simp [ih]
+
+/-- Restrict a streaming `TransitionFolder` by state constraints, preserving exact equivalence to
+`restrictSystemByStateConstraints` without allocating filtered transition lists. -/
+@[inline]
+def restrictTransitionFolderByStateConstraints {ρ σ κ : Type} {th₀ : ρ}
+    {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th₀}
+    (folder : TransitionFolder sys) (params : SearchParameters ρ σ) (th : ρ) :
+    TransitionFolder (restrictSystemByStateConstraints sys params th) :=
+  if h : params.stateConstraints.isEmpty then
+    cast (by simp [restrictSystemByStateConstraints, h]) folder
+  else
+    { foldTr := fun th' st initS onSuccess initF onFailure =>
+        let (_, (cnt, accS), accF) := folder.foldTr th' st
+          (0, initS)
+          (fun _ (i, a) lbl s' =>
+            if params.satisfiesConstraints th s' then (i + 1, onSuccess i a lbl s') else (i, a))
+          initF
+          (fun b f => if params.satisfiesConstraints th f.state then onFailure b f else b)
+        (cnt, accS, accF)
+      foldTr_eq := by
+        intro α β th' st initS onSuccess initF onFailure
+        simp only [restrictSystemByStateConstraints, h, folder.foldTr_eq]
+        rw [foldlIdx_filter_succ, foldl_filter_fail]
+        simp }
+
 /-- `src` restricted as `restrictSystemByStateConstraints` restricts the system whose picks it
 gives, so that its initial states and transitions stay in the positions of the restricted system's. -/
 @[inline]

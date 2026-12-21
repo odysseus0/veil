@@ -1,6 +1,7 @@
 module
 
 public import Veil.Core.Tools.ModelChecker.ExecutionOutcome
+public import Batteries.Data.List.Basic
 
 @[expose] public section
 
@@ -153,5 +154,91 @@ theorem reachable_equiv_relational
       exact reachable.step s s' ih hnext
 
 end EnumerableTransitionSystem
+
+private theorem foldlIdx_const_idx {α β : Type} (f : α → β → α) (l : List β) (init : α) (start : Nat) :
+    l.foldlIdx (fun _ a b => f a b) init start = l.foldl f init := by
+  induction l generalizing init start with
+  | nil => rfl
+  | cons x xs ih => exact ih (f init x) (start + 1)
+
+/-- A streaming transition consumer for an `EnumerableTransitionSystem` whose outcomes are
+`Transitions l ε σ`. Calling `foldTr` streams each successful transition `(idx, label, postState)`
+and each assertion failure directly into accumulators without allocating intermediate
+`Transitions` lists (`List (l × σ)`), certified equivalent to `sys.tr` by `foldTr_eq`. -/
+structure TransitionFolder {ρ σ ε l : Type} {th₀ : ρ}
+    (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) ε l (Transitions l ε σ) th₀) where
+  /-- Fold over all transitions from `(th, st)`, invoking `onSuccess` with the 0-based success
+  index, label, and post-state in `(sys.tr th st).successes` order, and `onFailure` on each
+  assertion failure in `(sys.tr th st).failures` order. Returns `(numSuccesses, accS, accF)`. -/
+  foldTr : {α β : Type} → (th : ρ) → (st : σ) →
+    (initS : α) → (onSuccess : Nat → α → l → σ → α) →
+    (initF : β) → (onFailure : β → FailedTransition l ε σ → β) →
+    Nat × α × β
+  /-- Exact equivalence between streaming `foldTr` and folding over `sys.tr`. -/
+  foldTr_eq : ∀ {α β : Type} (th : ρ) (st : σ)
+    (initS : α) (onSuccess : Nat → α → l → σ → α)
+    (initF : β) (onFailure : β → FailedTransition l ε σ → β),
+    foldTr th st initS onSuccess initF onFailure =
+      ((sys.tr th st).successes.length,
+       (sys.tr th st).successes.foldlIdx (fun i a (lbl, s') => onSuccess i a lbl s') initS,
+       (sys.tr th st).failures.foldl onFailure initF)
+
+namespace TransitionFolder
+
+/-- Default streaming folder that delegates to `sys.tr`, used when no specialized streaming
+folder is provided. -/
+@[inline]
+def ofTr {ρ σ ε l : Type} {th₀ : ρ}
+    (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) ε l (Transitions l ε σ) th₀) :
+    TransitionFolder sys where
+  foldTr th st initS onSuccess initF onFailure :=
+    let ts := sys.tr th st
+    (ts.successes.length,
+     ts.successes.foldlIdx (fun i a (lbl, s') => onSuccess i a lbl s') initS,
+     ts.failures.foldl onFailure initF)
+  foldTr_eq _ _ _ _ _ _ := rfl
+
+/-- Stream only the successful `(label, postState)` transitions from `(th, st)` without
+allocating intermediate lists. -/
+@[inline]
+def foldSucc {ρ σ ε l α : Type} {th₀ : ρ}
+    {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) ε l (Transitions l ε σ) th₀}
+    (folder : TransitionFolder sys) (th : ρ) (st : σ) (init : α) (f : α → l → σ → α) : α :=
+  (folder.foldTr th st init (fun _ a lbl s' => f a lbl s') () (fun _ _ => ())).2.1
+
+theorem foldSucc_eq {ρ σ ε l α : Type} {th₀ : ρ}
+    {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) ε l (Transitions l ε σ) th₀}
+    (folder : TransitionFolder sys) (th : ρ) (st : σ) (init : α) (f : α → l → σ → α) :
+    folder.foldSucc th st init f =
+      (sys.tr th st).successes.foldl (fun a (lbl, s') => f a lbl s') init := by
+  simp only [foldSucc, folder.foldTr_eq]
+  exact foldlIdx_const_idx (fun a (lbl, s') => f a lbl s') (sys.tr th st).successes init 0
+
+/-- Lightweight view of successful transitions from `(th, st)` enabling `for (lbl, st') in ... do`
+iteration in `Id`, backed directly by `foldSucc`. -/
+structure Successors {ρ σ ε l : Type} {th₀ : ρ}
+    {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) ε l (Transitions l ε σ) th₀}
+    (folder : TransitionFolder sys) (th : ρ) (st : σ) where
+
+/-- Create a `ForIn`-iterable streaming view of the successful transitions from `(th, st)`. -/
+@[inline]
+def successors {ρ σ ε l : Type} {th₀ : ρ}
+    {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) ε l (Transitions l ε σ) th₀}
+    (folder : TransitionFolder sys) (th : ρ) (st : σ) :
+    Successors folder th st := ⟨⟩
+
+instance {ρ σ ε l : Type} {th₀ : ρ}
+    {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) ε l (Transitions l ε σ) th₀}
+    {folder : TransitionFolder sys} {th : ρ} {st : σ} :
+    ForIn Id (Successors folder th st) (l × σ) where
+  forIn _ init f :=
+    match folder.foldSucc th st (ForInStep.yield init) fun step lbl s' =>
+      match step with
+      | .done b => .done b
+      | .yield b => f (lbl, s') b
+    with
+    | .done b | .yield b => b
+
+end TransitionFolder
 
 end Veil

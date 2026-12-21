@@ -217,6 +217,40 @@ example (x : Wide (Fin 3)) :
       (FinEncodable.ofEquiv (veil_proxy_equiv% Wide (Fin 3)).symm).equiv x := by
   cases x <;> veil_kernel_rfl
 
+-- Nullary-constructor enums use an O(1) match encoder and balanced-tree tag decoder
+-- with a 0-axiom kernel-proved round-trip (no `List.idxOf` over `Enumeration.allValues`).
+inductive SingleEnum where
+  | only
+deriving FinEncodable, DecidableEq
+
+#guard FinEncodable.card SingleEnum == 1
+#guard (FinEncodable.equiv SingleEnum.only).val == 0
+#guard FinEncodable.equiv.symm (α := SingleEnum) ⟨0, by decide⟩ == .only
+
+inductive TrafficLight where
+  | red | yellow | green | flashing
+deriving FinEncodable
+
+#guard FinEncodable.card TrafficLight == 4
+#guard (FinEncodable.equiv TrafficLight.red).val == 0
+#guard (FinEncodable.equiv TrafficLight.yellow).val == 1
+#guard (FinEncodable.equiv TrafficLight.green).val == 2
+#guard (FinEncodable.equiv TrafficLight.flashing).val == 3
+
+example (x : TrafficLight) :
+    (FinEncodable.equiv x).val = match x with
+      | .red => 0 | .yellow => 1 | .green => 2 | .flashing => 3 := by
+  cases x <;> rfl
+
+#eval do
+  let enc := FinEncodable.equiv (α := TrafficLight)
+  for i in List.finRange 4 do
+    assert! enc (enc.symm i) == i
+
+/-- info: '_private.VeilTest.Deriving.FinEncodable.0.VeilTest.Deriving.FinEncodable.instFinEncodableTrafficLight' does not depend on any axioms -/
+#guard_msgs in
+#print axioms instFinEncodableTrafficLight
+
 -- Unsupported type shapes retain the proxy machinery's clear diagnostics.
 /-- error: proxy equivalence: recursive inductive types are not supported (and are usually infinite) -/
 #guard_msgs in

@@ -800,9 +800,25 @@ def FinEncodable.ofEnumeration [Enumeration α] [DecidableEq α] : FinEncodable 
 instance (priority := low) [Enumeration α] [DecidableEq α] : FinEncodable α :=
   FinEncodable.ofEnumeration
 
+/-- Binary range split for kernel-checked `O(log n)`-depth proofs over `Fin n`. -/
+theorem FinEncodable.fin_range_split {n : Nat} {P : Fin n → Prop} (lo mid hi : Nat)
+    (hL : ∀ i : Fin n, lo ≤ i.val → i.val < mid → P i)
+    (hR : ∀ i : Fin n, mid ≤ i.val → i.val < hi → P i) :
+    ∀ i : Fin n, lo ≤ i.val → i.val < hi → P i :=
+  fun i h1 h2 => if h : i.val < mid then hL i h1 h else hR i (Nat.le_of_not_lt h) h2
+
+/-- Base case for `FinEncodable.fin_range_split` at a single index `k < n`. -/
+theorem FinEncodable.fin_range_leaf {n : Nat} {P : Fin n → Prop} (k : Nat) (hk : k < n)
+    (h : P ⟨k, hk⟩) :
+    ∀ i : Fin n, k ≤ i.val → i.val < k + 1 → P i := by
+  intro ⟨v, hv⟩ h1 h2
+  have : v = k := Nat.le_antisymm (Nat.le_of_lt_succ h2) h1
+  subst this; exact h
+
 meta section FinEncodableDerivingHandler
 
 open Lean Meta Elab Term Command Deriving
+open Lean.Parser.Term (matchAltExpr matchAlt)
 
 theorem enumList_getElem?_ctorIdx_eq_implies_ctorIdx_lt {α : Type u} {l : List α}
   {f : α → Nat} (h : ∀ a : α, l[f a]? = some a) : ∀ a : α, f a < l.length := by grind
@@ -825,28 +841,104 @@ are rejected by the proxy machinery. -/
   elabVeilCommand cmd
   return true
 
+/-- Whether `declName` is a non-recursive, unindexed, parameter-free inductive whose constructors
+all take zero fields (including 0- and 1-constructor enums). -/
+@[no_expose] private def isNullaryEnumInductive (declName : Name) : CoreM Bool := do
+  let env ← getEnv
+  if isStructure env declName then return false
+  let indVal ← getConstInfoInduct declName
+  if indVal.isRec || indVal.numParams != 0 || indVal.numIndices != 0 then return false
+  indVal.ctors.allM fun ctorName => do
+    return (← getConstInfoCtor ctorName).numFields == 0
+
+/-- Build a balanced binary search tree decoding `u` in `[lo, hi)` to the corresponding constructor. -/
+@[no_expose] private partial def mkEnumDecodeTree (ctors : Array Name) (u : Ident)
+    (lo hi : Nat) : TermElabM Term := do
+  if lo + 1 >= hi then
+    return mkCIdent ctors[lo]!
+  let mid := (lo + hi) / 2
+  let lhs ← mkEnumDecodeTree ctors u lo mid
+  let rhs ← mkEnumDecodeTree ctors u mid hi
+  `(if $u < $(Syntax.mkNumLit (toString mid)) then $lhs else $rhs)
+
+/-- Build the matching `O(log n)`-depth proof tree that `P i` holds for every `i` in `[lo, hi)`. -/
+@[no_expose] private partial def mkEnumRightInvProofTree (n : Nat) (lo hi : Nat)
+    (rootP? : Option Term := none) : TermElabM Term := do
+  if lo + 1 >= hi then
+    let kLit := Syntax.mkNumLit (toString lo)
+    match rootP? with
+    | some P => `(@$(mkCIdent ``FinEncodable.fin_range_leaf) $(Syntax.mkNumLit (toString n)) $P $kLit ($(mkCIdent ``of_decide_eq_true) $(mkCIdent ``rfl)) $(mkCIdent ``rfl))
+    | none => `($(mkCIdent ``FinEncodable.fin_range_leaf) $kLit ($(mkCIdent ``of_decide_eq_true) $(mkCIdent ``rfl)) $(mkCIdent ``rfl))
+  else
+    let mid := (lo + hi) / 2
+    let hL ← mkEnumRightInvProofTree n lo mid none
+    let hR ← mkEnumRightInvProofTree n mid hi none
+    let loLit := Syntax.mkNumLit (toString lo)
+    let midLit := Syntax.mkNumLit (toString mid)
+    let hiLit := Syntax.mkNumLit (toString hi)
+    match rootP? with
+    | some P => `(@$(mkCIdent ``FinEncodable.fin_range_split) $(Syntax.mkNumLit (toString n)) $P $loLit $midLit $hiLit $hL $hR)
+    | none => `($(mkCIdent ``FinEncodable.fin_range_split) $loLit $midLit $hiLit $hL $hR)
+
 @[no_expose] def mkFinEncodableInstCmd (declName : Name) : CommandElabM Bool := do
-  if ← isEnumType declName then
-    -- Generate the constructor list and its lookup/uniqueness proofs.
-    let ctorIdxName := declName.mkStr "ctorIdx"
-    let enumListName := generatedName `Enumeration declName `enumList
-    unless (← getEnv).contains enumListName do
-      Veil.Deriving.mkEnumList declName
-    let ctorThmName := generatedName `Enumeration declName `enumList_getElem?_ctorIdx_eq
-    let x ← liftCoreM <| mkIdent <$> mkFreshUserName `x
-    -- CHECK Will this proof result in huge proof object?
-    let cmd ← `(command|
-      instance : $(mkIdent ``FinEncodable) $(mkIdent declName) where
-        $(mkIdent `card):ident := $(mkIdent ``List.length) $(mkIdent enumListName)
-        $(mkIdent `equiv):ident :=
-          { $(mkIdent `toFun):ident := fun $x:ident => ⟨$(mkIdent ctorIdxName) $x, $(mkIdent ``enumList_getElem?_ctorIdx_eq_implies_ctorIdx_lt) $(mkIdent ctorThmName) $x⟩
-            $(mkIdent `invFun):ident := fun $x:ident => $(mkIdent enumListName)[$x]
-            $(mkIdent `left_inv):ident := by
-              whnf ; intros ; simp only [$(mkIdent ``Fin.getElem_fin):ident]
-              try (rw [$(mkIdent ``List.getElem_eq_iff):ident] ; apply $(mkIdent ctorThmName))
-            $(mkIdent `right_inv):ident := by
-              whnf ; simp only [$(mkIdent ``Fin.getElem_fin):ident] ; unfold $(mkIdent enumListName) ; dsimp ; decide
-          })
+  if ← liftCoreM (isNullaryEnumInductive declName) then
+    let indVal ← getConstInfoInduct declName
+    let ctors := indVal.ctors.toArray
+    let n := ctors.size
+    let cmd ← liftTermElabM do
+      let x ← mkIdent <$> mkFreshUserName `x
+      let i ← mkIdent <$> mkFreshUserName `i
+      let u ← mkIdent <$> mkFreshUserName `u
+      let ty := mkCIdent declName
+      if n == 0 then
+        `(command|
+          @[inline, instance_reducible]
+          instance : $(mkIdent ``FinEncodable) $ty where
+            $(mkIdent `card):ident := 0
+            $(mkIdent `equiv):ident :=
+              { $(mkIdent `toFun):ident := fun $x:ident => nomatch $x
+                $(mkIdent `invFun):ident := $(mkCIdent ``Fin.elim0)
+                $(mkIdent `left_inv):ident := fun $x:ident => nomatch $x
+                $(mkIdent `right_inv):ident := fun $i:ident => $(mkCIdent ``Fin.elim0) $i })
+      else if n == 1 then
+        let c0 := mkCIdent ctors[0]!
+        `(command|
+          @[inline, instance_reducible]
+          instance : $(mkIdent ``FinEncodable) $ty where
+            $(mkIdent `card):ident := 1
+            $(mkIdent `equiv):ident :=
+              { $(mkIdent `toFun):ident := fun $x:ident => match $x:ident with | $c0 => ⟨0, $(mkCIdent ``Nat.zero_lt_one)⟩
+                $(mkIdent `invFun):ident := fun _ => $c0
+                $(mkIdent `left_inv):ident := fun $x:ident => by cases $x:ident; rfl
+                $(mkIdent `right_inv):ident := fun $i:ident => match $i:ident with | ⟨0, _⟩ => rfl })
+      else
+        let nLit := Syntax.mkNumLit (toString n)
+        let encAlts : Array (TSyntax ``matchAlt) ← ctors.mapIdxM fun idx ctorName => do
+          let idxLit := Syntax.mkNumLit (toString idx)
+          let arm ← `(matchAltExpr| | $(mkCIdent ctorName) => ⟨$idxLit, $(mkCIdent ``of_decide_eq_true) $(mkCIdent ``rfl)⟩)
+          pure ⟨arm.raw⟩
+        let toFunTerm ← `(fun ($x : $ty) => match $x:ident with $encAlts:matchAlt*)
+        let tagExpr ←
+          if n ≤ 256 then `($i.$(mkIdent `val).$(mkIdent `toUInt8))
+          else if n ≤ 65536 then `($i.$(mkIdent `val).$(mkIdent `toUInt16))
+          else `($i.$(mkIdent `val))
+        let decTree ← mkEnumDecodeTree ctors u 0 n
+        let invFunTerm ← `(fun ($i : $(mkCIdent ``Fin) $nLit) => let $u := $tagExpr; $decTree)
+        let encIdent ← mkIdent <$> mkFreshUserName `toFun
+        let decIdent ← mkIdent <$> mkFreshUserName `invFun
+        let predTerm ← `(fun ($i : $(mkCIdent ``Fin) $nLit) => $encIdent ($decIdent $i) = $i)
+        let rightProofTree ← mkEnumRightInvProofTree n 0 n (some predTerm)
+        `(command|
+          @[inline, instance_reducible]
+          instance : $(mkIdent ``FinEncodable) $ty where
+            $(mkIdent `card):ident := $nLit
+            $(mkIdent `equiv):ident :=
+              let $encIdent : $ty → $(mkCIdent ``Fin) $nLit := $toFunTerm
+              let $decIdent : $(mkCIdent ``Fin) $nLit → $ty := $invFunTerm
+              { $(mkIdent `toFun):ident := $encIdent
+                $(mkIdent `invFun):ident := $decIdent
+                $(mkIdent `left_inv):ident := fun $x:ident => by cases $x:ident <;> rfl
+                $(mkIdent `right_inv):ident := fun $i:ident => ($rightProofTree) $i ($(mkCIdent ``Nat.zero_le) _) $i.$(mkIdent `isLt) })
     elabVeilCommand cmd
     return true
   mkFinEncodableInstCmdGeneralCase declName

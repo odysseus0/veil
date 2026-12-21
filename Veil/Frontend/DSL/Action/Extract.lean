@@ -3,6 +3,7 @@ module
 public meta import Veil.Frontend.DSL.Module.Util
 public meta import Veil.Frontend.DSL.Module.Names
 public import Veil.Core.Tools.ModelChecker.ExecutionOutcome
+public import Veil.Core.Tools.ModelChecker.TransitionSystem
 public import Veil.Frontend.DSL.Action.Semantics.WP
 
 public import Veil.Frontend.DSL.State.Types
@@ -391,12 +392,77 @@ def specializeAndExtractActions (mod : Module) (extractedActions : Array Special
   let finalBody ← do
     let multiExecType ← `(term| $(mkIdent ``VeilMultiExecM) ($κ) Int $environmentTheory $environmentState $(mkIdent ``Unit))
     -- Need this annotation to avoid the `failed to elaborate eliminator, expected type is not available` error
-    `(fun ($lIdent : $labelT) => (($lIdent.$(mkIdent `casesOn) $alts*) : $multiExecType))
+    `(fun ($lIdent : @& $labelT) => (($lIdent.$(mkIdent `casesOn) $alts*) : $multiExecType))
   let actionNames := Std.HashSet.ofArray $ mod.actions.map (·.name)
   let (baseParams, extraParams) ← mod.mkDerivedDefinitionsParamsMapFn (pure ·) (.derivedDefinition .actionLike actionNames)
   let defBody ← buildingTermWithDefaultχSpecialized baseParams extraParams injectedBinders finalBody mod
   let extractedName := toExtractedName assembledNextActName
   elabVeilCommand <| ←  `(command| def $(mkIdent extractedName):ident := $(defBody.body):term)
+
+/-- Generate a per-action streaming fold definition (`<act>.ext.fold`) that wraps
+`delta% <act>.ext.extracted` directly inside `@[always_inline] foldMultiExec`.
+Each action is compiled independently (keeping LCNF compilation linear in the number of
+actions), while LCNF deforests the 4 intermediate `VeilMultiExecM` wrapper allocations
+(`List.cons`, `Prod`, `DivM.res`, `Prod`) on deterministic transitions. -/
+def specializeAndExtractExternalActionFolds (mod : Module) (extractedActions : Array SpecializedTerm) :
+    CommandElabM (Array SpecializedTerm) := do
+  let labelT ← mod.labelTypeStx
+  (mod.actions.zip extractedActions).mapM fun (a, extracted) => do
+    let pi := a.info
+    let extName := toExtName pi.name
+    let extExtractedName := toExtractedName extName
+    let extFoldName := toFoldName extName
+    let (baseParams, extraParams, actualParams) ← mod.declarationSplitParams pi.name (.procedure pi)
+    let call ← extracted.callSyntax (mkIdent extExtractedName)
+    let αIdent := mkVeilImplementationDetailIdent `α
+    let βIdent := mkVeilImplementationDetailIdent `β
+    let rdIdent := mkVeilImplementationDetailIdent `rd
+    let stIdent := mkVeilImplementationDetailIdent `st
+    let lIdent := mkVeilImplementationDetailIdent `l
+    let accIdent := mkVeilImplementationDetailIdent `acc
+    let onSIdent := mkVeilImplementationDetailIdent `onS
+    let onFIdent := mkVeilImplementationDetailIdent `onF
+    let foldBody ← `(fun {$αIdent $βIdent : Type}
+      ($rdIdent : @& $environmentTheory) ($stIdent : @& $environmentState)
+      ($lIdent : @& $labelT) ($accIdent : $(mkIdent `Veil.Extract.FoldAcc) $αIdent $βIdent)
+      ($onSIdent : @& ($(mkIdent ``Nat) → $αIdent → $labelT → $environmentState → $αIdent))
+      ($onFIdent : @& ($βIdent → $(mkIdent ``Veil.FailedTransition) $labelT $(mkIdent ``Int) $environmentState → $βIdent)) =>
+      $(mkIdent `Veil.Extract.foldMultiExec) (delta% ($call $rdIdent $stIdent)) $lIdent $accIdent $onSIdent $onFIdent)
+    let defBody ← buildingTermWithDefaultχSpecialized baseParams (extraParams ++ actualParams) injectedBinders foldBody mod
+    elabVeilCommand <| ← `(command| @[specialize] def $(mkIdent extFoldName):ident := $(defBody.body):term)
+    return defBody
+
+/-- Assemble `NextAct.fold` dispatching a borrowed `Label` to each per-action `.ext.fold`. -/
+def specializeAndExtractActionFolds (mod : Module) (foldedActions : Array SpecializedTerm) : CommandElabM Unit := do
+  let lIdent := mkVeilImplementationDetailIdent `l
+  let αIdent := mkVeilImplementationDetailIdent `α
+  let βIdent := mkVeilImplementationDetailIdent `β
+  let rdIdent := mkVeilImplementationDetailIdent `rd
+  let stIdent := mkVeilImplementationDetailIdent `st
+  let accIdent := mkVeilImplementationDetailIdent `acc
+  let onSIdent := mkVeilImplementationDetailIdent `onS
+  let onFIdent := mkVeilImplementationDetailIdent `onF
+  let labelT ← mod.labelTypeStx
+  let alts ← (mod.actions.zip foldedActions).mapM fun (a, folded) => do
+    let pi := a.info
+    let (_, actualParams) ← mod.declarationAllParams pi.name (.procedure pi)
+    let call ← folded.callSyntax (mkIdent (toFoldName (toExtName pi.name)))
+    let args ← actualParams.mapM (·.arg)
+    let body ← `($call $rdIdent $stIdent $lIdent $accIdent $onSIdent $onFIdent)
+    mkFunSyntax args body
+  let finalBody ← do
+    let resTy ← `(term| $(mkIdent `Veil.Extract.FoldAcc) $αIdent $βIdent)
+    `(fun {$αIdent $βIdent : Type} ($lIdent : @& $labelT)
+        ($rdIdent : @& $environmentTheory) ($stIdent : @& $environmentState)
+        ($accIdent : $(mkIdent `Veil.Extract.FoldAcc) $αIdent $βIdent)
+        ($onSIdent : @& ($(mkIdent ``Nat) → $αIdent → $labelT → $environmentState → $αIdent))
+        ($onFIdent : @& ($βIdent → $(mkIdent ``Veil.FailedTransition) $labelT $(mkIdent ``Int) $environmentState → $βIdent)) =>
+      (($lIdent.$(mkIdent `casesOn) $alts*) : $resTy))
+  let actionNames := Std.HashSet.ofArray $ mod.actions.map (·.name)
+  let (baseParams, extraParams) ← mod.mkDerivedDefinitionsParamsMapFn (pure ·) (.derivedDefinition .actionLike actionNames)
+  let defBody ← buildingTermWithDefaultχSpecialized baseParams extraParams injectedBinders finalBody mod
+  let foldName := toFoldName assembledNextActName
+  elabVeilCommand <| ← `(command| @[inline, specialize] def $(mkIdent foldName):ident := $(defBody.body):term)
 
 def specializeAndExtract (cfg : ExecutableConfig) : CommandElabM Unit := do
   let mod ← getCurrentModule
@@ -405,6 +471,8 @@ def specializeAndExtract (cfg : ExecutableConfig) : CommandElabM Unit := do
   let extractedActions ← specializeAndExtractExternalActions injectedBinders extraDsimpsForSpecialize κ useWeak mod
     (borrowArgs := cfg.borrowArgs)
   specializeAndExtractActions injectedBinders κ mod extractedActions
+  let foldedActions ← specializeAndExtractExternalActionFolds injectedBinders mod extractedActions
+  specializeAndExtractActionFolds injectedBinders mod foldedActions
 
 -- The options go before `log_entry_being`: after its `term`, `(borrowArgs := false)` would parse
 -- as a named argument of that term.
@@ -816,6 +884,201 @@ where
     | [], acc => acc
     | (log, r) :: rs, acc => prependResult (mk l log) r (prependResults l rs acc)
 
+/-- Accumulator threaded linearly through a streaming transition fold so failing guards return
+the accumulator untouched with zero allocations, and enabled transitions update it in place. -/
+structure FoldAcc (α β : Type) where
+  idx : Nat
+  accS : α
+  accF : β
+
+/-- Fold the raw `VeilMultiExecM` results of one label directly into `acc`.
+The 0- and 1-result arms are non-recursive and `@[always_inline]`, allowing LCNF to deforest
+the monad result wrappers (`List.cons`, `Prod`, `DivM.res`, `Prod`) inside each action's `.fold`. -/
+@[always_inline]
+def foldMultiExec {κ κᵣ σ α β : Type}
+    (rs : List (List κᵣ × DivM ((Except Int Unit) × σ)))
+    (l : @& κ) (acc : FoldAcc α β)
+    (onSuccess : @& (Nat → α → κ → σ → α))
+    (onFailure : @& (β → Veil.FailedTransition κ Int σ → β)) : FoldAcc α β :=
+  match rs with
+  | [] => acc
+  | [(_, .res (.ok _, s))] =>
+    let ⟨idx, accS, accF⟩ := acc
+    ⟨idx + 1, onSuccess idx accS l s, accF⟩
+  | [(_, .res (.error e, s))] =>
+    let ⟨idx, accS, accF⟩ := acc
+    ⟨idx, accS, onFailure accF ⟨l, e, s⟩⟩
+  | [(_, .div)] => acc
+  | rs => foldMultiExecLoop rs l acc onSuccess onFailure
+where
+  @[specialize]
+  foldMultiExecLoop : List (List κᵣ × DivM ((Except Int Unit) × σ)) →
+      @& κ → FoldAcc α β → @& (Nat → α → κ → σ → α) → @& (β → Veil.FailedTransition κ Int σ → β) → FoldAcc α β
+    | [], _, acc, _, _ => acc
+    | (_, .res (.ok _, s)) :: rest, l, ⟨idx, accS, accF⟩, onS, onF =>
+      foldMultiExecLoop rest l ⟨idx + 1, onS idx accS l s, accF⟩ onS onF
+    | (_, .res (.error e, s)) :: rest, l, ⟨idx, accS, accF⟩, onS, onF =>
+      foldMultiExecLoop rest l ⟨idx, accS, onF accF ⟨l, e, s⟩⟩ onS onF
+    | (_, .div) :: rest, l, acc, onS, onF =>
+      foldMultiExecLoop rest l acc onS onF
+
+/-- Stream all transitions over a borrowed `Array κ` of labels in forward order using `Array.foldl`
+(which compiles to an unboxed `USize` loop with borrowed array reads), without allocating
+`Transitions`, `List (κ × σ)`, or refcounting a shared `List κ` across threads. -/
+@[inline]
+def foldTransitionsOfLabelsArray {κ ρ σ α β : Type}
+    (foldNext : @& κ → @& ρ → @& σ → FoldAcc α β →
+      @& (Nat → α → κ → σ → α) → @& (β → Veil.FailedTransition κ Int σ → β) → FoldAcc α β)
+    (rd : @& ρ) (st : @& σ) (lbls : @& Array κ)
+    (initS : α) (onSuccess : @& (Nat → α → κ → σ → α))
+    (initF : β) (onFailure : @& (β → Veil.FailedTransition κ Int σ → β)) : Nat × α × β :=
+  let res := lbls.foldl (init := ⟨0, initS, initF⟩) fun acc l =>
+    foldNext l rd st acc onSuccess onFailure
+  (res.idx, res.accS, res.accF)
+
+section StreamingEquivalence
+
+private def resultsSuccesses {κ κᵣ σ : Type} (l : κ) :
+    List (List κᵣ × DivM ((Except Int Unit) × σ)) → List (κ × σ)
+  | [] => []
+  | (_, .res (.ok _, s)) :: rs => (l, s) :: resultsSuccesses l rs
+  | (_, .res (.error _, _)) :: rs => resultsSuccesses l rs
+  | (_, .div) :: rs => resultsSuccesses l rs
+
+private def resultsFailures {κ κᵣ σ : Type} (l : κ) :
+    List (List κᵣ × DivM ((Except Int Unit) × σ)) → List (Veil.FailedTransition κ Int σ)
+  | [] => []
+  | (_, .res (.ok _, _)) :: rs => resultsFailures l rs
+  | (_, .res (.error e, s)) :: rs => ⟨l, e, s⟩ :: resultsFailures l rs
+  | (_, .div) :: rs => resultsFailures l rs
+
+private theorem prependResults_eq {κ κᵣ σ : Type} (l : κ)
+    (rs : List (List κᵣ × DivM ((Except Int Unit) × σ))) (acc : Veil.Transitions κ Int σ) :
+    transitionsOfLabelsRev.prependResults (fun l _ => l) l rs acc =
+      ⟨resultsSuccesses l rs ++ acc.successes, resultsFailures l rs ++ acc.failures⟩ := by
+  induction rs with
+  | nil => rcases acc with ⟨s, f⟩; rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨log, r⟩
+    simp only [transitionsOfLabelsRev.prependResults, ih]
+    rcases r with ⟨e | _, s⟩ | _ <;> rfl
+
+private theorem transitionsOfLabelsRev_eq {κ κᵣ ρ σ : Type}
+    (next : κ → Veil.VeilMultiExecM κᵣ Int ρ σ Unit)
+    (rd : ρ) (st : σ) (ls : List κ) (acc : Veil.Transitions κ Int σ) :
+    transitionsOfLabelsRev next (fun l _ => l) rd st ls acc =
+      ⟨(ls.reverse.flatMap fun l => resultsSuccesses l (next l rd st)) ++ acc.successes,
+       (ls.reverse.flatMap fun l => resultsFailures l (next l rd st)) ++ acc.failures⟩ := by
+  induction ls generalizing acc with
+  | nil => rcases acc with ⟨s, f⟩; simp [transitionsOfLabelsRev]
+  | cons l ls ih =>
+    simp only [transitionsOfLabelsRev, List.reverse_cons, List.flatMap_append,
+      List.flatMap_cons, List.flatMap_nil, List.append_nil, List.append_assoc]
+    cases h : next l rd st with
+    | nil =>
+      simpa [resultsSuccesses, resultsFailures] using ih acc
+    | cons hd tl =>
+      rcases hd with ⟨log, r⟩
+      cases tl with
+      | nil =>
+        dsimp only
+        rw [ih]
+        rcases r with ⟨e | _, s⟩ | _ <;>
+          simp [transitionsOfLabelsRev.prependResult, resultsSuccesses, resultsFailures]
+      | cons hd2 tl2 =>
+        dsimp only
+        rw [ih, prependResults_eq]
+
+private theorem foldMultiExecLoop_eq {κ κᵣ σ α β : Type}
+    (rs : List (List κᵣ × DivM ((Except Int Unit) × σ)))
+    (l : κ) (idx : Nat) (accS : α) (accF : β)
+    (onS : Nat → α → κ → σ → α) (onF : β → Veil.FailedTransition κ Int σ → β) :
+    foldMultiExec.foldMultiExecLoop rs l ⟨idx, accS, accF⟩ onS onF =
+      ⟨idx + (resultsSuccesses l rs).length,
+       (resultsSuccesses l rs).foldlIdx (fun i a (lbl, s) => onS i a lbl s) accS idx,
+       (resultsFailures l rs).foldl onF accF⟩ := by
+  induction rs generalizing idx accS accF with
+  | nil => simp [foldMultiExec.foldMultiExecLoop, resultsSuccesses, resultsFailures]
+  | cons hd tl ih =>
+    rcases hd with ⟨log, r⟩
+    rcases r with ⟨e | _, s⟩ | _
+    · simp only [foldMultiExec.foldMultiExecLoop, resultsSuccesses, resultsFailures, List.foldl_cons]
+      exact ih idx accS (onF accF ⟨l, e, s⟩)
+    · simp only [foldMultiExec.foldMultiExecLoop, resultsSuccesses, resultsFailures,
+        List.length_cons, List.foldlIdx_cons]
+      rw [ih (idx + 1) (onS idx accS l s) accF]
+      congr 1; omega
+    · simp only [foldMultiExec.foldMultiExecLoop, resultsSuccesses, resultsFailures]
+      exact ih idx accS accF
+
+private theorem foldMultiExec_eq_loop {κ κᵣ σ α β : Type}
+    (rs : List (List κᵣ × DivM ((Except Int Unit) × σ)))
+    (l : κ) (acc : FoldAcc α β)
+    (onS : Nat → α → κ → σ → α) (onF : β → Veil.FailedTransition κ Int σ → β) :
+    foldMultiExec rs l acc onS onF = foldMultiExec.foldMultiExecLoop rs l acc onS onF := by
+  rcases acc with ⟨idx, accS, accF⟩
+  rcases rs with _ | ⟨⟨log, r⟩, _ | _⟩
+  · rfl
+  · rcases r with ⟨e | _, s⟩ | _ <;> rfl
+  · rcases r with ⟨e | _, s⟩ | _ <;> rfl
+
+private theorem foldlIdx_append {α β : Type} (f : Nat → α → β → α) (l₁ l₂ : List β)
+    (init : α) (start : Nat) :
+    (l₁ ++ l₂).foldlIdx f init start =
+      l₂.foldlIdx f (l₁.foldlIdx f init start) (start + l₁.length) := by
+  induction l₁ generalizing init start with
+  | nil => simp
+  | cons x xs ih =>
+    simp only [List.cons_append, List.foldlIdx_cons, List.length_cons]
+    rw [ih (f start init x) (start + 1)]
+    congr 1; omega
+
+private theorem foldl_foldNext_eq {κ κᵣ ρ σ α β : Type}
+    (next : κ → Veil.VeilMultiExecM κᵣ Int ρ σ Unit)
+    (foldNext : κ → ρ → σ → FoldAcc α β →
+      (Nat → α → κ → σ → α) → (β → Veil.FailedTransition κ Int σ → β) → FoldAcc α β)
+    (hfold : ∀ l rd st acc onS onF,
+      foldNext l rd st acc onS onF = foldMultiExec (next l rd st) l acc onS onF)
+    (rd : ρ) (st : σ) (lbls : List κ)
+    (onS : Nat → α → κ → σ → α) (onF : β → Veil.FailedTransition κ Int σ → β)
+    (idx : Nat) (accS : α) (accF : β) :
+    lbls.foldl (fun acc l => foldNext l rd st acc onS onF) ⟨idx, accS, accF⟩ =
+      let ss := lbls.flatMap fun l => resultsSuccesses l (next l rd st)
+      let fs := lbls.flatMap fun l => resultsFailures l (next l rd st)
+      ⟨idx + ss.length,
+       ss.foldlIdx (fun i a (lbl, s) => onS i a lbl s) accS idx,
+       fs.foldl onF accF⟩ := by
+  induction lbls generalizing idx accS accF with
+  | nil => simp
+  | cons l ls ih =>
+    simp only [List.foldl_cons, List.flatMap_cons, List.length_append, foldlIdx_append, List.foldl_append]
+    rw [hfold, foldMultiExec_eq_loop, foldMultiExecLoop_eq, ih]
+    exact congrArg (fun n => FoldAcc.mk n _ _) (Nat.add_assoc _ _ _)
+
+/-- Exact equivalence between `foldTransitionsOfLabelsArray` and `transitionsOfLabelsRev`
+used by `enumerableTransitionSystem.tr`. -/
+theorem foldTransitionsOfLabelsArray_eq {κ κᵣ ρ σ α β : Type}
+    (next : κ → Veil.VeilMultiExecM κᵣ Int ρ σ Unit)
+    (foldNext : κ → ρ → σ → FoldAcc α β →
+      (Nat → α → κ → σ → α) → (β → Veil.FailedTransition κ Int σ → β) → FoldAcc α β)
+    (hfold : ∀ l rd st acc onS onF,
+      foldNext l rd st acc onS onF = foldMultiExec (next l rd st) l acc onS onF)
+    (rd : ρ) (st : σ) (lbls : List κ)
+    (initS : α) (onS : Nat → α → κ → σ → α)
+    (initF : β) (onF : β → Veil.FailedTransition κ Int σ → β) :
+    foldTransitionsOfLabelsArray foldNext rd st lbls.toArray initS onS initF onF =
+      ((transitionsOfLabelsRev next (fun l _ => l) rd st lbls.reverse ⟨[], []⟩).successes.length,
+       (transitionsOfLabelsRev next (fun l _ => l) rd st lbls.reverse ⟨[], []⟩).successes.foldlIdx
+         (fun i a (lbl, s) => onS i a lbl s) initS,
+       (transitionsOfLabelsRev next (fun l _ => l) rd st lbls.reverse ⟨[], []⟩).failures.foldl onF initF) := by
+  unfold foldTransitionsOfLabelsArray
+  rw [← Array.foldl_toList, List.toList_toArray,
+    foldl_foldNext_eq next foldNext hfold rd st lbls onS onF 0 initS initF,
+    transitionsOfLabelsRev_eq]
+  simp
+
+end StreamingEquivalence
+
 /-- Extract all execution results, preserving successful return values. -/
 def extractAllResults (exec : Veil.VeilMultiExecM κᵣ ε ρ σ α) (rd : ρ) (st : σ) : List (ExecutionResult ε σ α) :=
   exec rd st |>.map fun (_, st) => getExecutionResult st
@@ -828,6 +1091,7 @@ the same initial states and transitions with the picks that led to them, from wh
 the picks of a counterexample trace. -/
 meta def Module.assembleEnumerableTransitionSystem [Monad m] [MonadQuotation m] [MonadExceptOf Exception m] [AddErrorMessageContext m] [MonadTrace m] [MonadEnv m] [MonadOptions m] [AddMessageContext m] (mod : Module) : m (Array Command) := do
   mod.throwIfAlreadyDeclared enumerableTransitionSystemName
+  mod.throwIfAlreadyDeclared transitionFolderName
   mod.throwIfAlreadyDeclared pickSourceName
 
   -- Step 1: Use mkDerivedDefinitionsParamsMapFn pattern (like specializeActionsCore)
@@ -856,7 +1120,7 @@ meta def Module.assembleEnumerableTransitionSystem [Monad m] [MonadQuotation m] 
   let injectedBinders := nextAct'Binders ++ #[labelsBinder, theoryBinder]
 
   -- Step 3: Build the bodies as struct literals
-  let (sysBody, pickSourceBody) ← do
+  let (sysBody, pickSourceBody, nextExec, nextFold, labelsAll) ← do
     let fieldConcrete ← `($fieldConcreteDispatcher $(← mod.uninterpretedParamIdents)*)
     let stateStx ← `($stateIdent $fieldConcrete)
     let labelStx ← mod.labelTypeStx
@@ -868,7 +1132,9 @@ meta def Module.assembleEnumerableTransitionSystem [Monad m] [MonadQuotation m] 
     -- NOTE: Use the `ext` version of `initializer` below!!!
     let initExec ← `($(mkIdent <| toExtractedName <| toExtName initializerName) $theoryStx $stateStx $(← mod.uninterpretedParamIdents)*)
     let nextExec ← `($(mkIdent <| toExtractedName assembledNextActName) $theoryStx $stateStx $(← mod.uninterpretedParamIdents)*)
-    let labelsRev ← `($(mkIdent ``List.reverse) (@$(mkIdent ``Veil.Enumeration.allValues) _ $labelsId))
+    let nextFold ← `($(mkIdent <| toFoldName assembledNextActName) $theoryStx $stateStx $(← mod.uninterpretedParamIdents)*)
+    let labelsAll ← `(@$(mkIdent ``Veil.Enumeration.allValues) _ $labelsId)
+    let labelsRev ← `($(mkIdent ``List.reverse) $labelsAll)
     let sysBody ← `({
       $(mkIdent `initStates):ident :=
         let $CInit := $initExec
@@ -893,13 +1159,39 @@ meta def Module.assembleEnumerableTransitionSystem [Monad m] [MonadQuotation m] 
         $(mkIdent ``transitionsOfLabelsRev) $CNext $(mkIdent ``Veil.ModelChecker.LabelWithPicks.mk) $theoryId $st $lbls ⟨[], []⟩
       : $(mkIdent ``Veil.ModelChecker.PickSource) $stateStx $labelStx
      })
-    pure (sysBody, pickSourceBody)
+    pure (sysBody, pickSourceBody, nextExec, nextFold, labelsAll)
 
   -- Step 4: Specialize `χ`, `χ_rep`, `χ_rep_lawful` and build the definitions
-  let mkDef (name : Ident) (body : Term) : m Command := do
-    let term ← buildingTermWithDefaultχSpecialized baseParams (others ++ extraParams)
-      injectedBinders body mod specializeToOther
-    `(command| @[inline] def $name:ident := $(term.body))
-  return #[← mkDef enumerableTransitionSystem sysBody, ← mkDef pickSource pickSourceBody]
+  let sysTerm ← buildingTermWithDefaultχSpecialized baseParams (others ++ extraParams)
+    injectedBinders sysBody mod specializeToOther
+  let sysCmd ← `(command| @[inline] def $enumerableTransitionSystem:ident := $(sysTerm.body))
+
+  let folderBody ← do
+    let (CNext, lbls) := (mkVeilImplementationDetailIdent `CNext, mkVeilImplementationDetailIdent `lbls)
+    let (th, st) := (mkVeilImplementationDetailIdent `th, mkVeilImplementationDetailIdent `st)
+    let (initS, onS, initF, onF) := (mkVeilImplementationDetailIdent `initS, mkVeilImplementationDetailIdent `onS, mkVeilImplementationDetailIdent `initF, mkVeilImplementationDetailIdent `onF)
+    let sysArgs ← sysTerm.explicitParams.mapM (·.arg)
+    let sysApp ← `($enumerableTransitionSystem $sysArgs* ($labelsId := $labelsId) $theoryId)
+    `(let $lbls := ($labelsAll).$(mkIdent `toArray)
+      {
+        $(mkIdent `foldTr):ident := fun $th $st $initS $onS $initF $onF =>
+          let $CNext := $nextFold
+          $(mkIdent ``foldTransitionsOfLabelsArray) $CNext $th $st $lbls $initS $onS $initF $onF
+        $(mkIdent `foldTr_eq):ident := fun $th $st $initS $onS $initF $onF =>
+          $(mkIdent ``foldTransitionsOfLabelsArray_eq)
+            $nextExec $nextFold
+            (fun l _ _ _ _ _ => by cases l <;> rfl)
+            $th $st $labelsAll $initS $onS $initF $onF
+        : $(mkIdent ``Veil.TransitionFolder) $sysApp
+      })
+  let folderTerm ← buildingTermWithDefaultχSpecialized baseParams (others ++ extraParams)
+    injectedBinders folderBody mod specializeToOther
+  let folderCmd ← `(command| @[inline] def $transitionFolder:ident := $(folderTerm.body))
+
+  let pickSourceTerm ← buildingTermWithDefaultχSpecialized baseParams (others ++ extraParams)
+    injectedBinders pickSourceBody mod specializeToOther
+  let pickSourceCmd ← `(command| @[inline] def $pickSource:ident := $(pickSourceTerm.body))
+
+  return #[sysCmd, folderCmd, pickSourceCmd]
 
 end Veil.Extract

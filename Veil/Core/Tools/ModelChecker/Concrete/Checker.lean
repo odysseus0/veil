@@ -103,29 +103,57 @@ returns. The caller picks the fingerprint type `σₕ` and its `StateFingerprint
 map type of the shards of the parallel search's seen set, which also holds its log, as a function
 `ShardOf` of the type of the values. Traces are recovered in `sys`, from the log of the search,
 with the picks of their states from `pickSource`. -/
-def findReachableThen (finish : ModelCheckingResult ρ σ κ σₕ → m α) : m α := do
-  let assumptionViolations := params.violatedAssumptions th
-  unless assumptionViolations.isEmpty do
-    setViolationFound progressInstanceId
-    return ← finish (ModelCheckingResult.foundViolation default (.assumptionFailure assumptionViolations) none {})
-  -- Create a "filtered" version of the system
-  let sys := Veil.ModelChecker.restrictSystemByStateConstraints sys params th
-  let pickSource := fun _ => (pickSource ()).restrictByStateConstraints params th
+@[inline]
+private def runFindReachableThen {ρ σ κ σₕ α : Type} {m : Type → Type}
+  [Monad m] [MonadLiftT BaseIO m] [MonadLiftT IO m]
+  [∀ α, Lean.Order.CCPO (m α)] [Lean.Order.MonoBind m]
+  {T : Type → Type} [LabelTable κ T] [Display κ]
+  {th : ρ}
+  (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th)
+  (pickSource : Unit → PickSource σ κ)
+  [fp : StateFingerprint σ σₕ] {ShardOf : Type → Type} [Membership σₕ (ShardOf (LogEntry σₕ κ))]
+  [MapShard σₕ (LogEntry σₕ κ) (ShardOf (LogEntry σₕ κ))] [Repr σₕ] [Inhabited σₕ]
+  (params : SearchParameters ρ σ)
+  (parallelCfg : Option ParallelConfig)
+  (progressInstanceId : Nat)
+  (cancelToken : IO.CancelToken)
+  (folder : TransitionFolder sys)
+  (finish : ModelCheckingResult ρ σ κ σₕ → m α) : m α := do
   match parallelCfg with
   | some cfg => do
     let ⟨mctx, h_fin⟩ ← breadthFirstSearchParallel (σₕ := σₕ) (Shard := ShardOf (LogEntry σₕ κ)) params sys cfg
-      progressInstanceId cancelToken
+      progressInstanceId cancelToken folder
     let result := searchResult sys pickSource params mctx.val.base mctx.val.globalSeen.get? mctx.val.globalSeen.size
       (mctx.property.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.log_invs, h.toViolationTerminationSound⟩) h_fin
     return (← keepingThen mctx (finish result)).1
   | none => do
-    let ⟨sctx, h_fin⟩ ← breadthFirstSearchSequential (σₕ := σₕ) params sys 60000 progressInstanceId cancelToken
+    let ⟨sctx, h_fin⟩ ← breadthFirstSearchSequential (σₕ := σₕ) params sys 60000 progressInstanceId cancelToken folder
     let result := searchResult sys pickSource params sctx.val.base (logLookup sctx.val.log) sctx.val.log.size
       (sctx.property.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.log_invs, h.toViolationTerminationSound⟩) h_fin
     return (← keepingThen sctx (finish result)).1
 
-def findReachable : m (ModelCheckingResult ρ σ κ σₕ) :=
-  findReachableThen (σₕ := σₕ) (ShardOf := ShardOf) sys pickSource params parallelCfg progressInstanceId cancelToken pure
+@[inline]
+def findReachableThen (folder : TransitionFolder sys := .ofTr sys)
+    (finish : ModelCheckingResult ρ σ κ σₕ → m α) : m α := do
+  let assumptionViolations := params.violatedAssumptions th
+  unless assumptionViolations.isEmpty do
+    setViolationFound progressInstanceId
+    return ← finish (ModelCheckingResult.foundViolation default (.assumptionFailure assumptionViolations) none {})
+  -- Branch directly on `stateConstraints.isEmpty` rather than joining `folder` across the branch,
+  -- so Lean's specializer sees the concrete `folder` at both search entry points and eliminates
+  -- indirect closure calls per state and per transition.
+  if params.stateConstraints.isEmpty then
+    runFindReachableThen (σₕ := σₕ) (ShardOf := ShardOf) sys pickSource params parallelCfg
+      progressInstanceId cancelToken folder finish
+  else
+    let folder' := Veil.ModelChecker.restrictTransitionFolderByStateConstraints folder params th
+    let sys' := Veil.ModelChecker.restrictSystemByStateConstraints sys params th
+    let pickSource' := fun _ => (pickSource ()).restrictByStateConstraints params th
+    runFindReachableThen (σₕ := σₕ) (ShardOf := ShardOf) sys' pickSource' params parallelCfg
+      progressInstanceId cancelToken folder' finish
+
+def findReachable (folder : TransitionFolder sys := .ofTr sys) : m (ModelCheckingResult ρ σ κ σₕ) :=
+  findReachableThen (σₕ := σₕ) (ShardOf := ShardOf) sys pickSource params parallelCfg progressInstanceId cancelToken folder pure
 
 end
 

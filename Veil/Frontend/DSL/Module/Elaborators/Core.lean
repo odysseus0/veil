@@ -308,7 +308,7 @@ def Module.ensureStateIsDefined (mod : Module) : CommandElabM Module := do
       logWarning m!"unable to generate transition weakening lemma: {ex.toMessageData}"
   pure mod
 
-private def Module.toExecutableModule (mod : Module)
+def Module.toExecutableModule (mod : Module)
     (instantiationTemplate : Option (Expr × Array InstantiationBinder) := none) :
     CommandElabM ExecutableModule := do
   let (actions, properties) ← ExecutionWorkflow.getDeclSources mod
@@ -338,7 +338,7 @@ private def Module.recordExecutableModule (mod : Module) : CommandElabM Unit := 
 
 /-- Generate the executable definitions with `cfg`, unless the module has them already (whatever
 options they were generated with). -/
-private def Module.ensureExecutableModelCheckerDefinitions (mod : Module) (cfg : Extract.ExecutableConfig := {}) :
+def Module.ensureExecutableModelCheckerDefinitions (mod : Module) (cfg : Extract.ExecutableConfig := {}) :
     CommandElabM Unit := do
   if (← getEnv).contains (mod.name ++ enumerableTransitionSystemName) then
     return
@@ -655,6 +655,12 @@ private def mkTransitionSystemTerm (em : ExecutableModule) (instSortArgs : Array
   `(letI : $(mkIdent ``LogSwitch) := ⟨false⟩
     $(mkIdentWithModName em `enumerableTransitionSystem) $instSortArgs* $th)
 
+/-- The module's streaming `transitionFolder`, proved equivalent to `enumerableTransitionSystem.tr`. -/
+private def mkTransitionFolderTerm (em : ExecutableModule) (instSortArgs : Array Term) (th : Ident) :
+    CommandElabM Term :=
+  `(letI : $(mkIdent ``LogSwitch) := ⟨false⟩
+    $(mkIdentWithModName em `transitionFolder) $instSortArgs* $th)
+
 /-- The module's `pickSource`, which logs picks (`LogSwitch`): recovering a counterexample trace
 takes the picks of its states from it. -/
 private def mkPickSourceTerm (em : ExecutableModule) (instSortArgs : Array Term) (th : Ident) :
@@ -757,17 +763,20 @@ private def mkModelCheckerCall (em : ExecutableModule) (config : ModelCheckerCon
   mkExecutionCall em config instantiation theoryTerm fun ectx => do
   -- A counterexample's trace takes the picks of its states from the module's pick source.
   let pickSource ← mkPickSourceTerm em ectx.instSortArgs ectx.theoryArg
+  let folder ← mkTransitionFolderTerm em ectx.instSortArgs ectx.theoryArg
   -- Model checker call with type annotation to help inference
   -- Note: findReachableThen takes parallelCfg, progressInstanceId, cancelToken, and the
   -- continuation for the result as the last four args
   -- The fingerprint type comes from the `fingerprintType` option, the map type of the seen set's
   -- shards, as a function of the type of its values, from `seenSet`. The checker is generic in both
   -- and gets specialized to them at this call site.
-  `(($(mkIdent ``Veil.ModelChecker.Concrete.findReachableThen)
-       ($(mkIdent `σₕ) := $fingerprintType)
-       ($(mkIdent `ShardOf) := $seenSet $fingerprintType)
-       ($(ectx.sysWithoutLog)) (fun _ => $pickSource)
-       $(ectx.searchParams) : _ → _ → _ → _ → IO _))
+  `(((fun parallelCfg progressInstanceId cancelToken finish =>
+      $(mkIdent ``Veil.ModelChecker.Concrete.findReachableThen)
+        ($(mkIdent `σₕ) := $fingerprintType)
+        ($(mkIdent `ShardOf) := $seenSet $fingerprintType)
+        ($(ectx.sysWithoutLog)) (fun _ => $pickSource)
+        $(ectx.searchParams) parallelCfg progressInstanceId cancelToken
+        ($folder) finish) : _ → _ → _ → _ → IO _))
 
 /-- Build the simulator call for the shared execution workflow, including display JSON conversion. -/
 private def mkSimulateCall (em : ExecutableModule) (instantiation theoryTerm : Term)

@@ -56,11 +56,22 @@ def mkEnumConcreteType {m} [Monad m] [MonadQuotation m] (id : Ident) (elems : Ar
   let instanceAx ← `(command|scoped instance : $(Ident.toEnumClass id) $name where $[$fields]*)
   -- derive instances for the concrete type
   let derivedInsts ← do
-    let insts := #[``Hashable, ``Enumeration, ``FinEncodable].map Lean.mkIdent
+    let insts := #[``Enumeration, ``FinEncodable].map Lean.mkIdent
     `(command| deriving instance $[$insts:ident],* for $name)
+  let hashInst ← do
+    let x := mkVeilImplementationDetailIdent `x
+    if concElems.isEmpty then
+      `(command| @[inline] instance : $(mkIdent ``Hashable) $name where $(mkIdent `hash):ident $x:ident := nomatch $x)
+    else
+      let alts : Array (TSyntax ``Lean.Parser.Term.matchAlt) ← concElems.mapIdxM fun idx concEl => do
+        let lit := Syntax.mkNumLit (toString idx)
+        let arm ← `(Lean.Parser.Term.matchAltExpr| | $concEl:ident => ($lit : $(mkIdent ``UInt64)))
+        pure ⟨arm.raw⟩
+      `(command| @[inline] instance : $(mkIdent ``Hashable) $name where
+        $(mkIdent `hash):ident $x:ident := match $x:ident with $alts:matchAlt*)
   let ordInst ← `(command| instance : $(mkIdent ``Ord) $name := $(mkIdent ``Veil.Ord.ofFinEncodable) $name)
   let transOrdInst ← `(command| instance : $(mkIdent ``Std.TransOrd) $name := $(mkIdent ``Veil.Std.TransOrd.ofFinEncodable) $name)
   let lawfulEqOrdInst ← `(command| instance : $(mkIdent ``Std.LawfulEqOrd) $name := $(mkIdent ``Veil.Std.LawfulEqOrd.ofFinEncodable) $name)
-  return #[indType, reprInst, toJsonInst, instanceAx, derivedInsts, ordInst, transOrdInst, lawfulEqOrdInst]
+  return #[indType, reprInst, toJsonInst, instanceAx, derivedInsts, hashInst, ordInst, transOrdInst, lawfulEqOrdInst]
 
 end Veil

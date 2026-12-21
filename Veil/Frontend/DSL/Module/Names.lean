@@ -150,6 +150,9 @@ def enumComplete : Ident := mkIdent enumCompleteName
 def enumerableTransitionSystemName : Name := `enumerableTransitionSystem
 def enumerableTransitionSystem : Ident := mkIdent enumerableTransitionSystemName
 
+def transitionFolderName : Name := `transitionFolder
+def transitionFolder : Ident := mkIdent transitionFolderName
+
 def pickSourceName : Name := `pickSource
 def pickSource : Ident := mkIdent pickSourceName
 

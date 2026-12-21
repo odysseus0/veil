@@ -18,11 +18,11 @@ fingerprint `fpSt`, at depth `nextDepth`. If the neighbor has been seen, return 
 context unchanged. Otherwise, add it to the log and enqueue it. -/
 -- @[inline, specialize]
 def SequentialSearchContext.tryExploreNeighbor
-  (fpSt : σₕ)         -- fingerprint of state we're coming from (pre-state), for logging
-  (nextDepth : Nat)   -- depth of the current state + 1
+  (fpSt : @& σₕ)         -- fingerprint of state we're coming from (pre-state), for logging
+  (nextDepth : @& Nat)   -- depth of the current state + 1
   (idx : Nat)         -- position of the transition among the successes of the pre-state
   (sctx : SequentialSearchContext σ κ σₕ T)
-  (label : κ)
+  (label : @& κ)
   (succ : σ)
   : SequentialSearchContext σ κ σₕ T :=
   let ⟨ctx, stats, log, sq⟩ := sctx
@@ -92,6 +92,85 @@ def SequentialSearchContext.bfsStep
     -- Process curr: add successors to seen, enqueue them, and dequeue curr
     -- processState handles the complete lifecycle of processing a state
     SequentialSearchContext.processState params th fpSt depth curr (outcomesComputer th curr)
+      ⟨ctx, stats, log, q_tail⟩ newFrontierDepth
+
+/-- Monomorphic streaming fold function specialized for sequential BFS contexts. -/
+abbrev SequentialFoldTr (ρ σ κ σₕ : Type) (T : Type → Type) [StateFingerprint σ σₕ] [LabelTable κ T] :=
+  ρ → σ → SequentialSearchContext σ κ σₕ T →
+  (Nat → SequentialSearchContext σ κ σₕ T → κ → σ → SequentialSearchContext σ κ σₕ T) →
+  List (FailedTransition κ Int σ) →
+  (List (FailedTransition κ Int σ) → FailedTransition κ Int σ → List (FailedTransition κ Int σ)) →
+  Nat × SequentialSearchContext σ κ σₕ T × List (FailedTransition κ Int σ)
+
+/-- Process `curr` by streaming its transitions through `foldTr` directly into `sctx`,
+avoiding intermediate `Transitions` (`List (κ × σ)`) allocations and extra list traversals.
+On rare pre-transition termination triggers (safety violation or depth bound), delegates to
+`processState` with `sys.tr th curr` for exact parity. -/
+@[inline]
+def SequentialSearchContext.processStateStreaming
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (foldTr : SequentialFoldTr ρ σ κ σₕ T)
+  (fpSt : σₕ)
+  (depth : Nat)
+  (curr : σ)
+  (sctx : SequentialSearchContext σ κ σₕ T)
+  (newFrontierDepth : Nat) :
+  SequentialSearchContext σ κ σₕ T :=
+  let safetyViolations := violatedInvariantNames params th curr
+  let completedDepth := sctx.base.completedDepth
+  let depthBoundHit := params.earlyTerminationConditions.any fun
+    | .reachedDepthBound bound => completedDepth >= bound
+    | _ => false
+  if !safetyViolations.isEmpty || depthBoundHit then
+    sctx.processState params th fpSt depth curr (sys.tr th curr) newFrontierDepth
+  else
+    let nextDepth := depth + 1
+    let (numSuccs, ⟨ctx', stats', log', sq'⟩, failuresRev) :=
+      foldTr th curr sctx
+        (fun i current_sctx label postState =>
+          SequentialSearchContext.tryExploreNeighbor fpSt nextDepth i current_sctx label postState)
+        ([] : List (FailedTransition κ Int σ))
+        (fun fs f => f :: fs)
+    if numSuccs > 0 && failuresRev.isEmpty then
+      ⟨{ ctx' with
+        currentFrontierDepth := newFrontierDepth
+        statesFound := ctx'.statesFound + numSuccs
+      }, stats', log', sq'⟩
+    else
+      let failures := failuresRev.reverse
+      let hasSuccessfulTransition := numSuccs > 0
+      let (newViolations, earlyTermination) :=
+        checkViolationsAndMaybeTerminate params th fpSt curr completedDepth hasSuccessfulTransition failures
+      let ctx'' : BaseSearchContext σ κ σₕ := { ctx' with violatingStates := newViolations ++ ctx'.violatingStates }
+      match earlyTermination with
+      | some x =>
+        ⟨{ ctx'' with
+          finished := some (.earlyTermination x)
+          currentFrontierDepth := newFrontierDepth
+        }, stats', log', sq'⟩
+      | none =>
+        ⟨{ ctx'' with
+          currentFrontierDepth := newFrontierDepth
+          statesFound := ctx''.statesFound + numSuccs
+        }, stats', log', sq'⟩
+
+/-- Perform one step of BFS using the streaming transition fold `foldTr`. -/
+@[inline]
+def SequentialSearchContext.bfsStepStreaming
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (foldTr : SequentialFoldTr ρ σ κ σₕ T)
+  (sctx : SequentialSearchContext σ κ σₕ T) : SequentialSearchContext σ κ σₕ T :=
+  let ⟨ctx, stats, log, sq⟩ := sctx
+  match sq.dequeue? with
+  | none =>
+    ⟨{ ctx with finished := some (.exploredAllReachableStates) }, stats, log, sq⟩
+  | some (⟨fpSt, curr, depth⟩, q_tail) =>
+    let newFrontierDepth :=
+      if depth > ctx.currentFrontierDepth then
+        depth
+      else
+        ctx.currentFrontierDepth
+    SequentialSearchContext.processStateStreaming (sys := sys) params th foldTr fpSt depth curr
       ⟨ctx, stats, log, q_tail⟩ newFrontierDepth
 
 /-! ### The search invariants -/
@@ -198,18 +277,19 @@ section LogSound
 
 variable {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
 
-theorem SequentialSearchContext.processSuccessors_log_sound
+theorem SequentialSearchContext.processSuccessors_log_sound_mono
   {sctx : SequentialSearchContext σ κ σₕ T} {rep : σₕ → Option σ} {dep : σₕ → Nat}
   (hls : SequentialSearchContext.LogSound sys params sctx rep dep)
   {fpSt : σₕ} {curr : σ} {depth : Nat}
   (hrep : rep fpSt = some curr) :
-  ∃ rep' dep', SequentialSearchContext.LogSound sys params
-    (sctx.processSuccessors fpSt depth 0 (sys.tr th curr).successes) rep' dep' := by
+  ∃ rep' dep', (∀ x s, rep x = some s → rep' x = some s) ∧
+    SequentialSearchContext.LogSound sys params
+      (sctx.processSuccessors fpSt depth 0 (sys.tr th curr).successes) rep' dep' := by
   unfold processSuccessors ; dsimp
   rw [List.foldlIdx_eq_foldl_zipIdx, ← List.foldl_attach]
   generalize (sys.tr th curr).successes.zipIdx.attach = succs
   induction succs generalizing sctx rep dep with
-  | nil => exact ⟨rep, dep, hls⟩
+  | nil => exact ⟨rep, dep, fun _ _ h => h, hls⟩
   | cons x succs ih =>
     rcases x with ⟨⟨⟨label, succ⟩, idx⟩, hmem⟩
     dsimp [List.foldl]
@@ -222,14 +302,27 @@ theorem SequentialSearchContext.processSuccessors_log_sound
       simp at hnotseen
       have hle : ∀ x s, rep x = some s → repUpdate rep (fp.view succ) succ x = some s := by
         unfold repUpdate ; grind [LogInvariants.mem_of_rep_isSome]
-      apply ih (rep := repUpdate rep (fp.view succ) succ)
-        (dep := depUpdate dep (fp.view succ) (dep fpSt + 1))
-      on_goal 2=> unfold repUpdate ; grind [LogInvariants.mem_of_rep_isSome]
-      constructor
-      · exact ⟨fun v hv' => (hv v hv').mono sys hle, hf.mono sys hle⟩
-      · rw [logLookup_insert] ; apply hlog.update_step <;> try trivial
-        all_goals grind [List.mem_zipIdx_iff_getElem?]
-      · intro item hi ; rw [fQueue.mem_enqueue_iff] at hi ; unfold repUpdate ; grind [LogInvariants.mem_of_rep_isSome]
+      have hls1 : SequentialSearchContext.LogSound sys params
+          ⟨ctx, LabelTable.modify label (ActionStat.increment true) stats,
+            log.insert (fp.view succ) (.step fpSt label idx), sq.enqueue ⟨fp.view succ, succ, depth + 1⟩⟩
+          (repUpdate rep (fp.view succ) succ) (depUpdate dep (fp.view succ) (dep fpSt + 1)) :=
+        ⟨⟨fun v hv' => (hv v hv').mono sys hle, hf.mono sys hle⟩,
+         by rw [logLookup_insert] ; apply hlog.update_step <;> try trivial
+            all_goals grind [List.mem_zipIdx_iff_getElem?],
+         fun item hi => by rw [fQueue.mem_enqueue_iff] at hi ; unfold repUpdate ; grind [LogInvariants.mem_of_rep_isSome]⟩
+      obtain ⟨rep', dep', hmono, hls'⟩ := ih hls1
+        (by unfold repUpdate ; grind [LogInvariants.mem_of_rep_isSome])
+      exact ⟨rep', dep', fun x s hs => hmono x s (hle x s hs), hls'⟩
+
+theorem SequentialSearchContext.processSuccessors_log_sound
+  {sctx : SequentialSearchContext σ κ σₕ T} {rep : σₕ → Option σ} {dep : σₕ → Nat}
+  (hls : SequentialSearchContext.LogSound sys params sctx rep dep)
+  {fpSt : σₕ} {curr : σ} {depth : Nat}
+  (hrep : rep fpSt = some curr) :
+  ∃ rep' dep', SequentialSearchContext.LogSound sys params
+    (sctx.processSuccessors fpSt depth 0 (sys.tr th curr).successes) rep' dep' := by
+  obtain ⟨rep', dep', _, hls'⟩ := processSuccessors_log_sound_mono params th hls hrep
+  exact ⟨rep', dep', hls'⟩
 
 theorem SequentialSearchContext.processState_log_sound
   {sctx : SequentialSearchContext σ κ σₕ T} {rep : σₕ → Option σ} {dep : σₕ → Nat}
@@ -272,6 +365,279 @@ theorem SequentialSearchContext.bfsStep_log_sound
 
 end LogSound
 
+section StreamingProofs
+
+private theorem foldl_flip_cons_eq_reverse {α : Type} (l : List α) :
+    l.foldl (fun acc x => x :: acc) [] = l.reverse := by
+  simp [List.foldl_flip_cons_eq_append]
+
+private theorem processSuccessors_base_eq
+    (fpSt : σₕ) (depth start : Nat) (succs : List (κ × σ))
+    (sctx : SequentialSearchContext σ κ σₕ T) :
+    (sctx.processSuccessors fpSt depth start succs).base = sctx.base := by
+  unfold SequentialSearchContext.processSuccessors
+  induction succs generalizing sctx start with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨label, postState⟩
+    simp only [List.foldlIdx_cons]
+    rw [ih]
+    rcases sctx with ⟨ctx, stats, log, sq⟩
+    dsimp only [SequentialSearchContext.tryExploreNeighbor]
+    split <;> rfl
+
+private theorem processSuccessors_with_base
+    (fpSt : σₕ) (depth start : Nat) (succs : List (κ × σ))
+    (ctx₁ ctx₂ : BaseSearchContext σ κ σₕ) (stats : T ActionStat)
+    (log : Std.HashMap σₕ (LogEntry σₕ κ)) (sq : fQueue (QueueItem σₕ σ)) :
+    let res := (SequentialSearchContext.mk ctx₁ stats log sq).processSuccessors fpSt depth start succs
+    (SequentialSearchContext.mk ctx₂ stats log sq).processSuccessors fpSt depth start succs =
+      ⟨ctx₂, res.actionStats, res.log, res.queue⟩ := by
+  unfold SequentialSearchContext.processSuccessors
+  induction succs generalizing stats log sq start with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨label, postState⟩
+    simp only [List.foldlIdx_cons, SequentialSearchContext.tryExploreNeighbor]
+    split <;> exact ih (start + 1) _ _ _
+
+theorem SequentialSearchContext.bfsStepStreaming_preserves_invs
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (foldTr : SequentialFoldTr ρ σ κ σₕ T)
+  (hfold : ∀ th' st initS onS initF onF,
+    foldTr th' st initS onS initF onF =
+      ((sys.tr th' st).successes.length,
+       (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
+       (sys.tr th' st).failures.foldl onF initF))
+  {sctx : SequentialSearchContext σ κ σₕ T}
+  (h_not_finished : sctx.base.hasFinished = false)
+  (sctx_invs : SequentialSearchContextInvariants sys params .none sctx) :
+  SequentialSearchContextInvariants sys params .none (sctx.bfsStepStreaming (sys := sys) params th foldTr) := by
+  rcases sctx with ⟨ctx, stats, log, sq⟩
+  unfold SequentialSearchContext.bfsStepStreaming
+  rcases h_deq : sq.dequeue? with _ | ⟨⟨fpSt, curr, depth⟩, q_tail⟩
+  · have hstep := SequentialSearchContext.bfsStep_preserves_invs (sys := sys) params th h_not_finished sctx_invs
+    simpa [SequentialSearchContext.bfsStep, h_deq] using hstep
+  · simp only [h_deq]
+    generalize h_eq_nfd : (if depth > ctx.currentFrontierDepth then depth else ctx.currentFrontierDepth) = newFrontierDepth
+    unfold SequentialSearchContext.processStateStreaming
+    by_cases hpre : !(violatedInvariantNames params th curr).isEmpty ||
+        params.earlyTerminationConditions.any (fun
+          | .reachedDepthBound bound => ctx.completedDepth >= bound
+          | _ => false)
+    · simp only [hpre]
+      have hstep := SequentialSearchContext.bfsStep_preserves_invs (sys := sys) params th h_not_finished sctx_invs
+      simpa [SequentialSearchContext.bfsStep, h_deq, h_eq_nfd] using hstep
+    · simp only [hpre]
+      have hpre' : (violatedInvariantNames params th curr).isEmpty = true ∧
+          (params.earlyTerminationConditions.any fun
+            | .reachedDepthBound bound => ctx.completedDepth >= bound
+            | _ => false) = false := by
+        simpa [Bool.or_eq_true, Bool.not_eq_true'] using hpre
+      simp only [hfold, foldl_flip_cons_eq_reverse]
+      have hbase : ((SequentialSearchContext.mk ctx stats log q_tail).processSuccessors fpSt depth 0 (sys.tr th curr).successes).base = ctx :=
+        processSuccessors_base_eq _ _ _ _ _
+      change SequentialSearchContextInvariants sys params .none
+        (let res := (SequentialSearchContext.mk ctx stats log q_tail).processSuccessors fpSt depth 0 (sys.tr th curr).successes
+         if ((sys.tr th curr).successes.length > 0 && (sys.tr th curr).failures.reverse.isEmpty) = true then
+           ⟨{ res.base with currentFrontierDepth := newFrontierDepth, statesFound := res.base.statesFound + (sys.tr th curr).successes.length },
+            res.actionStats, res.log, res.queue⟩
+         else
+           let failures := (sys.tr th curr).failures.reverse.reverse
+           let hasSuccessfulTransition := decide ((sys.tr th curr).successes.length > 0)
+           let (newViolations, earlyTermination) :=
+             checkViolationsAndMaybeTerminate params th fpSt curr ctx.completedDepth hasSuccessfulTransition failures
+           let ctx'' : BaseSearchContext σ κ σₕ := { res.base with violatingStates := newViolations ++ res.base.violatingStates }
+           match earlyTermination with
+           | some x => ⟨{ ctx'' with finished := some (.earlyTermination x), currentFrontierDepth := newFrontierDepth }, res.actionStats, res.log, res.queue⟩
+           | none => ⟨{ ctx'' with currentFrontierDepth := newFrontierDepth, statesFound := ctx''.statesFound + (sys.tr th curr).successes.length }, res.actionStats, res.log, res.queue⟩)
+      generalize hres : (SequentialSearchContext.mk ctx stats log q_tail).processSuccessors fpSt depth 0 (sys.tr th curr).successes = res at hbase ⊢
+      rcases res with ⟨ctx', stats', log', sq'⟩
+      dsimp only at hbase; subst ctx'
+      by_cases hfast : (sys.tr th curr).successes.length > 0 && (sys.tr th curr).failures.reverse.isEmpty
+      · simp only [hfast]
+        have ⟨hlen, hfail⟩ : 0 < (sys.tr th curr).successes.length ∧ (sys.tr th curr).failures = [] := by
+          simp only [Bool.and_eq_true, decide_eq_true_eq, List.isEmpty_iff, List.reverse_eq_nil_iff] at hfast
+          exact hfast
+        have hnonempty : (!(sys.tr th curr).successes.isEmpty) = true := by
+          cases h : (sys.tr th curr).successes with
+          | nil => simp [h] at hlen
+          | cons _ _ => rfl
+        have hchk := checkViolationsAndMaybeTerminate_no_violation (κ := κ) params th fpSt curr ctx.completedDepth hpre'.1 hpre'.2
+        have hstep := SequentialSearchContext.bfsStep_preserves_invs (sys := sys) params th h_not_finished sctx_invs
+        simp only [SequentialSearchContext.bfsStep, h_deq, h_eq_nfd, SequentialSearchContext.processState,
+          BaseSearchContext.processState, hnonempty, hfail, hchk, List.nil_append, Option.isSome_none,
+          Bool.false_eq_true, ↓reduceIte] at hstep
+        have hcomm := processSuccessors_with_base fpSt depth 0 (sys.tr th curr).successes
+          ctx { ctx with currentFrontierDepth := newFrontierDepth, statesFound := ctx.statesFound + (sys.tr th curr).successes.length }
+          stats log q_tail
+        simp only [hres] at hcomm
+        simpa [hcomm] using hstep
+      · simp only [hfast]
+        have hrev : (sys.tr th curr).failures.reverse.reverse = (sys.tr th curr).failures := List.reverse_reverse _
+        have hnonempty : decide ((sys.tr th curr).successes.length > 0) = !(sys.tr th curr).successes.isEmpty := by
+          cases (sys.tr th curr).successes <;> rfl
+        rw [hrev, hnonempty]
+        rcases hchk : checkViolationsAndMaybeTerminate params th fpSt curr ctx.completedDepth
+            (!(sys.tr th curr).successes.isEmpty) (sys.tr th curr).failures with ⟨newViolations, earlyTermination⟩
+        rcases earlyTermination with _ | earlyReason
+        · dsimp only
+          have hstep := SequentialSearchContext.bfsStep_preserves_invs (sys := sys) params th h_not_finished sctx_invs
+          simp only [SequentialSearchContext.bfsStep, h_deq, h_eq_nfd, SequentialSearchContext.processState,
+            BaseSearchContext.processState, hchk, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hstep
+          have hcomm := processSuccessors_with_base fpSt depth 0 (sys.tr th curr).successes
+            ctx { ctx with
+              violatingStates := newViolations ++ ctx.violatingStates
+              currentFrontierDepth := newFrontierDepth
+              statesFound := ctx.statesFound + (sys.tr th curr).successes.length }
+            stats log q_tail
+          simp only [hres] at hcomm
+          simpa [hcomm] using hstep
+        · dsimp only
+          simp [BaseSearchContext.hasFinished] at h_not_finished
+          rcases sctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_init_incl, h_q_emp, h_closed⟩
+          simp only at h_q_sound h_vis_sound h_init_incl h_q_emp h_closed
+          have h_curr_mem : (⟨fpSt, curr, depth⟩ : QueueItem σₕ σ) ∈ sq := fQueue.mem_of_dequeue _ _ _ h_deq
+          have h_curr_reach : sys.reachable curr := (h_q_sound fpSt curr ⟨depth, h_curr_mem⟩).1
+          have h_qtail_invs : SequentialSearchContextInvariants sys params (.some curr) ⟨ctx, stats, log, q_tail⟩ := by
+            constructor
+            · constructor
+              · intro x st ⟨d, hd⟩
+                exact h_q_sound x st ⟨d, fQueue.mem_of_mem_dequeue_tail _ _ _ _ h_deq hd⟩
+              · exact h_vis_sound
+            · exact h_init_incl
+            · intro hfin; simp [h_not_finished] at hfin
+            · intro hinj hfin u hu hne hlog hnotq l v htr
+              apply h_closed hinj hfin u hu (by simp) hlog _ l v htr
+              intro d hd
+              rcases (fQueue.mem_dequeue_iff _ _ _ _ h_deq).mp hd with htail | heq
+              · exact hnotq d htail
+              · cases heq; exact hne (Option.mem_some_self _)
+          have h_succ_invs := SequentialSearchContext.processSuccessors_preserves_invs (sys := sys) params th
+            (fpSt := fpSt) (depth := depth)
+            h_not_finished 0 curr h_curr_reach (fun _ _ => Transitions.mem_success_iff.symm) h_qtail_invs
+          rw [hres] at h_succ_invs
+          rcases h_succ_invs with ⟨⟨hqs', hvs'⟩, hinit', -, -⟩
+          constructor
+          · exact ⟨hqs', hvs'⟩
+          · exact hinit'
+          · intro h; simp at h
+          · intro _ h; simp at h
+
+theorem SequentialSearchContext.bfsStepStreaming_log_sound
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (foldTr : SequentialFoldTr ρ σ κ σₕ T)
+  (hfold : ∀ th' st initS onS initF onF,
+    foldTr th' st initS onS initF onF =
+      ((sys.tr th' st).successes.length,
+       (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
+       (sys.tr th' st).failures.foldl onF initF))
+  {sctx : SequentialSearchContext σ κ σₕ T}
+  (h : ∃ rep dep, SequentialSearchContext.LogSound sys params sctx rep dep) :
+  ∃ rep dep, SequentialSearchContext.LogSound sys params (sctx.bfsStepStreaming (sys := sys) params th foldTr) rep dep := by
+  obtain ⟨rep, dep, hls⟩ := h
+  rcases sctx with ⟨ctx, stats, log, sq⟩
+  unfold SequentialSearchContext.bfsStepStreaming
+  rcases h_deq : sq.dequeue? with _ | ⟨⟨fpSt, curr, depth⟩, q_tail⟩
+  · have hstep := SequentialSearchContext.bfsStep_log_sound (sys := sys) params th ⟨rep, dep, hls⟩
+    simpa [SequentialSearchContext.bfsStep, h_deq] using hstep
+  · simp only [h_deq]
+    generalize h_eq_nfd : (if depth > ctx.currentFrontierDepth then depth else ctx.currentFrontierDepth) = newFrontierDepth
+    unfold SequentialSearchContext.processStateStreaming
+    by_cases hpre : !(violatedInvariantNames params th curr).isEmpty ||
+        params.earlyTerminationConditions.any (fun
+          | .reachedDepthBound bound => ctx.completedDepth >= bound
+          | _ => false)
+    · simp only [hpre]
+      have hstep := SequentialSearchContext.bfsStep_log_sound (sys := sys) params th ⟨rep, dep, hls⟩
+      simpa [SequentialSearchContext.bfsStep, h_deq, h_eq_nfd] using hstep
+    · simp only [hpre]
+      have hpre' : (violatedInvariantNames params th curr).isEmpty = true ∧
+          (params.earlyTerminationConditions.any fun
+            | .reachedDepthBound bound => ctx.completedDepth >= bound
+            | _ => false) = false := by
+        simpa [Bool.or_eq_true, Bool.not_eq_true'] using hpre
+      simp only [hfold, foldl_flip_cons_eq_reverse]
+      have hbase : ((SequentialSearchContext.mk ctx stats log q_tail).processSuccessors fpSt depth 0 (sys.tr th curr).successes).base = ctx :=
+        processSuccessors_base_eq _ _ _ _ _
+      change ∃ rep' dep', SequentialSearchContext.LogSound sys params
+        (let res := (SequentialSearchContext.mk ctx stats log q_tail).processSuccessors fpSt depth 0 (sys.tr th curr).successes
+         if ((sys.tr th curr).successes.length > 0 && (sys.tr th curr).failures.reverse.isEmpty) = true then
+           ⟨{ res.base with currentFrontierDepth := newFrontierDepth, statesFound := res.base.statesFound + (sys.tr th curr).successes.length },
+            res.actionStats, res.log, res.queue⟩
+         else
+           let failures := (sys.tr th curr).failures.reverse.reverse
+           let hasSuccessfulTransition := decide ((sys.tr th curr).successes.length > 0)
+           let (newViolations, earlyTermination) :=
+             checkViolationsAndMaybeTerminate params th fpSt curr ctx.completedDepth hasSuccessfulTransition failures
+           let ctx'' : BaseSearchContext σ κ σₕ := { res.base with violatingStates := newViolations ++ res.base.violatingStates }
+           match earlyTermination with
+           | some x => ⟨{ ctx'' with finished := some (.earlyTermination x), currentFrontierDepth := newFrontierDepth }, res.actionStats, res.log, res.queue⟩
+           | none => ⟨{ ctx'' with currentFrontierDepth := newFrontierDepth, statesFound := ctx''.statesFound + (sys.tr th curr).successes.length }, res.actionStats, res.log, res.queue⟩) rep' dep'
+      generalize hres : (SequentialSearchContext.mk ctx stats log q_tail).processSuccessors fpSt depth 0 (sys.tr th curr).successes = res at hbase ⊢
+      rcases res with ⟨ctx', stats', log', sq'⟩
+      dsimp only at hbase; subst ctx'
+      by_cases hfast : (sys.tr th curr).successes.length > 0 && (sys.tr th curr).failures.reverse.isEmpty
+      · simp only [hfast]
+        have ⟨hlen, hfail⟩ : 0 < (sys.tr th curr).successes.length ∧ (sys.tr th curr).failures = [] := by
+          simp only [Bool.and_eq_true, decide_eq_true_eq, List.isEmpty_iff, List.reverse_eq_nil_iff] at hfast
+          exact hfast
+        have hnonempty : (!(sys.tr th curr).successes.isEmpty) = true := by
+          cases h : (sys.tr th curr).successes with
+          | nil => simp [h] at hlen
+          | cons _ _ => rfl
+        have hchk := checkViolationsAndMaybeTerminate_no_violation (κ := κ) params th fpSt curr ctx.completedDepth hpre'.1 hpre'.2
+        have hstep := SequentialSearchContext.bfsStep_log_sound (sys := sys) params th ⟨rep, dep, hls⟩
+        simp only [SequentialSearchContext.bfsStep, h_deq, h_eq_nfd, SequentialSearchContext.processState,
+          BaseSearchContext.processState, hnonempty, hfail, hchk, List.nil_append, Option.isSome_none,
+          Bool.false_eq_true, ↓reduceIte] at hstep
+        have hcomm := processSuccessors_with_base fpSt depth 0 (sys.tr th curr).successes
+          ctx { ctx with currentFrontierDepth := newFrontierDepth, statesFound := ctx.statesFound + (sys.tr th curr).successes.length }
+          stats log q_tail
+        simp only [hres] at hcomm
+        simpa [hcomm] using hstep
+      · simp only [hfast]
+        have hrev : (sys.tr th curr).failures.reverse.reverse = (sys.tr th curr).failures := List.reverse_reverse _
+        have hnonempty : decide ((sys.tr th curr).successes.length > 0) = !(sys.tr th curr).successes.isEmpty := by
+          cases (sys.tr th curr).successes <;> rfl
+        rw [hrev, hnonempty]
+        rcases hchk : checkViolationsAndMaybeTerminate params th fpSt curr ctx.completedDepth
+            (!(sys.tr th curr).successes.isEmpty) (sys.tr th curr).failures with ⟨newViolations, earlyTermination⟩
+        rcases earlyTermination with _ | earlyReason
+        · dsimp only
+          have hstep := SequentialSearchContext.bfsStep_log_sound (sys := sys) params th ⟨rep, dep, hls⟩
+          simp only [SequentialSearchContext.bfsStep, h_deq, h_eq_nfd, SequentialSearchContext.processState,
+            BaseSearchContext.processState, hchk, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hstep
+          have hcomm := processSuccessors_with_base fpSt depth 0 (sys.tr th curr).successes
+            ctx { ctx with
+              violatingStates := newViolations ++ ctx.violatingStates
+              currentFrontierDepth := newFrontierDepth
+              statesFound := ctx.statesFound + (sys.tr th curr).successes.length }
+            stats log q_tail
+          simp only [hres] at hcomm
+          simpa [hcomm] using hstep
+        · dsimp only
+          have hmem : (⟨fpSt, curr, depth⟩ : QueueItem σₕ σ) ∈ sq := fQueue.mem_of_dequeue _ _ _ h_deq
+          have hrep : rep fpSt = some curr := hls.queue_rep _ hmem
+          have hls_tail : SequentialSearchContext.LogSound sys params ⟨ctx, stats, log, q_tail⟩ rep dep :=
+            ⟨hls.toViolationTerminationSound, hls.log_invs,
+              fun item hitem => hls.queue_rep item (fQueue.mem_of_mem_dequeue_tail _ _ _ _ h_deq hitem)⟩
+          obtain ⟨rep', dep', hmono, hls'⟩ :=
+            SequentialSearchContext.processSuccessors_log_sound_mono params th hls_tail hrep
+          rw [hres] at hls'
+          have hrep' : rep' fpSt = some curr := hmono fpSt curr hrep
+          have hchk_sound := checkViolationsAndMaybeTerminate_sound sys params (fpSt := fpSt) (curr := curr) ctx.completedDepth hrep'
+          rw [hchk] at hchk_sound
+          obtain ⟨hvio_new, hterm_new⟩ := hchk_sound
+          refine ⟨rep', dep', ⟨?_, ?_⟩, hls'.log_invs, hls'.queue_rep⟩
+          · intro v hv
+            rcases List.mem_append.mp hv with hv | hv
+            · exact hvio_new v hv
+            · exact hls'.violations_sound v hv
+          · exact hterm_new earlyReason rfl
+
+end StreamingProofs
+
 omit th in
 /-- `sctx` marked as cancelled, which finishes it. -/
 def LawfulSequentialSearchContext.setCancelled {th : ρ}
@@ -286,12 +652,21 @@ def LawfulSequentialSearchContext.setCancelled {th : ρ}
 
 omit th in
 /-- The search loop of `breadthFirstSearchSequential`, from `sctx`. It returns only once the search
-has finished, so the context it returns records why. -/
+has finished, so the context it returns records why. Marked `@[specialize]` so the monomorphic
+streaming `foldTr` function specializes directly into the BFS loop and eliminates closure/indirect-call
+overhead per state and per transition. -/
+@[specialize]
 def breadthFirstSearchSequential.loop {m : Type → Type}
   [Monad m] [MonadLiftT BaseIO m] [MonadLiftT IO m]
   [∀ α, Lean.Order.CCPO (m α)] [Lean.Order.MonoBind m] [Display κ]
   {th : ρ}
   (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th)
+  (foldTr : SequentialFoldTr ρ σ κ σₕ T)
+  (hfold : ∀ th' st initS onS initF onF,
+    foldTr th' st initS onS initF onF =
+      ((sys.tr th' st).successes.length,
+       (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
+       (sys.tr th' st).failures.foldl onF initF))
   (updateTimeInterval : Nat)
   (progressInstanceId : Nat)
   (cancelToken : IO.CancelToken)
@@ -306,11 +681,11 @@ def breadthFirstSearchSequential.loop {m : Type → Type}
     let sctx_val := sctx.val
     have h_sctx := sctx.property
     let oldFrontierDepth := sctx_val.base.currentFrontierDepth
-    let sctx' := sctx_val.bfsStep params th sys.tr
+    let sctx' := sctx_val.bfsStepStreaming (sys := sys) params th foldTr
     have h_sctx' : SequentialSearchContextInvariants sys params .none sctx' ∧
         ∃ rep dep, SequentialSearchContext.LogSound sys params sctx' rep dep :=
-      ⟨SequentialSearchContext.bfsStep_preserves_invs params th h_not_finished h_sctx.1,
-        SequentialSearchContext.bfsStep_log_sound params th h_sctx.2⟩
+      ⟨SequentialSearchContext.bfsStepStreaming_preserves_invs params th foldTr hfold h_not_finished h_sctx.1,
+        SequentialSearchContext.bfsStepStreaming_log_sound params th foldTr hfold h_sctx.2⟩
     match heq : sctx' with
     | ⟨ctx', stats', log', sq'⟩ =>
       -- If we found a violation, mark it so handoff is prevented
@@ -319,13 +694,13 @@ def breadthFirstSearchSequential.loop {m : Type → Type}
       let newtime? ← checkCancellationWithPeriodicUpdate progressInstanceId lastUpdateTime updateTimeInterval cancelToken ctx' stats' sq'.size log'.size
       let sctx : LawfulSequentialSearchContext (fp := fp) sys params := Subtype.mk ⟨ctx', stats', log', sq'⟩ (heq.symm ▸ h_sctx')
       match newtime? with
-      | .updateTime t => breadthFirstSearchSequential.loop sys updateTimeInterval progressInstanceId cancelToken sctx t
+      | .updateTime t => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken sctx t
       | .searchCancelled => return sctx.setCancelled params
-      | .noUpdate => breadthFirstSearchSequential.loop sys updateTimeInterval progressInstanceId cancelToken sctx lastUpdateTime
+      | .noUpdate => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken sctx lastUpdateTime
 partial_fixpoint
 
--- @[specialize]
 omit th in
+@[inline]
 def breadthFirstSearchSequential {m : Type → Type}
   [Monad m] [MonadLiftT BaseIO m] [MonadLiftT IO m]
   [∀ α, Lean.Order.CCPO (m α)] [Lean.Order.MonoBind m] [Display κ]
@@ -333,9 +708,13 @@ def breadthFirstSearchSequential {m : Type → Type}
   (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th)
   (updateTimeInterval : Nat)
   (progressInstanceId : Nat)
-  (cancelToken : IO.CancelToken) :
+  (cancelToken : IO.CancelToken)
+  (folder : TransitionFolder sys := .ofTr sys) :
   m { sctx : LawfulSequentialSearchContext (fp := fp) sys params // sctx.val.base.finished.isSome } := do
-  let res ← breadthFirstSearchSequential.loop (fp := fp) params sys updateTimeInterval progressInstanceId cancelToken
+  let res ← breadthFirstSearchSequential.loop (fp := fp) params sys
+    (fun th' st initS onS initF onF => folder.foldTr th' st initS onS initF onF)
+    (fun th' st initS onS initF onF => folder.foldTr_eq th' st initS onS initF onF)
+    updateTimeInterval progressInstanceId cancelToken
     (Subtype.mk (SequentialSearchContext.initial sys) (SequentialSearchContext.initial_invs sys params)) 0
   let ⟨⟨⟨ctx, stats, log, sq⟩, _⟩, _⟩ := res
   updateProgressDuringBFS progressInstanceId ctx stats sq.size log.size

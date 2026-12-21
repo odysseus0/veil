@@ -46,11 +46,10 @@ already globally seen. The new item carries its log entry, so that the merge of 
 the entry together with the state. The worker counts the transition only, not the neighbor as a
 distinct state even when it is new to the worker: other workers may find it in the same round, so
 the merge counts it (`mergeShard`). -/
-@[inline]
 def MapReduceSearchContextLocal.tryExploreNeighbor
-  (fpSt : σₕ) (idx : Nat)
+  (fpSt : @& σₕ) (idx : Nat)
   (lctx : MapReduceSearchContextLocal σ κ σₕ T)
-  (label : κ) (succ : σ) : MapReduceSearchContextLocal σ κ σₕ T :=
+  (label : @& κ) (succ : σ) : MapReduceSearchContextLocal σ κ σₕ T :=
   let ⟨ctx, generated, seen, q⟩ := lctx
   let generated := LabelTable.modify label (· + 1) generated
   let fingerprint := fp.view succ
@@ -85,6 +84,51 @@ def MapReduceSearchContextLocal.processState
     let ctx'' := { ctx' with statesFound := ctx'.statesFound + successfulTransitions.length }
     MapReduceSearchContextLocal.processSuccessors globalSeen fpSt 0 successfulTransitions
       ⟨ctx'', generated, seen, q⟩
+
+/-- Monomorphic streaming fold function specialized for parallel MapReduce worker contexts. -/
+abbrev MapReduceFoldTr (ρ σ κ σₕ : Type) (T : Type → Type) [StateFingerprint σ σₕ] [LabelTable κ T] :=
+  ρ → σ → MapReduceSearchContextLocal σ κ σₕ T →
+  (Nat → MapReduceSearchContextLocal σ κ σₕ T → κ → σ → MapReduceSearchContextLocal σ κ σₕ T) →
+  List (FailedTransition κ Int σ) →
+  (List (FailedTransition κ Int σ) → FailedTransition κ Int σ → List (FailedTransition κ Int σ)) →
+  Nat × MapReduceSearchContextLocal σ κ σₕ T × List (FailedTransition κ Int σ)
+
+/-- Process a single state in a parallel worker by streaming its transitions through `foldTr`
+directly into `lctx`, avoiding intermediate `Transitions` (`List (κ × σ)`) allocations. -/
+@[inline]
+def MapReduceSearchContextLocal.processStateStreaming
+  (params : SearchParameters ρ σ) (th : ρ)
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (foldTr : MapReduceFoldTr ρ σ κ σₕ T)
+  (fpSt : σₕ) (curr : σ)
+  (lctx : MapReduceSearchContextLocal σ κ σₕ T) : MapReduceSearchContextLocal σ κ σₕ T :=
+  let safetyViolations := violatedInvariantNames params th curr
+  let completedDepth := lctx.base.completedDepth
+  let depthBoundHit := params.earlyTerminationConditions.any fun
+    | .reachedDepthBound bound => completedDepth >= bound
+    | _ => false
+  if !safetyViolations.isEmpty || depthBoundHit then
+    lctx.processState globalSeen params th fpSt curr (sys.tr th curr)
+  else
+    let (numSuccs, ⟨ctx', generated', seen', q'⟩, failuresRev) :=
+      foldTr th curr lctx
+        (fun i current_lctx label postState =>
+          MapReduceSearchContextLocal.tryExploreNeighbor globalSeen fpSt i current_lctx label postState)
+        ([] : List (FailedTransition κ Int σ))
+        (fun fs f => f :: fs)
+    if numSuccs > 0 && failuresRev.isEmpty then
+      ⟨{ ctx' with statesFound := ctx'.statesFound + numSuccs }, generated', seen', q'⟩
+    else
+      let failures := failuresRev.reverse
+      let hasSuccessfulTransition := numSuccs > 0
+      let (newViolations, earlyTermination) :=
+        checkViolationsAndMaybeTerminate params th fpSt curr completedDepth hasSuccessfulTransition failures
+      let ctx'' : BaseSearchContext σ κ σₕ := { ctx' with violatingStates := newViolations ++ ctx'.violatingStates }
+      match earlyTermination with
+      | some x =>
+        ⟨{ ctx'' with finished := some (.earlyTermination x) }, generated', seen', q'⟩
+      | none =>
+        ⟨{ ctx'' with statesFound := ctx''.statesFound + numSuccs }, generated', seen', q'⟩
 
 end
 
@@ -224,6 +268,224 @@ theorem MapReduceSearchContextLocal.processState_log_sound {rep : σₕ → Opti
   · obtain rfl := hsnd _ rfl
     exact processSuccessors_log_sound ⟨⟨hv', hf'⟩, hent⟩ hrep
 
+private theorem mr_foldl_flip_cons_eq_reverse {α : Type} (l : List α) :
+    l.foldl (fun acc x => x :: acc) [] = l.reverse := by
+  simp [List.foldl_flip_cons_eq_append]
+
+private theorem mr_processSuccessors_base_eq
+    (fpSt : σₕ) (start : Nat) (succs : List (κ × σ))
+    (lctx : MapReduceSearchContextLocal σ κ σₕ T) :
+    (lctx.processSuccessors globalSeen fpSt start succs).base = lctx.base := by
+  unfold MapReduceSearchContextLocal.processSuccessors
+  induction succs generalizing lctx start with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨label, postState⟩
+    simp only [List.foldlIdx_cons]
+    rw [ih]
+    rcases lctx with ⟨ctx, gen, seen, q⟩
+    dsimp only [MapReduceSearchContextLocal.tryExploreNeighbor]
+    split <;> rfl
+
+private theorem mr_processSuccessors_with_base
+    (fpSt : σₕ) (start : Nat) (succs : List (κ × σ))
+    (ctx₁ ctx₂ : BaseSearchContext σ κ σₕ) (generated : T Nat)
+    (seen : Std.HashSet σₕ) (q : List (MapReduceQueueItem σₕ σ κ)) :
+    let res := (MapReduceSearchContextLocal.mk ctx₁ generated seen q).processSuccessors globalSeen fpSt start succs
+    (MapReduceSearchContextLocal.mk ctx₂ generated seen q).processSuccessors globalSeen fpSt start succs =
+      ⟨ctx₂, res.statesGenerated, res.seen, res.queue⟩ := by
+  unfold MapReduceSearchContextLocal.processSuccessors
+  induction succs generalizing generated seen q start with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨label, postState⟩
+    simp only [List.foldlIdx_cons, MapReduceSearchContextLocal.tryExploreNeighbor]
+    split <;> exact ih (start + 1) _ _ _
+
+theorem MapReduceSearchContextLocalInvariants.processStateStreaming_progress
+  (foldTr : MapReduceFoldTr ρ σ κ σₕ T)
+  (hfold : ∀ th' st initS onS initF onF,
+    foldTr th' st initS onS initF onF =
+      ((sys.tr th' st).successes.length,
+       (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
+       (sys.tr th' st).failures.foldl onF initF))
+  {p : MapReduceQueueItem σₕ σ κ → Prop}
+  (fpSt : σₕ) (curr : σ) (entry : LogEntry σₕ κ)
+  (h_reachable : sys.reachable curr)
+  (h_not_finished : lctx.base.finished = .none)
+  (lctx_invs : MapReduceSearchContextLocalInvariants sys params globalSeen p lctx) :
+  MapReduceSearchContextLocalInvariants sys params globalSeen (fun x => p x ∨ x = ⟨fpSt, curr, entry⟩)
+    (MapReduceSearchContextLocal.processStateStreaming (sys := sys) globalSeen params th foldTr fpSt curr lctx) := by
+  rcases lctx with ⟨ctx, generated, seen, q⟩
+  unfold MapReduceSearchContextLocal.processStateStreaming
+  by_cases hpre : !(violatedInvariantNames params th curr).isEmpty ||
+      params.earlyTerminationConditions.any (fun
+        | .reachedDepthBound bound => ctx.completedDepth >= bound
+        | _ => false)
+  · simp only [hpre]
+    exact MapReduceSearchContextLocalInvariants.processState_progress fpSt curr entry h_reachable h_not_finished lctx_invs
+  · simp only [hpre]
+    have hpre' : (violatedInvariantNames params th curr).isEmpty = true ∧
+        (params.earlyTerminationConditions.any fun
+          | .reachedDepthBound bound => ctx.completedDepth >= bound
+          | _ => false) = false := by
+      simpa [Bool.or_eq_true, Bool.not_eq_true'] using hpre
+    simp only [hfold, mr_foldl_flip_cons_eq_reverse]
+    have hbase : ((MapReduceSearchContextLocal.mk ctx generated seen q).processSuccessors globalSeen fpSt 0 (sys.tr th curr).successes).base = ctx :=
+      mr_processSuccessors_base_eq (globalSeen := globalSeen) _ _ _ _
+    change MapReduceSearchContextLocalInvariants sys params globalSeen (fun x => p x ∨ x = ⟨fpSt, curr, entry⟩)
+      (let res := (MapReduceSearchContextLocal.mk ctx generated seen q).processSuccessors globalSeen fpSt 0 (sys.tr th curr).successes
+       if ((sys.tr th curr).successes.length > 0 && (sys.tr th curr).failures.reverse.isEmpty) = true then
+         ⟨{ res.base with statesFound := res.base.statesFound + (sys.tr th curr).successes.length }, res.statesGenerated, res.seen, res.queue⟩
+       else
+         let failures := (sys.tr th curr).failures.reverse.reverse
+         let hasSuccessfulTransition := decide ((sys.tr th curr).successes.length > 0)
+         let (newViolations, earlyTermination) :=
+           checkViolationsAndMaybeTerminate params th fpSt curr ctx.completedDepth hasSuccessfulTransition failures
+         let ctx'' : BaseSearchContext σ κ σₕ := { res.base with violatingStates := newViolations ++ res.base.violatingStates }
+         match earlyTermination with
+         | some x => ⟨{ ctx'' with finished := some (.earlyTermination x) }, res.statesGenerated, res.seen, res.queue⟩
+         | none => ⟨{ ctx'' with statesFound := ctx''.statesFound + (sys.tr th curr).successes.length }, res.statesGenerated, res.seen, res.queue⟩)
+    generalize hres : (MapReduceSearchContextLocal.mk ctx generated seen q).processSuccessors globalSeen fpSt 0 (sys.tr th curr).successes = res at hbase ⊢
+    rcases res with ⟨ctx', generated', seen', q'⟩
+    dsimp only at hbase; subst ctx'
+    by_cases hfast : (sys.tr th curr).successes.length > 0 && (sys.tr th curr).failures.reverse.isEmpty
+    · simp only [hfast]
+      have ⟨hlen, hfail⟩ : 0 < (sys.tr th curr).successes.length ∧ (sys.tr th curr).failures = [] := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq, List.isEmpty_iff, List.reverse_eq_nil_iff] at hfast
+        exact hfast
+      have hnonempty : (!(sys.tr th curr).successes.isEmpty) = true := by
+        cases h : (sys.tr th curr).successes with
+        | nil => simp [h] at hlen
+        | cons _ _ => rfl
+      have hchk := checkViolationsAndMaybeTerminate_no_violation (κ := κ) params th fpSt curr ctx.completedDepth hpre'.1 hpre'.2
+      have hprog := MapReduceSearchContextLocalInvariants.processState_progress fpSt curr entry h_reachable h_not_finished lctx_invs
+      simp only [MapReduceSearchContextLocal.processState, BaseSearchContext.processState, hnonempty, hfail, hchk,
+        List.nil_append, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hprog
+      have hcomm := mr_processSuccessors_with_base (globalSeen := globalSeen) fpSt 0 (sys.tr th curr).successes
+        ctx { ctx with statesFound := ctx.statesFound + (sys.tr th curr).successes.length } generated seen q
+      simp only [hres] at hcomm
+      simpa [hcomm] using hprog
+    · simp only [hfast]
+      have hrev : (sys.tr th curr).failures.reverse.reverse = (sys.tr th curr).failures := List.reverse_reverse _
+      have hnonempty : decide ((sys.tr th curr).successes.length > 0) = !(sys.tr th curr).successes.isEmpty := by
+        cases (sys.tr th curr).successes <;> rfl
+      rw [hrev, hnonempty]
+      rcases hchk : checkViolationsAndMaybeTerminate params th fpSt curr ctx.completedDepth
+          (!(sys.tr th curr).successes.isEmpty) (sys.tr th curr).failures with ⟨newViolations, earlyTermination⟩
+      rcases earlyTermination with _ | earlyReason
+      · dsimp only
+        have hprog := MapReduceSearchContextLocalInvariants.processState_progress fpSt curr entry h_reachable h_not_finished lctx_invs
+        simp only [MapReduceSearchContextLocal.processState, BaseSearchContext.processState, hchk,
+          Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hprog
+        have hcomm := mr_processSuccessors_with_base (globalSeen := globalSeen) fpSt 0 (sys.tr th curr).successes
+          ctx { ctx with
+            violatingStates := newViolations ++ ctx.violatingStates
+            statesFound := ctx.statesFound + (sys.tr th curr).successes.length } generated seen q
+        simp only [hres] at hcomm
+        simpa [hcomm] using hprog
+      · dsimp only
+        have hsucc := MapReduceSearchContextLocalInvariants.processSuccessors_preserves_invs
+          (fpSt := fpSt) 0 curr h_not_finished h_reachable (fun _ _ => Transitions.mem_success_iff.symm) lctx_invs
+        rw [hres] at hsucc
+        rcases hsucc with ⟨⟨hqs', hvs'⟩, -, hdj', hdom', -⟩
+        constructor
+        · exact ⟨hqs', hvs'⟩
+        · simp
+        · exact hdj'
+        · exact hdom'
+        · intro h; simp at h
+
+theorem MapReduceSearchContextLocal.processStateStreaming_log_sound {rep : σₕ → Option σ}
+  (foldTr : MapReduceFoldTr ρ σ κ σₕ T)
+  (hfold : ∀ th' st initS onS initF onF,
+    foldTr th' st initS onS initF onF =
+      ((sys.tr th' st).successes.length,
+       (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
+       (sys.tr th' st).failures.foldl onF initF))
+  (hls : lctx.LogSound sys params rep) {fpSt : σₕ} {curr : σ} (hrep : rep fpSt = some curr) :
+  (lctx.processStateStreaming (sys := sys) globalSeen params th foldTr fpSt curr).LogSound sys params rep := by
+  rcases lctx with ⟨ctx, generated, seen, q⟩
+  unfold MapReduceSearchContextLocal.processStateStreaming
+  by_cases hpre : !(violatedInvariantNames params th curr).isEmpty ||
+      params.earlyTerminationConditions.any (fun
+        | .reachedDepthBound bound => ctx.completedDepth >= bound
+        | _ => false)
+  · simp only [hpre]
+    exact MapReduceSearchContextLocal.processState_log_sound hls hrep
+  · simp only [hpre]
+    have hpre' : (violatedInvariantNames params th curr).isEmpty = true ∧
+        (params.earlyTerminationConditions.any fun
+          | .reachedDepthBound bound => ctx.completedDepth >= bound
+          | _ => false) = false := by
+      simpa [Bool.or_eq_true, Bool.not_eq_true'] using hpre
+    simp only [hfold, mr_foldl_flip_cons_eq_reverse]
+    have hbase : ((MapReduceSearchContextLocal.mk ctx generated seen q).processSuccessors globalSeen fpSt 0 (sys.tr th curr).successes).base = ctx :=
+      mr_processSuccessors_base_eq (globalSeen := globalSeen) _ _ _ _
+    change MapReduceSearchContextLocal.LogSound sys params
+      (let res := (MapReduceSearchContextLocal.mk ctx generated seen q).processSuccessors globalSeen fpSt 0 (sys.tr th curr).successes
+       if ((sys.tr th curr).successes.length > 0 && (sys.tr th curr).failures.reverse.isEmpty) = true then
+         ⟨{ res.base with statesFound := res.base.statesFound + (sys.tr th curr).successes.length }, res.statesGenerated, res.seen, res.queue⟩
+       else
+         let failures := (sys.tr th curr).failures.reverse.reverse
+         let hasSuccessfulTransition := decide ((sys.tr th curr).successes.length > 0)
+         let (newViolations, earlyTermination) :=
+           checkViolationsAndMaybeTerminate params th fpSt curr ctx.completedDepth hasSuccessfulTransition failures
+         let ctx'' : BaseSearchContext σ κ σₕ := { res.base with violatingStates := newViolations ++ res.base.violatingStates }
+         match earlyTermination with
+         | some x => ⟨{ ctx'' with finished := some (.earlyTermination x) }, res.statesGenerated, res.seen, res.queue⟩
+         | none => ⟨{ ctx'' with statesFound := ctx''.statesFound + (sys.tr th curr).successes.length }, res.statesGenerated, res.seen, res.queue⟩) rep
+    generalize hres : (MapReduceSearchContextLocal.mk ctx generated seen q).processSuccessors globalSeen fpSt 0 (sys.tr th curr).successes = res at hbase ⊢
+    rcases res with ⟨ctx', generated', seen', q'⟩
+    dsimp only at hbase; subst ctx'
+    by_cases hfast : (sys.tr th curr).successes.length > 0 && (sys.tr th curr).failures.reverse.isEmpty
+    · simp only [hfast]
+      have ⟨hlen, hfail⟩ : 0 < (sys.tr th curr).successes.length ∧ (sys.tr th curr).failures = [] := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq, List.isEmpty_iff, List.reverse_eq_nil_iff] at hfast
+        exact hfast
+      have hnonempty : (!(sys.tr th curr).successes.isEmpty) = true := by
+        cases h : (sys.tr th curr).successes with
+        | nil => simp [h] at hlen
+        | cons _ _ => rfl
+      have hchk := checkViolationsAndMaybeTerminate_no_violation (κ := κ) params th fpSt curr ctx.completedDepth hpre'.1 hpre'.2
+      have hlog := MapReduceSearchContextLocal.processState_log_sound (globalSeen := globalSeen) hls hrep
+      simp only [MapReduceSearchContextLocal.processState, BaseSearchContext.processState, hnonempty, hfail, hchk,
+        List.nil_append, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hlog
+      have hcomm := mr_processSuccessors_with_base (globalSeen := globalSeen) fpSt 0 (sys.tr th curr).successes
+        ctx { ctx with statesFound := ctx.statesFound + (sys.tr th curr).successes.length } generated seen q
+      simp only [hres] at hcomm
+      simpa [hcomm] using hlog
+    · simp only [hfast]
+      have hrev : (sys.tr th curr).failures.reverse.reverse = (sys.tr th curr).failures := List.reverse_reverse _
+      have hnonempty : decide ((sys.tr th curr).successes.length > 0) = !(sys.tr th curr).successes.isEmpty := by
+        cases (sys.tr th curr).successes <;> rfl
+      rw [hrev, hnonempty]
+      rcases hchk : checkViolationsAndMaybeTerminate params th fpSt curr ctx.completedDepth
+          (!(sys.tr th curr).successes.isEmpty) (sys.tr th curr).failures with ⟨newViolations, earlyTermination⟩
+      rcases earlyTermination with _ | earlyReason
+      · dsimp only
+        have hlog := MapReduceSearchContextLocal.processState_log_sound (globalSeen := globalSeen) hls hrep
+        simp only [MapReduceSearchContextLocal.processState, BaseSearchContext.processState, hchk,
+          Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hlog
+        have hcomm := mr_processSuccessors_with_base (globalSeen := globalSeen) fpSt 0 (sys.tr th curr).successes
+          ctx { ctx with
+            violatingStates := newViolations ++ ctx.violatingStates
+            statesFound := ctx.statesFound + (sys.tr th curr).successes.length } generated seen q
+        simp only [hres] at hcomm
+        simpa [hcomm] using hlog
+      · dsimp only
+        have hsucc := MapReduceSearchContextLocal.processSuccessors_log_sound (globalSeen := globalSeen) hls hrep
+        rw [hres] at hsucc
+        have hchk_sound := checkViolationsAndMaybeTerminate_sound sys params (fpSt := fpSt) (curr := curr) ctx.completedDepth hrep
+        rw [hchk] at hchk_sound
+        obtain ⟨hvio_new, hterm_new⟩ := hchk_sound
+        refine ⟨⟨?_, ?_⟩, hsucc.entries_sound⟩
+        · intro v hv
+          rcases List.mem_append.mp hv with hv | hv
+          · exact hvio_new v hv
+          · exact hsucc.violations_sound v hv
+        · exact hterm_new earlyReason rfl
+
 end
 
 namespace LawfulMapReduceSearchContextLocal
@@ -256,9 +518,16 @@ private theorem processWorkQueue.subproof6 {α : Type u} {l : List α} :
 -- `{ a // a = f b }`, where `f` is like "applying `processState` for multiple iterations".
 -- Then the proof about the invariant can be extrinsic.
 
+@[specialize]
 def processWorkQueue
   {params : SearchParameters ρ σ} {th : ρ}
   {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (foldTr : MapReduceFoldTr ρ σ κ σₕ T)
+  (hfold : ∀ th' st initS onS initF onF,
+    foldTr th' st initS onS initF onF =
+      ((sys.tr th' st).successes.length,
+       (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
+       (sys.tr th' st).failures.foldl onF initF))
   {globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards}
   (queue : List (MapReduceQueueItem σₕ σ κ))
   {p q : MapReduceQueueItem σₕ σ κ → Prop} (h : ∀ x, q x ↔ p x ∨ x ∈ queue)
@@ -274,23 +543,30 @@ def processWorkQueue
       fun rep hrep => hl.2 rep fun c hc => hrep c ((h c).mpr (.inl hc))⟩
     else
       let ⟨fpSt, curr, entry⟩ := item
-      let v' := v.processState globalSeen params th fpSt curr (sys.tr th curr)
+      let v' := v.processStateStreaming (sys := sys) globalSeen params th foldTr fpSt curr
       -- CHECK Is this proper tail-recursive?
-      processWorkQueue rest
+      processWorkQueue foldTr hfold rest
         (by exact processWorkQueue.subproof2 h)
         (by exact processWorkQueue.subproof4 h_inqueue_reachable)
-        <| Subtype.mk v' ⟨hl.1.processState_progress fpSt curr entry
+        <| Subtype.mk v' ⟨hl.1.processStateStreaming_progress foldTr hfold fpSt curr entry
           (by exact processWorkQueue.subproof5 (α := MapReduceQueueItem σₕ σ κ) h_inqueue_reachable)
           (by exact processWorkQueue.subproof3 h_finished),
-          fun rep hrep => MapReduceSearchContextLocal.processState_log_sound
+          fun rep hrep => MapReduceSearchContextLocal.processStateStreaming_log_sound foldTr hfold
             (hl.2 rep fun c hc => hrep c (.inl hc)) (hrep ⟨fpSt, curr, entry⟩ (.inr rfl))⟩
 
 /-- Main worker entry point. Creates a neutral context and processes the work queue.
     This function is called by each parallel task. -/
+@[specialize]
 def bfsBigStep
   [Monad m] [MonadLiftT BaseIO m] [MonadLiftT IO m]
   (params : SearchParameters ρ σ) {th : ρ}
   (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th)
+  (foldTr : MapReduceFoldTr ρ σ κ σₕ T)
+  (hfold : ∀ th' st initS onS initF onF,
+    foldTr th' st initS onS initF onF =
+      ((sys.tr th' st).successes.length,
+       (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
+       (sys.tr th' st).failures.foldl onF initF))
   (globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards)
   (completedDepth : Nat)
   (queue : List (MapReduceQueueItem σₕ σ κ))
@@ -300,7 +576,7 @@ def bfsBigStep
     ⟨MapReduceSearchContextLocal.initial completedDepth,
       MapReduceSearchContextLocalInvariants.initial sys params globalSeen completedDepth,
       fun rep _ => MapReduceSearchContextLocal.LogSound.initial sys params completedDepth rep⟩
-  let res := lctx.processWorkQueue queue (by exact processWorkQueue.subproof6) h_inqueue_reachable
+  let res := lctx.processWorkQueue foldTr hfold queue (by exact processWorkQueue.subproof6) h_inqueue_reachable
   pure res
 
 end LawfulMapReduceSearchContextLocal
@@ -1156,13 +1432,21 @@ def LawfulMapReduceSearchContextMain.setCancelled {params : SearchParameters ρ 
     rfl⟩
 
 /-- The search loop of `breadthFirstSearchParallel`, from `mctx`. It returns only once the search
-has finished, so the context it returns records why. -/
+has finished, so the context it returns records why. Marked `@[specialize]` so the monomorphic
+streaming `foldTr` function specializes directly into the parallel worker loop. -/
+@[specialize]
 def breadthFirstSearchParallel.loop {m : Type → Type}
   [Monad m] [MonadLiftT BaseIO m] [MonadLiftT IO m]
   [∀ α, Lean.Order.CCPO (m α)] [Lean.Order.MonoBind m] [Display κ]
   (params : SearchParameters ρ σ)
   {th : ρ}
   (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th)
+  (foldTr : MapReduceFoldTr ρ σ κ σₕ T)
+  (hfold : ∀ th' st initS onS initF onF,
+    foldTr th' st initS onS initF onF =
+      ((sys.tr th' st).successes.length,
+       (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
+       (sys.tr th' st).failures.foldl onF initF))
   (parallelCfg : ParallelConfig)
   (progressInstanceId : Nat)
   (cancelToken : IO.CancelToken)
@@ -1204,7 +1488,7 @@ def breadthFirstSearchParallel.loop {m : Type → Type}
       -- as that might cause parallelism to vanish!!! Instead, the call should be defined
       -- in some other file.
       let tasks ← IteratedProd.taskSplit splitLists fun subList h_sublist_in =>
-        LawfulMapReduceSearchContextLocal.bfsBigStep params sys globalSeen completedDepth subList
+        LawfulMapReduceSearchContextLocal.bfsBigStep params sys foldTr hfold globalSeen completedDepth subList
           (by
             exact breadthFirstSearchParallel.subproof1 h_mctx.queue_sound splitLists
               (fun item hm => (ListSplit.splitList_mem_iff numSplits chunkSize numLarge tovisit item).mp hm) _ h_sublist_in)
@@ -1243,11 +1527,12 @@ def breadthFirstSearchParallel.loop {m : Type → Type}
         -- Check for cancellation/handoff at most once per second
         let newtime? ← checkCancellationWithoutPeriodicUpdate progressInstanceId lastUpdateTime 1000 cancelToken
         match newtime? with
-        | .updateTime t => breadthFirstSearchParallel.loop params sys parallelCfg progressInstanceId cancelToken mctx t
+        | .updateTime t => breadthFirstSearchParallel.loop params sys foldTr hfold parallelCfg progressInstanceId cancelToken mctx t
         | .searchCancelled => return mctx.setCancelled
-        | .noUpdate => breadthFirstSearchParallel.loop params sys parallelCfg progressInstanceId cancelToken mctx lastUpdateTime
+        | .noUpdate => breadthFirstSearchParallel.loop params sys foldTr hfold parallelCfg progressInstanceId cancelToken mctx lastUpdateTime
 partial_fixpoint
 
+@[inline]
 def breadthFirstSearchParallel {m : Type → Type}
   [Monad m] [MonadLiftT BaseIO m] [MonadLiftT IO m]
   [∀ α, Lean.Order.CCPO (m α)] [Lean.Order.MonoBind m] [Display κ]
@@ -1256,10 +1541,14 @@ def breadthFirstSearchParallel {m : Type → Type}
   (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th)
   (parallelCfg : ParallelConfig)
   (progressInstanceId : Nat)
-  (cancelToken : IO.CancelToken) :
+  (cancelToken : IO.CancelToken)
+  (folder : TransitionFolder sys := .ofTr sys) :
   m { mctx : LawfulMapReduceSearchContextMain (fp := fp) (Shard := Shard) (numShards := parallelCfg.numShards)
         sys params // mctx.val.base.finished.isSome } := do
-  let res ← breadthFirstSearchParallel.loop (fp := fp) params sys parallelCfg progressInstanceId cancelToken
+  let res ← breadthFirstSearchParallel.loop (fp := fp) params sys
+    (fun th' st initS onS initF onF => folder.foldTr th' st initS onS initF onF)
+    (fun th' st initS onS initF onF => folder.foldTr_eq th' st initS onS initF onF)
+    parallelCfg progressInstanceId cancelToken
     (Subtype.mk (MapReduceSearchContextMain.initial sys.initStates)
       ⟨MapReduceSearchContextMainInvariants.initial sys params, MapReduceSearchContextMain.LogSound.initial sys params⟩) 0
   -- Final update to ensure stats reflect finished state, with the depth of the last frontier
