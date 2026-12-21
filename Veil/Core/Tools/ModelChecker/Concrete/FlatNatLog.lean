@@ -858,47 +858,99 @@ theorem usize_lt_cap_to_slot_lt {mask res : USize} {n : Nat}
   rw [USize.toNat_add, USize.toNat_one, Nat.mod_eq_of_lt (by omega)] at hlt
   omega
 
+/-- Cold fallback: check/insert into `overflow` (only reached for key `0` or when `slots` hits `maxFlatCap`). -/
+@[noinline]
+def insertOverflow {κ : Type} (t : FlatNatLog κ) (k : Nat) (mkEntry : Unit → LogEntry Nat κ) :
+    Bool × FlatNatLog κ :=
+  if t.overflow.contains k then
+    (false, t)
+  else
+    (true, { t with overflow := t.overflow.insert k (mkEntry ()) })
+
+/-- Helper: finish `insertIfNew` given the probe result `res`. -/
+@[inline]
+def insertAtRes {κ : Type} (t : FlatNatLog κ) (k : Nat)
+    (mkEntry : Unit → LogEntry Nat κ) (res : USize) : Bool × FlatNatLog κ :=
+  let capU := t.mask + 1
+  if res == capU then
+    (false, t)
+  else if hres : res < capU then
+    if !t.overflow.isEmpty && t.overflow.contains k then
+      (false, t)
+    else
+      have hres' : res.toNat < t.slots.size := usize_lt_cap_to_slot_lt t.hsz t.hcap hres
+      let count' := t.count + 1
+      let t' : FlatNatLog κ := {
+        t with
+        slots := t.slots.uset res k hres'
+        count := count'
+        hsz := by rw [Array.size_uset]; exact t.hsz
+        entries := t.entries.push (k, mkEntry ())
+      }
+      if count' * 2 >= capU then
+        (true, t'.grow)
+      else
+        (true, t')
+  else
+    t.insertOverflow k mkEntry
+
+/-- Cold path of `insertIfNew` when the initial slot `start = mixSlot k t.mask` did not match `k`.
+    Handles empty-slot fast insert (`cur == sentinelNat`), linear probing on collision, and table growth. -/
+@[noinline]
+def insertIfNewMiss {κ : Type} (t : FlatNatLog κ) (k : Nat) (mkEntry : Unit → LogEntry Nat κ)
+    (start : USize) (cur : @& Nat) : Bool × FlatNatLog κ :=
+  let res :=
+    if cur == sentinelNat then
+      start
+    else
+      probeLoop t.slots t.mask t.hsz k t.mask ((start + 1) &&& t.mask) (usize_and_mask_lt t.hsz _)
+  t.insertAtRes k mkEntry res
+
 /-- Single-pass check-and-insert into `FlatNatLog κ`.
-    - On duplicate hit: returns `(false, t)` without destructuring `t`, with ZERO allocation
-      and ZERO calls to `mkEntry`.
-    - On new key: inserts `k` into `slots` in-place, pushes `(k, mkEntry ())` to `entries`,
-      grows `slots` if load factor reaches 50%, and returns `(true, t')`. -/
+    - On first-slot duplicate hit (~70-80% of all transitions): returns `(false, t)` inline
+      with ZERO function calls, ZERO heap allocation, and ZERO calls to `mkEntry`.
+    - On collision or new key: delegates to `@[noinline] insertIfNewMiss` so the caller
+      (`tryExploreNeighbor`) stays compact and L1i-resident. -/
 @[inline]
 def insertIfNew {κ : Type} (t : FlatNatLog κ) (k : Nat) (mkEntry : Unit → LogEntry Nat κ) :
     Bool × FlatNatLog κ :=
-  if hk : k ≠ sentinelNat then
+  if k != sentinelNat then
     let start := mixSlot k t.mask
-    let capU := t.mask + 1
-    let res := probeLoop t.slots t.mask t.hsz k capU start (mixSlot_lt t.hsz k)
-    if res == capU then
+    let cur := t.slots.uget start (mixSlot_lt t.hsz k)
+    if cur == k then
       (false, t)
-    else if hres : res < capU then
-      if !t.overflow.isEmpty && t.overflow.contains k then
-        (false, t)
-      else
-        have hres' : res.toNat < t.slots.size := usize_lt_cap_to_slot_lt t.hsz t.hcap hres
-        let count' := t.count + 1
-        let t' : FlatNatLog κ := {
-          t with
-          slots := t.slots.uset res k hres'
-          count := count'
-          hsz := by rw [Array.size_uset]; exact t.hsz
-          entries := t.entries.push (k, mkEntry ())
-        }
-        if count' * 2 >= capU then
-          (true, t'.grow)
-        else
-          (true, t')
     else
-      if t.overflow.contains k then
-        (false, t)
-      else
-        (true, { t with overflow := t.overflow.insert k (mkEntry ()) })
+      t.insertIfNewMiss k mkEntry start cur
   else
-    if t.overflow.contains k then
-      (false, t)
-    else
-      (true, { t with overflow := t.overflow.insert k (mkEntry ()) })
+    t.insertOverflow k mkEntry
+
+private theorem probeLoop_step_ne (slots : Array Nat) (mask : USize)
+    (hsz : mask.toNat + 1 = slots.size)
+    (hcap : mask.toNat + 1 ≤ maxFlatCap)
+    (k : Nat) (start : USize) (hstart : start.toNat < slots.size)
+    (hne : slots[start.toNat] ≠ k) :
+    (if slots[start.toNat] == sentinelNat then start
+     else probeLoop slots mask hsz k mask ((start + 1) &&& mask) (usize_and_mask_lt hsz _)) =
+    probeLoop slots mask hsz k (mask + 1) start hstart := by
+  have hcap_ne0 : ((mask + 1) == 0) = false := by
+    cases h : ((mask + 1) == 0)
+    · rfl
+    · have h0 : (mask + 1).toNat = 0 := by rw [beq_iff_eq.mp h]; rfl
+      have hszU := usize_numBits_ge
+      unfold maxFlatCap at hcap
+      rw [USize.toNat_add, USize.toNat_one, Nat.mod_eq_of_lt (by omega)] at h0
+      omega
+  have hsub : (mask + 1) - 1 = mask := by
+    apply usize_eq_of_toNat_eq
+    have hszU := usize_numBits_ge
+    unfold maxFlatCap at hcap
+    have h1 : (mask + 1).toNat = mask.toNat + 1 := by
+      rw [USize.toNat_add, USize.toNat_one, Nat.mod_eq_of_lt (by omega)]
+    rw [usize_toNat_sub_one (by omega), h1]; omega
+  conv => rhs; unfold probeLoop
+  have huget : slots.uget start hstart = slots[start.toNat] := rfl
+  have hne_b : (slots[start.toNat] == k) = false := beq_false_of_ne hne
+  simp only [hcap_ne0, Bool.false_eq_true, ↓reduceDIte, huget, hne_b, ↓reduceIte, hsub]
 
 /-- Helper: inserting `k ≠ sentinelNat` (not in `overflow`) at empty slot `res` preserves `WF`,
     extends `Mem` by `k`, and updates `lookup` via `lookUpdate`. -/
@@ -1007,11 +1059,11 @@ theorem insertIfNew_spec {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : Nat)
     (isNew = false → k ∈ t ∧ (∀ y, y ∈ t' ↔ y ∈ t) ∧ t'.lookup = t.lookup) ∧
     (isNew = true → k ∉ t ∧ (∀ y, y ∈ t' ↔ y ∈ t ∨ y = k) ∧ t'.lookup = lookUpdate t.lookup k (mkEntry ())) := by
   rcases t with ⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩
-  unfold insertIfNew
+  unfold insertIfNew insertOverflow insertIfNewMiss
   dsimp only
   by_cases hk : k = sentinelNat
-  · have hnk : ¬ k ≠ sentinelNat := fun h => h hk
-    simp only [hnk, ↓reduceDIte]
+  · have hnk : (k != sentinelNat) = false := by subst hk; rfl
+    simp only [hnk, Bool.false_eq_true, ↓reduceIte]
     by_cases hov : overflow.contains k = true
     · simp only [hov, ↓reduceIte]
       have hmemk : k ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩ : FlatNatLog κ) :=
@@ -1048,7 +1100,19 @@ theorem insertIfNew_spec {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : Nat)
             cases hf : entriesFindRev entries y entries.size (Nat.le_refl _) with
             | some e => rfl
             | none => rw [Std.HashMap.getElem?_insert]; simp [hne]
-  · simp only [hk, ne_eq, not_false_eq_true, ↓reduceDIte]
+  · have hkb : (k != sentinelNat) = true := bne_iff_ne.mpr hk
+    simp only [hkb, ↓reduceIte]
+    have huget : slots.uget (mixSlot k mask) (mixSlot_lt hsz k) = slots[(mixSlot k mask).toNat]'(mixSlot_lt hsz k) := rfl
+    rw [huget]
+    by_cases hhit : slots[(mixSlot k mask).toNat]'(mixSlot_lt hsz k) = k
+    · simp only [hhit, beq_self_eq_true, ↓reduceIte]
+      have hmemk : k ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩ : FlatNatLog κ) :=
+        Or.inl ⟨hk, (mixSlot k mask).toNat, mixSlot_lt hsz k, hhit⟩
+      exact ⟨hwf, fun _ => ⟨hmemk, fun _ => trivial, trivial⟩, fun h => by cases h⟩
+    have hhit_b : (slots[(mixSlot k mask).toNat]'(mixSlot_lt hsz k) == k) = false := beq_false_of_ne hhit
+    simp only [hhit_b, Bool.false_eq_true, ↓reduceIte]
+    rw [probeLoop_step_ne slots mask hsz hcap k (mixSlot k mask) (mixSlot_lt hsz k) hhit]
+    unfold insertAtRes insertOverflow; dsimp only
     have hfuel_toNat : (mask + 1).toNat = slots.size := by
       have hszU := usize_numBits_ge
       unfold maxFlatCap at hcap
@@ -1191,8 +1255,99 @@ class SequentialLog (σₕ : Type) [BEq σₕ] [Hashable σₕ] where
 instance (priority := low) {σₕ κ : Type} [BEq σₕ] [Hashable σₕ] [sl : SequentialLog σₕ] :
     Membership σₕ (sl.Table κ) := sl.memInst κ
 
-/-- High-priority flat unboxed table instance for `σₕ = Nat`. -/
-instance : SequentialLog Nat where
+private theorem lookUpdate_beq_eq {κ : Type} (b1 b2 : BEq Nat)
+    [hb1 : @LawfulBEq Nat b1] [hb2 : @LawfulBEq Nat b2]
+    (look : LogLookup Nat κ) (k : Nat) (e : LogEntry Nat κ) :
+    @lookUpdate κ Nat b1 look k e = @lookUpdate κ Nat b2 look k e := by
+  funext y
+  unfold lookUpdate
+  have hbeq : @BEq.beq Nat b1 k y = @BEq.beq Nat b2 k y := by
+    by_cases h : k = y
+    · subst h
+      rw [@BEq.rfl Nat b1 hb1.toReflBEq k, @BEq.rfl Nat b2 hb2.toReflBEq k]
+    · rw [@beq_false_of_ne Nat b1 hb1 _ _ h, @beq_false_of_ne Nat b2 hb2 _ _ h]
+  rw [hbeq]
+
+private theorem size_insertOverflow_existing {κ : Type} (t : FlatNatLog κ) (k : Nat) (mk : Unit → LogEntry Nat κ)
+    (h : (t.insertOverflow k mk).1 = false) : (t.insertOverflow k mk).2.size = t.size := by
+  unfold FlatNatLog.insertOverflow at h ⊢
+  cases hc : t.overflow.contains k
+  · rw [hc] at h; simp at h
+  · simp
+
+private theorem size_insertOverflow_new {κ : Type} (t : FlatNatLog κ) (k : Nat) (mk : Unit → LogEntry Nat κ)
+    (h : (t.insertOverflow k mk).1 = true) : (t.insertOverflow k mk).2.size = t.size + 1 := by
+  unfold FlatNatLog.insertOverflow at h ⊢
+  cases hc : t.overflow.contains k
+  · have hnotm : k ∉ t.overflow := fun hm => by rw [Std.HashMap.contains_iff_mem.mpr hm] at hc; cases hc
+    simp only [Bool.false_eq_true, ↓reduceIte, FlatNatLog.size]
+    rw [Std.HashMap.size_insert]; simp [hnotm]; omega
+  · rw [hc] at h; simp at h
+
+private theorem size_insertAtRes_existing {κ : Type} (t : FlatNatLog κ) (k : Nat) (mk : Unit → LogEntry Nat κ)
+    (r : USize) (h : (t.insertAtRes k mk r).1 = false) : (t.insertAtRes k mk r).2.size = t.size := by
+  unfold FlatNatLog.insertAtRes at h ⊢
+  dsimp only at h ⊢
+  cases h1 : (r == t.mask + 1)
+  · rw [h1] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢
+    by_cases h2 : r < t.mask + 1
+    · simp only [h2, ↓reduceDIte] at h ⊢
+      cases hov : (!t.overflow.isEmpty && t.overflow.contains k)
+      · rw [hov] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        split at h <;> cases h
+      · simp
+    · simp only [h2, ↓reduceDIte] at h ⊢
+      exact size_insertOverflow_existing t k mk h
+  · simp
+
+private theorem size_insertAtRes_new {κ : Type} (t : FlatNatLog κ) (k : Nat) (mk : Unit → LogEntry Nat κ)
+    (r : USize) (h : (t.insertAtRes k mk r).1 = true) : (t.insertAtRes k mk r).2.size = t.size + 1 := by
+  unfold FlatNatLog.insertAtRes at h ⊢
+  dsimp only at h ⊢
+  cases h1 : (r == t.mask + 1)
+  · rw [h1] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢
+    by_cases h2 : r < t.mask + 1
+    · simp only [h2, ↓reduceDIte] at h ⊢
+      cases hov : (!t.overflow.isEmpty && t.overflow.contains k)
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        split
+        · unfold FlatNatLog.grow; dsimp only
+          split <;> simp [FlatNatLog.size] <;> omega
+        · simp [FlatNatLog.size]; omega
+      · rw [hov] at h; simp at h
+    · simp only [h2, ↓reduceDIte] at h ⊢
+      exact size_insertOverflow_new t k mk h
+  · rw [h1] at h; simp at h
+
+theorem FlatNatLog.size_insertIfNew_existing {κ : Type} (t : FlatNatLog κ) (k : Nat) (mk : Unit → LogEntry Nat κ)
+    (h : (t.insertIfNew k mk).1 = false) : (t.insertIfNew k mk).2.size = t.size := by
+  unfold FlatNatLog.insertIfNew at h ⊢
+  dsimp only at h ⊢
+  cases hk : (k != sentinelNat)
+  · rw [hk] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢
+    exact size_insertOverflow_existing t k mk h
+  · rw [hk] at h; simp only [↓reduceIte] at h ⊢
+    cases hhit : (t.slots.uget (mixSlot k t.mask) (mixSlot_lt t.hsz k) == k)
+    · rw [hhit] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢
+      exact size_insertAtRes_existing t k mk _ h
+    · simp
+
+theorem FlatNatLog.size_insertIfNew_new {κ : Type} (t : FlatNatLog κ) (k : Nat) (mk : Unit → LogEntry Nat κ)
+    (h : (t.insertIfNew k mk).1 = true) : (t.insertIfNew k mk).2.size = t.size + 1 := by
+  unfold FlatNatLog.insertIfNew at h ⊢
+  dsimp only at h ⊢
+  cases hk : (k != sentinelNat)
+  · rw [hk] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢
+    exact size_insertOverflow_new t k mk h
+  · rw [hk] at h; simp only [↓reduceIte] at h ⊢
+    cases hhit : (t.slots.uget (mixSlot k t.mask) (mixSlot_lt t.hsz k) == k)
+    · rw [hhit] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢
+      exact size_insertAtRes_new t k mk _ h
+    · rw [hhit] at h; simp at h
+
+/-- High-priority flat unboxed table instance for `σₕ = Nat`, matching any lawful `BEq Nat`
+    and `Hashable Nat` (e.g. abstracted via `StateFingerprint.toBEq` / `toHashable`). -/
+instance [b : BEq Nat] [hb : @LawfulBEq Nat b] [h : Hashable Nat] : @SequentialLog Nat b h where
   Table := FlatNatLog
   memInst _ := inferInstance
   empty := FlatNatLog.empty
@@ -1207,75 +1362,12 @@ instance : SequentialLog Nat where
   mem_iff_isSome_lookup := FlatNatLog.mem_iff_isSome_lookup
   insertIfNew_wf hwf k mk := (FlatNatLog.insertIfNew_spec hwf k mk).1
   insertIfNew_existing hwf k mk h := (FlatNatLog.insertIfNew_spec hwf k mk).2.1 h
-  insertIfNew_new hwf k mk h := (FlatNatLog.insertIfNew_spec hwf k mk).2.2 h
+  insertIfNew_new hwf k mk h := by
+    obtain ⟨hn, hm, hl⟩ := (FlatNatLog.insertIfNew_spec hwf k mk).2.2 h
+    exact ⟨hn, hm, hl.trans (lookUpdate_beq_eq instBEqOfDecidableEq b _ _ _)⟩
   size_empty := by simp [FlatNatLog.size, FlatNatLog.empty]
-  size_insertIfNew_existing := by
-    intro κ t hwf k mk h
-    rcases t with ⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩
-    unfold FlatNatLog.insertIfNew at h ⊢
-    dsimp only at h ⊢
-    split at h
-    · rename_i hk
-      split <;> [skip; contradiction]
-      split at h
-      · rename_i hc; simp [hc]
-      · rename_i hnc
-        simp only [hnc, Bool.false_eq_true, ↓reduceIte]
-        split at h
-        · rename_i hres
-          simp only [hres, ↓reduceDIte]
-          split at h
-          · rename_i hov; simp [hov]
-          · split at h <;> cases h
-        · rename_i hnres
-          simp only [hnres, ↓reduceDIte]
-          split at h
-          · rename_i hov; simp [hov]
-          · cases h
-    · rename_i hnk
-      split <;> [contradiction; skip]
-      split at h
-      · rename_i hov; simp [hov]
-      · cases h
-  size_insertIfNew_new := by
-    intro κ t hwf k mk h
-    rcases t with ⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩
-    unfold FlatNatLog.insertIfNew at h ⊢
-    dsimp only at h ⊢
-    split at h
-    · rename_i hk
-      split <;> [skip; contradiction]
-      split at h
-      · cases h
-      · rename_i hnc
-        simp only [hnc, Bool.false_eq_true, ↓reduceIte]
-        split at h
-        · rename_i hres
-          simp only [hres, ↓reduceDIte]
-          split at h
-          · cases h
-          · rename_i hnov
-            simp only [hnov, Bool.false_eq_true, ↓reduceIte]
-            split
-            · unfold FlatNatLog.grow; dsimp only
-              split <;> simp [FlatNatLog.size] <;> omega
-            · simp [FlatNatLog.size]; omega
-        · rename_i hnres
-          simp only [hnres, ↓reduceDIte]
-          split at h
-          · cases h
-          · rename_i hnotc
-            simp only [hnotc, Bool.false_eq_true, ↓reduceIte, FlatNatLog.size]
-            have hnotm : k ∉ overflow := fun hm => hnotc (Std.HashMap.contains_iff_mem.mpr hm)
-            rw [Std.HashMap.size_insert]; simp [hnotm]; omega
-    · rename_i hnk
-      split <;> [contradiction; skip]
-      split at h
-      · cases h
-      · rename_i hnotc
-        simp only [hnotc, Bool.false_eq_true, ↓reduceIte, FlatNatLog.size]
-        have hnotm : k ∉ overflow := fun hm => hnotc (Std.HashMap.contains_iff_mem.mpr hm)
-        rw [Std.HashMap.size_insert]; simp [hnotm]; omega
+  size_insertIfNew_existing _ k mk h := FlatNatLog.size_insertIfNew_existing _ k mk h
+  size_insertIfNew_new _ k mk h := FlatNatLog.size_insertIfNew_new _ k mk h
 
 /-- Low-priority fallback instance using `Std.HashMap` for arbitrary fingerprint types `σₕ`. -/
 instance (priority := low) {σₕ : Type} [BEq σₕ] [LawfulBEq σₕ] [Hashable σₕ] [LawfulHashable σₕ] :
