@@ -33,6 +33,32 @@ variable {ρ σ κ σₕ : Type} {T : Type → Type} [fp : StateFingerprint σ �
 def MapReduceSearchContextLocal.hasFinished (lctx : MapReduceSearchContextLocal σ κ σₕ T) : Bool :=
   lctx.base.hasFinished
 
+/-- Non-erased single-threaded box around `globalSeen` allocated once per worker task.
+Capturing this box (instead of the multi-threaded `globalSeen` directly) in the `foldTr`
+callback ensures `lean_apply_4` only touches a thread-local non-atomic refcount instead of
+bouncing `globalSeen`'s atomic refcount across all cores on every transition. -/
+private structure LocalGlobalSeenBox (σₕ κ Shard : Type) [Hashable σₕ] [Membership σₕ Shard]
+    (numShards : PosUSize) where
+  val : MapReduceGlobalSeen σₕ κ Shard numShards
+  tag : UInt8 := 0
+
+/-- Out-of-line borrowed membership check on `globalSeen`. Keeping this `@[noinline]` prevents
+Lean's reuse analysis from taking an owned reference to `globalSeen` or its shard inside the
+worker's hot loop, eliminating cross-thread atomic RC traffic on every generated transition. -/
+@[noinline, specialize]
+private def globalSeenContains {σₕ κ Shard : Type} [BEq σₕ] [Hashable σₕ] [Membership σₕ Shard]
+    [KeyShard σₕ Shard] {numShards : PosUSize}
+    (gs : @& MapReduceGlobalSeen σₕ κ Shard numShards) (k : @& σₕ) : Bool :=
+  gs.contains k
+
+private theorem globalSeenContains_eq {σₕ κ Shard : Type} [BEq σₕ] [Hashable σₕ] [Membership σₕ Shard]
+    [KeyShard σₕ Shard] {numShards : PosUSize}
+    (gs : MapReduceGlobalSeen σₕ κ Shard numShards) (k : σₕ) :
+    globalSeenContains gs k = gs.contains k := rfl
+
+attribute [local simp] globalSeenContains_eq
+attribute [local grind =] globalSeenContains_eq
+
 section
 
 variable (globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards)
@@ -53,7 +79,22 @@ def MapReduceSearchContextLocal.tryExploreNeighbor
   let ⟨ctx, generated, seen, q⟩ := lctx
   let generated := LabelTable.modify label (· + 1) generated
   let fingerprint := fp.view succ
-  if globalSeen.contains fingerprint || seen.contains fingerprint then
+  if globalSeenContains globalSeen fingerprint || seen.contains fingerprint then
+    ⟨ctx, generated, seen, q⟩
+  else
+    ⟨ctx, generated, seen.insert fingerprint, ⟨fingerprint, succ, .step fpSt label idx⟩ :: q⟩
+
+/-- Borrowed-box variant of `tryExploreNeighbor` for the streaming `foldTr` callback. -/
+@[inline]
+private def MapReduceSearchContextLocal.tryExploreNeighborBoxed
+  (gsBox : @& LocalGlobalSeenBox σₕ κ Shard numShards)
+  (fpSt : @& σₕ) (idx : Nat)
+  (lctx : MapReduceSearchContextLocal σ κ σₕ T)
+  (label : @& κ) (succ : σ) : MapReduceSearchContextLocal σ κ σₕ T :=
+  let ⟨ctx, generated, seen, q⟩ := lctx
+  let generated := LabelTable.modify label (· + 1) generated
+  let fingerprint := fp.view succ
+  if globalSeenContains gsBox.val fingerprint || seen.contains fingerprint then
     ⟨ctx, generated, seen, q⟩
   else
     ⟨ctx, generated, seen.insert fingerprint, ⟨fingerprint, succ, .step fpSt label idx⟩ :: q⟩
@@ -129,6 +170,55 @@ def MapReduceSearchContextLocal.processStateStreaming
         ⟨{ ctx'' with finished := some (.earlyTermination x) }, generated', seen', q'⟩
       | none =>
         ⟨{ ctx'' with statesFound := ctx''.statesFound + numSuccs }, generated', seen', q'⟩
+
+/-- Process a single state in a parallel worker by streaming its transitions through `foldTr`
+directly into `lctx`, capturing the thread-local `gsBox` instead of the multi-threaded
+`globalSeen` directly so `lean_apply_4` never bounces `globalSeen`'s atomic refcount. -/
+@[inline]
+private def MapReduceSearchContextLocal.processStateStreamingBoxed
+  (gsBox : @& LocalGlobalSeenBox σₕ κ Shard numShards)
+  (params : SearchParameters ρ σ) (th : ρ)
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (foldTr : MapReduceFoldTr ρ σ κ σₕ T)
+  (fpSt : σₕ) (curr : σ)
+  (lctx : MapReduceSearchContextLocal σ κ σₕ T) : MapReduceSearchContextLocal σ κ σₕ T :=
+  let safetyViolations := violatedInvariantNames params th curr
+  let completedDepth := lctx.base.completedDepth
+  let depthBoundHit := params.earlyTerminationConditions.any fun
+    | .reachedDepthBound bound => completedDepth >= bound
+    | _ => false
+  if !safetyViolations.isEmpty || depthBoundHit then
+    lctx.processState gsBox.val params th fpSt curr (sys.tr th curr)
+  else
+    let (numSuccs, ⟨ctx', generated', seen', q'⟩, failuresRev) :=
+      foldTr th curr lctx
+        (fun i current_lctx label postState =>
+          MapReduceSearchContextLocal.tryExploreNeighborBoxed gsBox fpSt i current_lctx label postState)
+        ([] : List (FailedTransition κ Int σ))
+        (fun fs f => f :: fs)
+    if numSuccs > 0 && failuresRev.isEmpty then
+      ⟨{ ctx' with statesFound := ctx'.statesFound + numSuccs }, generated', seen', q'⟩
+    else
+      let failures := failuresRev.reverse
+      let hasSuccessfulTransition := numSuccs > 0
+      let (newViolations, earlyTermination) :=
+        checkViolationsAndMaybeTerminate params th fpSt curr completedDepth hasSuccessfulTransition failures
+      let ctx'' : BaseSearchContext σ κ σₕ := { ctx' with violatingStates := newViolations ++ ctx'.violatingStates }
+      match earlyTermination with
+      | some x =>
+        ⟨{ ctx'' with finished := some (.earlyTermination x) }, generated', seen', q'⟩
+      | none =>
+        ⟨{ ctx'' with statesFound := ctx''.statesFound + numSuccs }, generated', seen', q'⟩
+
+private theorem MapReduceSearchContextLocal.processStateStreamingBoxed_eq
+  (gsBox : LocalGlobalSeenBox σₕ κ Shard numShards)
+  (params : SearchParameters ρ σ) (th : ρ)
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (foldTr : MapReduceFoldTr ρ σ κ σₕ T)
+  (fpSt : σₕ) (curr : σ)
+  (lctx : MapReduceSearchContextLocal σ κ σₕ T) :
+  lctx.processStateStreamingBoxed (sys := sys) gsBox params th foldTr fpSt curr =
+    lctx.processStateStreaming (sys := sys) gsBox.val params th foldTr fpSt curr := rfl
 
 end
 
@@ -579,6 +669,104 @@ def bfsBigStep
   let res := lctx.processWorkQueue foldTr hfold queue (by exact processWorkQueue.subproof6) h_inqueue_reachable
   pure res
 
+/-- Compact worker output returned across the task boundary. Unlike `MapReduceSearchContextLocal`,
+it omits the worker-local deduplication `seen : Std.HashSet σₕ` so `seen` is freed in parallel on
+the worker's own thread and never walked by `lean_mark_mt` under the global task-manager mutex. -/
+structure MapReduceWorkerResult (σ κ σₕ : Type) (T : Type → Type) [fp : StateFingerprint σ σₕ]
+    [LabelTable κ T] where
+  base : BaseSearchContext σ κ σₕ
+  statesGenerated : T Nat
+  queue : List (MapReduceQueueItem σₕ σ κ)
+
+abbrev LawfulMapReduceWorkerResult
+    {params : SearchParameters ρ σ} {th : ρ}
+    (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th)
+    (globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards)
+    (visited : MapReduceQueueItem σₕ σ κ → Prop) : Type :=
+  Subtype (α := MapReduceWorkerResult σ κ σₕ T) fun res =>
+    ∃ seen : Std.HashSet σₕ,
+      let lctx : MapReduceSearchContextLocal σ κ σₕ T := ⟨res.base, res.statesGenerated, seen, res.queue⟩
+      MapReduceSearchContextLocalInvariants sys params globalSeen visited lctx ∧
+      ∀ rep : σₕ → Option σ, (∀ c, visited c → rep c.fingerprint = some c.state) → lctx.LogSound sys params rep
+
+@[specialize]
+private def processWorkQueueBoxed
+  {params : SearchParameters ρ σ} {th : ρ}
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (foldTr : MapReduceFoldTr ρ σ κ σₕ T)
+  (hfold : ∀ th' st initS onS initF onF,
+    foldTr th' st initS onS initF onF =
+      ((sys.tr th' st).successes.length,
+       (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
+       (sys.tr th' st).failures.foldl onF initF))
+  (gsBox : @& LocalGlobalSeenBox σₕ κ Shard numShards)
+  (queue : List (MapReduceQueueItem σₕ σ κ))
+  {p q : MapReduceQueueItem σₕ σ κ → Prop} (h : ∀ x, q x ↔ p x ∨ x ∈ queue)
+  (h_inqueue_reachable : ∀ item ∈ queue, sys.reachable item.state)
+  (lctx : LawfulMapReduceSearchContextLocal (κ := κ) sys params gsBox.val p) :
+    LawfulMapReduceSearchContextLocal (κ := κ) sys params gsBox.val q :=
+  let ⟨v, hl⟩ := lctx
+  match queue with
+  | [] => ⟨v, by simpa [← processWorkQueue.subproof1 h] using hl⟩
+  | item :: rest =>
+    if h_finished : v.hasFinished
+    then ⟨v, hl.1.finished_change_visited_pred_in_invs h_finished,
+      fun rep hrep => hl.2 rep fun c hc => hrep c ((h c).mpr (.inl hc))⟩
+    else
+      let ⟨fpSt, curr, entry⟩ := item
+      let v' := v.processStateStreamingBoxed (sys := sys) gsBox params th foldTr fpSt curr
+      processWorkQueueBoxed foldTr hfold gsBox rest
+        (by exact processWorkQueue.subproof2 h)
+        (by exact processWorkQueue.subproof4 h_inqueue_reachable)
+        <| Subtype.mk v' ⟨hl.1.processStateStreaming_progress foldTr hfold fpSt curr entry
+          (by exact processWorkQueue.subproof5 (α := MapReduceQueueItem σₕ σ κ) h_inqueue_reachable)
+          (by exact processWorkQueue.subproof3 h_finished),
+          fun rep hrep => MapReduceSearchContextLocal.processStateStreaming_log_sound foldTr hfold
+            (hl.2 rep fun c hc => hrep c (.inl hc)) (hrep ⟨fpSt, curr, entry⟩ (.inr rfl))⟩
+
+/-- Create an empty local context with a pre-sized `seen` hash set to avoid repeated resizing. -/
+@[inline]
+private def initialLocalWithCap (completedDepth : Nat) (seenCap : Nat) : MapReduceSearchContextLocal σ κ σₕ T :=
+  ⟨{ violatingStates := [],
+     finished := none,
+     currentFrontierDepth := completedDepth + 1,
+     statesFound := 0 }, LabelTable.replicate (κ := κ) 0, Std.HashSet.emptyWithCapacity seenCap, []⟩
+
+/-- Worker entry point that wraps `globalSeen` in a thread-local `LocalGlobalSeenBox` (eliminating
+atomic RC bouncing in `lean_apply_4`), pre-sizes `seen`, and drops `seen` on the worker thread
+before returning (eliminating `lean_mark_mt` on `seen` and cross-thread freeing). -/
+@[specialize]
+def bfsBigStepWorker
+  [Monad m] [MonadLiftT BaseIO m] [MonadLiftT IO m]
+  (params : SearchParameters ρ σ) {th : ρ}
+  (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th)
+  (foldTr : MapReduceFoldTr ρ σ κ σₕ T)
+  (hfold : ∀ th' st initS onS initF onF,
+    foldTr th' st initS onS initF onF =
+      ((sys.tr th' st).successes.length,
+       (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
+       (sys.tr th' st).failures.foldl onF initF))
+  (globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards)
+  (completedDepth : Nat)
+  (seenCap : Nat)
+  (queue : List (MapReduceQueueItem σₕ σ κ))
+  (h_inqueue_reachable : ∀ item ∈ queue, sys.reachable item.state) :
+  m (LawfulMapReduceWorkerResult (fp := fp) (T := T) (Shard := Shard) (numShards := numShards)
+      (params := params) sys globalSeen (· ∈ queue)) :=
+  let gsBox : LocalGlobalSeenBox σₕ κ Shard numShards := ⟨globalSeen, 0⟩
+  let lctx : LawfulMapReduceSearchContextLocal sys params gsBox.val (fun _ => False) :=
+    ⟨initialLocalWithCap completedDepth seenCap,
+      by
+        simp [initialLocalWithCap]
+        constructor; on_goal 1 => constructor
+        all_goals (try solve | intros; grind),
+      fun rep _ => by
+        constructor; on_goal 1 => constructor
+        all_goals simp [initialLocalWithCap, TerminationSound]⟩
+  let ⟨⟨base, generated, seen, q⟩, hl⟩ :=
+    processWorkQueueBoxed foldTr hfold gsBox queue (by exact processWorkQueue.subproof6) h_inqueue_reachable lctx
+  pure ⟨⟨base, generated, q⟩, ⟨seen, hl⟩⟩
+
 end LawfulMapReduceSearchContextLocal
 
 /-! ### The merge of a layer, shard by shard
@@ -613,11 +801,16 @@ def LayerBuckets.add (b : LayerBuckets σ κ σₕ numShards) (i : Nat) (x : Map
 
 -- CHECK Might be easier to prove by connecting to `distributeInto`?
 /-- Number the items of `lists` in the order of `lists.flatten` and put the numbers in buckets by
-the shard of the item's fingerprint. -/
+the shard of the item's fingerprint, pre-sizing `items` and each shard bucket to avoid repeated
+array reallocations. -/
 @[inline]
 def bucketsOf (numShards : PosUSize) (lists : List (List (MapReduceQueueItem σₕ σ κ))) :
     LayerBuckets σ κ σₕ numShards :=
-  lists.foldl (init := ⟨#[], .replicateUSize numShards #[]⟩) fun acc l =>
+  let total := lists.foldl (init := 0) fun acc l => acc + l.length
+  let perShard := total / numShards.val.toNat + 16
+  let initBuckets : VectorUSize (Array Nat) numShards :=
+    ⟨Array.ofFn (n := numShards.val.toNat) fun _ => Array.emptyWithCapacity perShard, by simp⟩
+  lists.foldl (init := ⟨Array.emptyWithCapacity total, initBuckets⟩) fun acc l =>
     -- the items of `l` come after those of the lists before it
     l.foldlIdx (start := acc.items.size) (init := acc) fun i acc x => acc.add i x
 
@@ -656,7 +849,7 @@ theorem LayerBuckets.items_foldlIdx (l : List (MapReduceQueueItem σₕ σ κ)) 
 theorem bucketsOf_spec (numShards : PosUSize) (lists : List (List (MapReduceQueueItem σₕ σ κ))) :
     (bucketsOf numShards lists).Spec := by
   apply List.foldlRecOn (motive := LayerBuckets.Spec)
-  · intro s hs j ; simp [VectorUSize.uget_replicateUSize]
+  · intro s hs j ; simp [VectorUSize.uget, Array.uget]
   · intro b hb l _ ; exact LayerBuckets.spec_foldlIdx l b hb
 
 omit σ κ σₕ fp in
@@ -773,7 +966,9 @@ records it. -/
 @[inline]
 def mergeShard (items : Array (MapReduceQueueItem σₕ σ κ))
     (bucket : IndexArray items.size) (shard : Shard) : ShardMerge Shard T items.size :=
-  bucket.val.attach.foldl (init := ⟨⟨#[], by simp⟩, shard, LabelTable.replicate (κ := κ) 0⟩) fun acc ⟨i, hi⟩ =>
+  bucket.val.attach.foldl
+    (init := ⟨⟨Array.emptyWithCapacity bucket.val.size, by simp⟩, shard, LabelTable.replicate (κ := κ) 0⟩)
+    fun acc ⟨i, hi⟩ =>
     have hlt := bucket.property i hi
     let x := items[i]
     if KeyShard.contains acc.shard x.fingerprint then acc
@@ -1090,6 +1285,251 @@ def MapReduceSearchContextMain.mergeWithLocalOnes
   let mbase := workers.foldl (init := mctx.base) BaseSearchContext.mergeWorker
   let statesGenerated := workers.foldl (init := mctx.statesGenerated) (addLabelCountsOf (κ := κ) (·.statesGenerated))
   MapReduceSearchContextMain.mergeLayer { mctx with base := mbase, statesGenerated } (workers.map (·.queue))
+
+/-- Spawn a thunked `IO` action on a background task, handing its result back through a dedicated
+`IO.Ref` so `lean_mark_mt` runs in parallel on the worker thread *outside* Lean's global
+`task_manager` mutex (the `Task` itself returns scalar `Unit`).
+Marked `@[noinline]` with a `Unit → IO α` thunk so Lean's compiler can NEVER hoist pure work
+out of `IO.asTask` onto the spawning thread! -/
+@[noinline]
+private def spawnViaRef {α : Type} (act : Unit → IO α) :
+    IO (IO.Ref (Option α) × Task (Except IO.Error Unit)) := do
+  let ref ← IO.mkRef (none : Option α)
+  let task ← IO.asTask do
+    let v ← act ()
+    ref.set (some v)
+  pure (ref, task)
+
+/-- Spawn one `IO.asTask` per element via `spawnViaRef`. -/
+@[specialize]
+private def taskSplitViaRef {α : Type} {β : α → Type}
+    [Monad m] [MonadLiftT BaseIO m] [MonadLiftT IO m]
+    (as : List α) (f : (a : α) → a ∈ as → IO (β a)) :
+    m (IteratedProd (as.map fun a => IO.Ref (Option (β a)) × Task (Except IO.Error Unit))) :=
+  IteratedProd.ofListMWithMem (as := as) fun a ha => liftM (m := IO) (spawnViaRef fun () => f a ha)
+
+/-- Join tasks spawned by `taskSplitViaRef` and take their results out of their `IO.Ref`s. -/
+@[specialize]
+private def awaitViaRef {α : Type} {as : List α} {β : α → Type}
+    [Monad m] [MonadLiftT BaseIO m] [MonadLiftT IO m]
+    (handles : IteratedProd (as.map fun a => IO.Ref (Option (β a)) × Task (Except IO.Error Unit))) :
+    m (IteratedProd (as.map β)) :=
+  IteratedProd.mapM (as := as) (T₁ := fun a => IO.Ref (Option (β a)) × Task (Except IO.Error Unit)) (T₂ := β)
+    (fun (ref, task) => liftM (m := IO) do
+      IO.ofExcept task.get
+      match ← ref.swap none with
+      | some v => pure v
+      | none => throw (IO.userError "parallel worker task finished without writing result"))
+    handles
+
+/-- Proof-carrying parallel `VectorUSize` zip using `IO.Ref` handoff so `lean_mark_mt` on each
+updated shard runs concurrently on all cores instead of serializing under Lean's global
+`task_manager` mutex. Consumes `v.val.toList.zip w.val.toList` so each shard is unshared when
+passed to `f` (matching `VectorUSize.zipPar`). -/
+@[specialize]
+private def zipParViaRefVerified {α β γ : Type} {n : PosUSize}
+    (v : VectorUSize α n) (w : VectorUSize β n) (f : α → β → γ) (usePar : Bool) :
+    IO { r : VectorUSize γ n // r = v.zipPar w f } := do
+  let pairs := v.val.toList.zip w.val.toList
+  if !usePar then
+    let listVals := pairs.map fun (a, b) => f a b
+    let arr := listVals.toArray
+    have hsz : arr.size = n.val.toNat := by simp [arr, listVals, pairs, v.property, w.property]
+    pure ⟨⟨arr, hsz⟩, VectorUSize.ext_uget fun i hi => by
+      rw [VectorUSize.uget_zipPar]
+      simp [arr, listVals, pairs, VectorUSize.uget, Array.uget]⟩
+  else
+    let handles ← IteratedProd.ofListM (as := pairs)
+      (β := fun p => IO.Ref (Option { g : γ // g = f p.1 p.2 }) × Task (Except IO.Error Unit))
+      (fun (a, b) => spawnViaRef fun () => pure ⟨f a b, rfl⟩)
+    -- Index by erased predicates `(· = f p.1 p.2)` instead of `pairs`, so `pairs` is dropped
+    -- immediately and does not hold a second reference to the shards while tasks run!
+    let pPreds : List (γ → Prop) := pairs.map fun p g => g = f p.1 p.2
+    let handles : IteratedProd (pPreds.map fun P =>
+        IO.Ref (Option (Subtype P)) × Task (Except IO.Error Unit)) := by
+      simp only [pPreds, List.map_map]; exact handles
+    let vals ← IteratedProd.mapM (as := pPreds)
+      (T₁ := fun P => IO.Ref (Option (Subtype P)) × Task (Except IO.Error Unit))
+      (T₂ := fun P => Subtype P)
+      (fun (ref, task) => do
+        IO.ofExcept task.get
+        match ← ref.swap none with
+        | some v => pure v
+        | none => throw (IO.userError "shard merge task finished without writing result"))
+      handles
+    let listVals := IteratedProd.subtypesToList vals
+    have h_ext := IteratedProd.externalize_proofs vals
+    let arr := listVals.toArray
+    have hplen : pairs.length = n.val.toNat := by simp [pairs, v.property, w.property]
+    have hsz : arr.size = n.val.toNat := by simp [arr, listVals, h_ext.1, pPreds, hplen]
+    let r : VectorUSize γ n := ⟨arr, hsz⟩
+    pure ⟨r, VectorUSize.ext_uget fun i hi => by
+      have hi_idx : i.toNat < pPreds.length := by simp [pPreds, hplen]; exact hi
+      have hle : pPreds.length ≤ listVals.length := by simp [listVals, h_ext.1]
+      have hzip : (pPreds[i.toNat]'hi_idx, listVals[i.toNat]'(Nat.lt_of_lt_of_le hi_idx hle)) ∈ pPreds.zip listVals := by
+        clear hsz r arr h_ext hplen
+        generalize pPreds = l1 at hi_idx hle ⊢
+        generalize listVals = l2 at hle ⊢
+        generalize i.toNat = k at hi_idx ⊢
+        induction l1 generalizing k l2 with
+        | nil => simp at hi_idx
+        | cons a l1 ih =>
+          cases l2 with
+          | nil => simp at hle
+          | cons b l2 =>
+            cases k with
+            | zero => exact .head _
+            | succ k =>
+              simp only [List.length_cons] at hle hi_idx
+              exact .tail _ (ih l2 (by omega) k (by omega))
+      have heq := h_ext.2 _ _ hzip
+      have hp : pPreds[i.toNat]'hi_idx = (fun g => g = f (v.uget i hi) (w.uget i hi)) := by
+        simp [pPreds, pairs, VectorUSize.uget, Array.uget]
+      rw [hp] at heq
+      have hget : r.uget i hi = listVals[i.toNat]'(Nat.lt_of_lt_of_le hi_idx hle) := rfl
+      rw [hget, VectorUSize.uget_zipPar]
+      exact heq⟩
+
+/-- `IO` counterpart of `mergeLayer` that executes shard merges via `zipParViaRefVerified`
+and returns a kernel-verified proof of equality with `mctx.mergeLayer lists`. -/
+@[specialize]
+private def MapReduceSearchContextMain.mergeLayerIO :
+    (mctx : MapReduceSearchContextMain σ κ σₕ T Shard numShards) →
+    (lists : List (List (MapReduceQueueItem σₕ σ κ))) → (usePar : Bool) →
+    IO { res : MapReduceSearchContextMain σ κ σₕ T Shard numShards // res = mctx.mergeLayer lists }
+  | ⟨ctx, generated, dist, len, q, globalSeen⟩, lists, usePar => do
+  let size := globalSeen.size
+  let b := lawfulBucketsOf numShards lists
+  let ⟨merges, hmerges⟩ ← zipParViaRefVerified b.boundedBuckets globalSeen.shards (mergeShard b.val.items) usePar
+  let seen : MapReduceGlobalSeen σₕ κ Shard numShards :=
+    .ofMap merges ShardMerge.shard (by rw [hmerges]; exact mergeShards_keys globalSeen)
+  let dist' := merges.val.foldl (init := dist) (addLabelCountsOf (κ := κ) (·.distinctStates))
+  let res : MapReduceSearchContextMain σ κ σₕ T Shard numShards :=
+    ⟨ctx, generated, dist', len + (seen.size - size),
+      reorderUsingMarks b.val.items (merges.val.map (·.kept)) q, seen⟩
+  pure ⟨res, by
+    unfold MapReduceSearchContextMain.mergeLayer
+    dsimp only [res, seen, dist', size, b]
+    cases hmerges
+    rfl⟩
+
+/-- Merge the compact worker results (`MapReduceWorkerResult`, without `seen`) into the main context. -/
+def MapReduceSearchContextMain.mergeWithWorkerResults
+  {params : SearchParameters ρ σ} {th : ρ}
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (mctx : MapReduceSearchContextMain σ κ σₕ T Shard numShards)
+  {preds : List (MapReduceQueueItem σₕ σ κ → Prop)}
+  {globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards}
+  (lctxs : IteratedProd (preds.map fun P =>
+    LawfulMapReduceSearchContextLocal.LawfulMapReduceWorkerResult (fp := fp) (T := T)
+      (Shard := Shard) (numShards := numShards) (params := params) sys globalSeen P)) :
+  MapReduceSearchContextMain σ κ σₕ T Shard numShards :=
+  let workers := IteratedProd.subtypesToList lctxs
+  let mbase := workers.foldl (init := mctx.base) fun acc w => acc.mergeWithoutDepthChange w.base
+  let statesGenerated := workers.foldl (init := mctx.statesGenerated) (addLabelCountsOf (κ := κ) (·.statesGenerated))
+  MapReduceSearchContextMain.mergeLayer { mctx with base := mbase, statesGenerated } (workers.map (·.queue))
+
+/-- `IO` counterpart of `mergeWithWorkerResults` using `mergeLayerIO`. -/
+@[specialize]
+private def MapReduceSearchContextMain.mergeWithWorkerResultsIO
+  {params : SearchParameters ρ σ} {th : ρ}
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (mctx : MapReduceSearchContextMain σ κ σₕ T Shard numShards)
+  {preds : List (MapReduceQueueItem σₕ σ κ → Prop)}
+  {globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards}
+  (lctxs : IteratedProd (preds.map fun P =>
+    LawfulMapReduceSearchContextLocal.LawfulMapReduceWorkerResult (fp := fp) (T := T)
+      (Shard := Shard) (numShards := numShards) (params := params) sys globalSeen P))
+  (usePar : Bool) :
+  IO { res : MapReduceSearchContextMain σ κ σₕ T Shard numShards // res = mctx.mergeWithWorkerResults lctxs } := do
+  let workers := IteratedProd.subtypesToList lctxs
+  let mbase := workers.foldl (init := mctx.base) fun acc w => acc.mergeWithoutDepthChange w.base
+  let statesGenerated := workers.foldl (init := mctx.statesGenerated) (addLabelCountsOf (κ := κ) (·.statesGenerated))
+  let ⟨res, hres⟩ ← MapReduceSearchContextMain.mergeLayerIO { mctx with base := mbase, statesGenerated } (workers.map (·.queue)) usePar
+  pure ⟨res, by simpa [MapReduceSearchContextMain.mergeWithWorkerResults] using hres⟩
+
+/-- Spec-only lift of compact worker results back to full `LawfulMapReduceSearchContextLocal`s,
+used solely to reuse `mergeWithLocalOnes_preserves_invs` and `mergeWithLocalOnes_log_sound`
+without carrying `seen : Std.HashSet` at runtime. -/
+private noncomputable def liftWorkerResults
+  {params : SearchParameters ρ σ} {th : ρ}
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  {globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards}
+  : {preds : List (MapReduceQueueItem σₕ σ κ → Prop)} →
+    IteratedProd (preds.map fun P =>
+      LawfulMapReduceSearchContextLocal.LawfulMapReduceWorkerResult (fp := fp) (T := T)
+        (Shard := Shard) (numShards := numShards) (params := params) sys globalSeen P) →
+    IteratedProd (preds.map fun P => LawfulMapReduceSearchContextLocal (κ := κ) sys params globalSeen P)
+  | [], _ => ()
+  | _ :: _, (⟨res, h⟩, rest) =>
+    (⟨⟨res.base, res.statesGenerated, Classical.choose h, res.queue⟩, Classical.choose_spec h⟩,
+     liftWorkerResults rest)
+
+private theorem mergeWithWorkerResults_eq_mergeWithLocalOnes
+  {params : SearchParameters ρ σ} {th : ρ}
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (mctx : MapReduceSearchContextMain σ κ σₕ T Shard numShards)
+  {preds : List (MapReduceQueueItem σₕ σ κ → Prop)}
+  {globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards}
+  (lctxs : IteratedProd (preds.map fun P =>
+    LawfulMapReduceSearchContextLocal.LawfulMapReduceWorkerResult (fp := fp) (T := T)
+      (Shard := Shard) (numShards := numShards) (params := params) sys globalSeen P)) :
+  mctx.mergeWithWorkerResults lctxs = mctx.mergeWithLocalOnes (liftWorkerResults lctxs) := by
+  have hsub : ∀ (ps : List (MapReduceQueueItem σₕ σ κ → Prop))
+      (xs : IteratedProd (ps.map fun P =>
+        LawfulMapReduceSearchContextLocal.LawfulMapReduceWorkerResult (fp := fp) (T := T)
+          (Shard := Shard) (numShards := numShards) (params := params) sys globalSeen P)),
+      (IteratedProd.subtypesToList (liftWorkerResults xs)).map (fun l => (l.base, l.statesGenerated, l.queue)) =
+      (IteratedProd.subtypesToList xs).map (fun w => (w.base, w.statesGenerated, w.queue)) := by
+    intro ps xs
+    induction ps with
+    | nil => rfl
+    | cons _ ps ih =>
+      rcases xs with ⟨⟨res, h⟩, rest⟩
+      simp [liftWorkerResults, IteratedProd.subtypesToList, IteratedProd.foldr, ih rest]
+  have hbase : ∀ (acc : BaseSearchContext σ κ σₕ)
+      (ws : List (LawfulMapReduceSearchContextLocal.MapReduceWorkerResult σ κ σₕ T))
+      (ls : List (MapReduceSearchContextLocal σ κ σₕ T)),
+      ls.map (fun l => (l.base, l.statesGenerated, l.queue)) = ws.map (fun w => (w.base, w.statesGenerated, w.queue)) →
+      ws.foldl (fun a w => a.mergeWithoutDepthChange w.base) acc =
+        ls.foldl BaseSearchContext.mergeWorker acc ∧
+      ws.foldl (addLabelCountsOf (κ := κ) (·.statesGenerated)) mctx.statesGenerated =
+        ls.foldl (addLabelCountsOf (κ := κ) (·.statesGenerated)) mctx.statesGenerated ∧
+      ws.map (·.queue) = ls.map (·.queue) := by
+    intro acc ws ls heq
+    have h1 : ls.map (·.base) = ws.map (·.base) := by
+      simpa [List.map_map, Function.comp_def] using congrArg (List.map Prod.fst) heq
+    have h2 : ls.map (·.statesGenerated) = ws.map (·.statesGenerated) := by
+      simpa [List.map_map, Function.comp_def] using congrArg (List.map (fun x => x.2.1)) heq
+    have h3 : ls.map (·.queue) = ws.map (·.queue) := by
+      simpa [List.map_map, Function.comp_def] using congrArg (List.map (fun x => x.2.2)) heq
+    refine ⟨?_, ?_, h3.symm⟩
+    · clear h2 h3 heq
+      induction ws generalizing ls acc with
+      | nil => cases ls <;> simp_all
+      | cons w ws ih =>
+        cases ls with
+        | nil => simp at h1
+        | cons l ls =>
+          simp only [List.map_cons, List.cons.injEq] at h1
+          simp only [List.foldl_cons, BaseSearchContext.mergeWorker, ← h1.1]
+          exact ih _ _ h1.2
+    · clear h1 h3 heq acc
+      generalize mctx.statesGenerated = gacc
+      induction ws generalizing ls gacc with
+      | nil => cases ls <;> simp_all
+      | cons w ws ih =>
+        cases ls with
+        | nil => simp at h2
+        | cons l ls =>
+          simp only [List.map_cons, List.cons.injEq] at h2
+          simp only [List.foldl_cons, addLabelCountsOf, ← h2.1]
+          exact ih _ h2.2 _
+  obtain ⟨hb, hg, hq⟩ := hbase mctx.base (IteratedProd.subtypesToList lctxs)
+    (IteratedProd.subtypesToList (liftWorkerResults lctxs)) (hsub preds lctxs)
+  unfold MapReduceSearchContextMain.mergeWithWorkerResults MapReduceSearchContextMain.mergeWithLocalOnes
+  dsimp only
+  rw [hb, hg, hq]
 
 /-- Count the initial states while building their items in input order. Each item carries its
 fingerprint and an `init` entry recording its position in `initStates`. -/
@@ -1487,46 +1927,48 @@ def breadthFirstSearchParallel.loop {m : Type → Type}
         ⟨h_mctx.setExploredAll_preserves_invs h_not_finished_val h_empty,
           h_ls.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.setExploredAll⟩⟩, rfl⟩
     else
-      -- FIXME: Need to add a proper sequential fallback if the frontier is too small
-      -- Split the queue into sub-lists; fall back to 1 split (sequential) if frontier is too small
-      let numSplits := if tovisitLen < parallelCfg.thresholdToParallel then 1
-                       else max 1 parallelCfg.numSubTasks
+      let usePar := tovisitLen >= parallelCfg.thresholdToParallel
+      let numSplits := if !usePar then 1 else max 1 parallelCfg.numSubTasks
       let chunkSize := tovisitLen / numSplits
       let numLarge := tovisitLen % numSplits
       let splitLists := ListSplit.splitList numSplits chunkSize numLarge tovisit
       let completedDepth := base.completedDepth
-      -- Map step: spawn parallel tasks
-      -- **CAVEAT**: The call to `IO.asTask` **SHOULD NOT** be put in this procedure,
-      -- as that might cause parallelism to vanish!!! Instead, the call should be defined
-      -- in some other file.
-      let tasks ← IteratedProd.taskSplit splitLists fun subList h_sublist_in =>
-        LawfulMapReduceSearchContextLocal.bfsBigStep params sys foldTr hfold globalSeen completedDepth subList
-          (by
-            exact breadthFirstSearchParallel.subproof1 h_mctx.queue_sound splitLists
-              (fun item hm => (ListSplit.splitList_mem_iff numSplits chunkSize numLarge tovisit item).mp hm) _ h_sublist_in)
-      -- Functions on an `IteratedProd` walk its index list at run time, passing each element to
-      -- their callback. Indexed by `splitLists`, the tasks would make the main thread keep the
-      -- whole frontier alive until the merge below, and free it there. Index them by the
-      -- predicates `(· ∈ chunk)` instead, which are erased: then each task holds the last
-      -- reference to its chunk and frees it. The cast does nothing at run time.
+      let seenCap := max 64 (chunkSize * 2)
       let preds := splitLists.map fun a item => item ∈ a
-      let tasks : IteratedProd (preds.map fun P =>
-          Task (Except IO.Error (LawfulMapReduceSearchContextLocal sys params globalSeen P))) := by
-        simp only [preds, List.map_map] ; exact tasks
-      let results ← IteratedProd.mapM (as := preds)
-        (T₂ := (fun P => LawfulMapReduceSearchContextLocal sys params globalSeen P))
-        (fun task => IO.ofExcept task.get) tasks
-      -- CHECK Ideally, `tovisit` should not be involved in any computational part from this point on
+      let results : IteratedProd (preds.map fun P =>
+          LawfulMapReduceSearchContextLocal.LawfulMapReduceWorkerResult
+            (fp := fp) (T := T) (Shard := Shard) (numShards := parallelCfg.numShards)
+            (params := params) sys globalSeen P) ←
+        if !usePar then do
+          let resSeq ← IteratedProd.ofListMWithMem (as := splitLists) fun subList h_sublist_in =>
+            LawfulMapReduceSearchContextLocal.bfsBigStepWorker params sys foldTr hfold globalSeen completedDepth seenCap subList
+              (breadthFirstSearchParallel.subproof1 h_mctx.queue_sound splitLists
+                (fun item hm => (ListSplit.splitList_mem_iff numSplits chunkSize numLarge tovisit item).mp hm) _ h_sublist_in)
+          pure (by simp only [preds, List.map_map]; exact resSeq)
+        else do
+          let handles ← taskSplitViaRef splitLists fun subList h_sublist_in =>
+            LawfulMapReduceSearchContextLocal.bfsBigStepWorker params sys foldTr hfold globalSeen completedDepth seenCap subList
+              (breadthFirstSearchParallel.subproof1 h_mctx.queue_sound splitLists
+                (fun item hm => (ListSplit.splitList_mem_iff numSplits chunkSize numLarge tovisit item).mp hm) _ h_sublist_in)
+          let handles : IteratedProd (preds.map fun P =>
+              IO.Ref (Option (LawfulMapReduceSearchContextLocal.LawfulMapReduceWorkerResult
+                (fp := fp) (T := T) (Shard := Shard) (numShards := parallelCfg.numShards)
+                (params := params) sys globalSeen P)) × Task (Except IO.Error Unit)) := by
+            simp only [preds, List.map_map]; exact handles
+          awaitViaRef (as := preds) handles
       -- Reduce step
       let mctxValForMerge : MapReduceSearchContextMain σ κ σₕ T Shard parallelCfg.numShards :=
         { base := { base with currentFrontierDepth := base.currentFrontierDepth + 1 },
           statesGenerated, distinctStates,
           tovisitLen := 0, tovisit := [], globalSeen := globalSeen }
-      let mctxVal' := mctxValForMerge.mergeWithLocalOnes (preds := preds) results
+      let ⟨mctxVal', hmctxVal'⟩ ← liftM (m := IO) (mctxValForMerge.mergeWithWorkerResultsIO (preds := preds) results usePar)
       have h_mctx' : MapReduceSearchContextMainInvariants sys params mctxVal' ∧
-          ∃ rep dep, mctxVal'.LogSound sys params rep dep :=
-        ⟨MapReduceSearchContextMain.mergeWithLocalOnes_preserves_invs h_not_finished_val h_mctx results,
-          MapReduceSearchContextMain.mergeWithLocalOnes_log_sound h_ls results⟩
+          ∃ rep dep, mctxVal'.LogSound sys params rep dep := by
+        rw [hmctxVal', show mctxValForMerge.mergeWithWorkerResults results =
+            mctxValForMerge.mergeWithLocalOnes (liftWorkerResults results) from
+          mergeWithWorkerResults_eq_mergeWithLocalOnes mctxValForMerge results]
+        exact ⟨MapReduceSearchContextMain.mergeWithLocalOnes_preserves_invs h_not_finished_val h_mctx (liftWorkerResults results),
+          MapReduceSearchContextMain.mergeWithLocalOnes_log_sound h_ls (liftWorkerResults results)⟩
       match heq : mctxVal' with
       | ⟨base', statesGenerated', distinctStates', tovisitLen', tovisit', globalSeen'⟩ =>
         trySetViolationFound progressInstanceId base'
@@ -1569,9 +2011,6 @@ def breadthFirstSearchParallel {m : Type → Type}
     parallelCfg progressInstanceId cancelToken maxStates
     (Subtype.mk (MapReduceSearchContextMain.initial sys.initStates)
       ⟨MapReduceSearchContextMainInvariants.initial sys params, MapReduceSearchContextMain.LogSound.initial sys params⟩) 0
-  -- Final update to ensure stats reflect finished state, with the depth of the last frontier
-  -- explored rather than of the next one. Only the display shows that depth: setting it as the
-  -- frontier depth of the context would change its `completedDepth` too.
   let mctxVal := res.val.val
   let displayBase : BaseSearchContext σ κ σₕ :=
     { mctxVal.base with currentFrontierDepth := mctxVal.base.completedDepth }
