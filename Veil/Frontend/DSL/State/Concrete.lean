@@ -145,7 +145,7 @@ variable {FieldDomain : List Type} {FieldCodomain : Type}
   [instl : LawfulFinmapLike γ]
   (equiv : IteratedProd FieldDomain ≃ α)
 
-@[inline] def FieldRepresentation.FinmapLike.get (fc : γ) : CanonicalField FieldDomain FieldCodomain :=
+@[always_inline] def FieldRepresentation.FinmapLike.get (fc : γ) : CanonicalField FieldDomain FieldCodomain :=
   match FieldDomain, equiv with
   | [], equiv => inst.get fc (equiv ())
   | [_], equiv => fun x => inst.get fc (equiv (x, ()))
@@ -167,7 +167,7 @@ def FieldRepresentation.FinmapLike.setSingle'Core
   IteratedProd.foldMap fc (IteratedArrow.curry fun arg fc' =>
     inst.insert (equiv arg) (vv arg) fc') footprint
 
-@[inline] def FieldRepresentation.FinmapLike.setSingle'
+@[always_inline] def FieldRepresentation.FinmapLike.setSingle'
   (fa : FieldUpdatePat FieldDomain)
   (v : CanonicalField FieldDomain FieldCodomain) (fc : γ) : γ :=
   match FieldDomain, equiv, instfin, fa, v with
@@ -200,7 +200,7 @@ private theorem FieldRepresentation.FinmapLike.setSingle'_eq_core
     rcases fa with ⟨x | x, y | y, z | z, ⟨⟩⟩ <;> rfl
   · rfl
 
-@[inline, instance_reducible]
+@[always_inline, instance_reducible]
 def instFinmapLikeAsFieldRep : FieldRepresentation FieldDomain FieldCodomain γ where
   get := delta% FieldRepresentation.FinmapLike.get equiv
   setSingle := delta% FieldRepresentation.FinmapLike.setSingle' equiv instfin

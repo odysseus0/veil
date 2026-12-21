@@ -3,7 +3,7 @@ claim = "FieldRepresentation.FinmapLike.get specialization + @[inline] instField
 section = "Trial 2"
 command = ["cat", ".lake/build/ir/Benchmarks/PerfBench.c"]
 sources = ["Veil/Frontend/DSL/State/Concrete.lean", "Veil/Frontend/DSL/Module/Util/StateTheory.lean"]
-select = ["^LEAN_EXPORT uint8_t lp_veil_Veil_anyLT_go___at___00main_spec__4___redArg\\("]
+select = ["^LEAN_EXPORT uint8_t lp_veil_Veil_anyLT_go___at___00main_spec__4___redArg\\(.*\\)\\{$"]
 end = "^}"
 check = """
 CHECK: LEAN_EXPORT uint8_t lp_veil_Veil_anyLT_go___at___00main_spec__4___redArg(
@@ -38,4 +38,19 @@ CHECK: LEAN_EXPORT lean_object* lp_veil_TwoPhaseCommit_instFieldRepresentation__
 CHECK-NOT: IteratedProd_toIteratedProd_x27
 CHECK-NOT: lean_alloc_ctor
 CHECK: lean_array_fget_borrowed
+"""
+
+[witnesses.direct_transition_update]
+claim = "@[always_inline] instFieldRepresentation + FinmapLike.get/setSingle' compiles transition field reads and updates directly to lean_array_fget_borrowed and lean_array_fset"
+section = "Trial 6"
+command = ["cat", ".lake/build/ir/Benchmarks/PerfBench.c"]
+sources = ["Veil/Frontend/DSL/State/Concrete.lean", "Veil/Frontend/DSL/Module/Util/StateTheory.lean"]
+select = ["^LEAN_EXPORT lean_object\\* lp_veil_TwoPhaseCommit_RMPrepare_ext_fold___at___00main_spec__10___redArg\\(.*\\)\\{$"]
+end = "^}"
+check = """
+CHECK: LEAN_EXPORT lean_object* lp_veil_TwoPhaseCommit_RMPrepare_ext_fold___at___00main_spec__10___redArg(
+CHECK: lean_array_fget_borrowed
+CHECK: lean_array_fset
+CHECK-NOT: FieldRepresentation_FinmapLike_setSingle
+CHECK-NOT: IteratedProd_foldMap
 """
