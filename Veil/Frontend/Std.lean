@@ -6,6 +6,7 @@ public meta import Veil.Util.Tactics
 public import Veil.Frontend.DSL.State.Types
 public import Veil.Frontend.DSL.State.Instances
 public import Std.Data.ExtTreeSet.Lemmas
+public import Veil.Util.DecidableQuantifiers
 public import Veil.Util.SortedList
 public import Veil.Util.SortedArray
 
@@ -684,6 +685,72 @@ open OrdList OrdArray in
         simpa [toOrdList] using h
       · apply OrdArray.ext
         simp [ofOrdList, toOrdList]
+
+/-- Zero-allocation specialized `Decidable` instances for quantifiers over `OrdArray` membership,
+avoiding `Array.toList` and `List.attachWith` list allocations on every quantifier evaluation. -/
+@[macro_inline] scoped instance (priority := high) decidableForallOrdArrayMem
+    {α : Type u} [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq α]
+    (s : OrdArray α) (P : { a : α // a ∈ s } → Prop) [DecidablePred P] :
+    Decidable (∀ x : { a : α // a ∈ s }, P x) :=
+  decidable_of_iff (Veil.allLT s.val.size (fun i h =>
+    decide (P ⟨s.val[i], by
+      show TSet.contains s.val[i] s = true
+      exact (TSet.toList_contains_iff s.val[i] s).mpr (Array.getElem_mem_toList h)⟩)) = true) <| by
+    simp only [Veil.allLT_eq_true, decide_eq_true_eq]
+    constructor
+    · intro h ⟨a, ha⟩
+      have hmem : a ∈ s.val.toList := (TSet.toList_contains_iff a s).mp ha
+      obtain ⟨i, hi, rfl⟩ := Array.mem_iff_getElem.mp (Array.mem_toList_iff.mp hmem)
+      exact h i hi
+    · intro h i hi
+      exact h _
+
+@[macro_inline] scoped instance (priority := high) decidableExistsOrdArrayMem
+    {α : Type u} [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq α]
+    (s : OrdArray α) (P : { a : α // a ∈ s } → Prop) [DecidablePred P] :
+    Decidable (∃ x : { a : α // a ∈ s }, P x) :=
+  decidable_of_iff (Veil.anyLT s.val.size (fun i h =>
+    decide (P ⟨s.val[i], by
+      show TSet.contains s.val[i] s = true
+      exact (TSet.toList_contains_iff s.val[i] s).mpr (Array.getElem_mem_toList h)⟩)) = true) <| by
+    simp only [Veil.anyLT_eq_true, decide_eq_true_eq]
+    constructor
+    · rintro ⟨i, hi, hp⟩
+      exact ⟨_, hp⟩
+    · rintro ⟨⟨a, ha⟩, hp⟩
+      have hmem : a ∈ s.val.toList := (TSet.toList_contains_iff a s).mp ha
+      obtain ⟨i, hi, rfl⟩ := Array.mem_iff_getElem.mp (Array.mem_toList_iff.mp hmem)
+      exact ⟨i, hi, hp⟩
+
+@[macro_inline] scoped instance (priority := high) decidableForallOrdArrayContains
+    {α : Type u} [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq α]
+    (s : OrdArray α) (P : { a : α // TSet.contains a s = true } → Prop) [DecidablePred P] :
+    Decidable (∀ x : { a : α // TSet.contains a s = true }, P x) :=
+  decidable_of_iff (Veil.allLT s.val.size (fun i h =>
+    decide (P ⟨s.val[i], (TSet.toList_contains_iff s.val[i] s).mpr (Array.getElem_mem_toList h)⟩)) = true) <| by
+    simp only [Veil.allLT_eq_true, decide_eq_true_eq]
+    constructor
+    · intro h ⟨a, ha⟩
+      have hmem : a ∈ s.val.toList := (TSet.toList_contains_iff a s).mp ha
+      obtain ⟨i, hi, rfl⟩ := Array.mem_iff_getElem.mp (Array.mem_toList_iff.mp hmem)
+      exact h i hi
+    · intro h i hi
+      exact h _
+
+@[macro_inline] scoped instance (priority := high) decidableExistsOrdArrayContains
+    {α : Type u} [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq α]
+    (s : OrdArray α) (P : { a : α // TSet.contains a s = true } → Prop) [DecidablePred P] :
+    Decidable (∃ x : { a : α // TSet.contains a s = true }, P x) :=
+  decidable_of_iff (Veil.anyLT s.val.size (fun i h =>
+    decide (P ⟨s.val[i], (TSet.toList_contains_iff s.val[i] s).mpr (Array.getElem_mem_toList h)⟩)) = true) <| by
+    simp only [Veil.anyLT_eq_true, decide_eq_true_eq]
+    constructor
+    · rintro ⟨i, hi, hp⟩
+      exact ⟨_, hp⟩
+    · rintro ⟨⟨a, ha⟩, hp⟩
+      have hmem : a ∈ s.val.toList := (TSet.toList_contains_iff a s).mp ha
+      obtain ⟨i, hi, rfl⟩ := Array.mem_iff_getElem.mp (Array.mem_toList_iff.mp hmem)
+      exact ⟨i, hi, hp⟩
 
 class TMultiset (α : outParam (Type u)) (κ : Type v) where
   empty : κ

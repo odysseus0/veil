@@ -186,19 +186,19 @@ def mkDiningTheory (N : Nat) [NeZero N] : DiningPhilosophers.Theory (Fin N) Dini
 
 @[inline] def runPaxos (maxBallot : Nat) (maxStates : Nat) (runs : Nat) (threads : Nat := 1) (shard : String := "tree") : IO (Nat × Float × String) := do
   let th : Paxos.Theory (Fin 3) (Fin 3) (MinQuorum (Fin 3)) maxBallot
-      (OrdList (Paxos.PaxosMsg (Fin 3) (Fin 3) maxBallot)) (OrdList (Fin 3)) := {}
+      (OrdArray (Paxos.PaxosMsg (Fin 3) (Fin 3) maxBallot)) (OrdArray (Fin 3)) := {}
   let sys :=
     letI : Veil.LogSwitch := ⟨false⟩
     Paxos.enumerableTransitionSystem (Fin 3) (Fin 3) (MinQuorum (Fin 3)) maxBallot
-      (OrdList (Paxos.PaxosMsg (Fin 3) (Fin 3) maxBallot)) (OrdList (Fin 3)) th
+      (OrdArray (Paxos.PaxosMsg (Fin 3) (Fin 3) maxBallot)) (OrdArray (Fin 3)) th
   let folder :=
     letI : Veil.LogSwitch := ⟨false⟩
     Paxos.transitionFolder (Fin 3) (Fin 3) (MinQuorum (Fin 3)) maxBallot
-      (OrdList (Paxos.PaxosMsg (Fin 3) (Fin 3) maxBallot)) (OrdList (Fin 3)) th
+      (OrdArray (Paxos.PaxosMsg (Fin 3) (Fin 3) maxBallot)) (OrdArray (Fin 3)) th
   let pickSrc : Unit → PickSource _ _ := fun _ =>
     letI : Veil.LogSwitch := ⟨true⟩
     Paxos.pickSource (Fin 3) (Fin 3) (MinQuorum (Fin 3)) maxBallot
-      (OrdList (Paxos.PaxosMsg (Fin 3) (Fin 3) maxBallot)) (OrdList (Fin 3)) th
+      (OrdArray (Paxos.PaxosMsg (Fin 3) (Fin 3) maxBallot)) (OrdArray (Fin 3)) th
   let params : SearchParameters _ _ := veil_dsimp_field_reads% {
     assumptions := [
       TheoryProperty.mk (name := `quorum_intersection)
@@ -277,46 +277,54 @@ def parseArgs (args : List String) : String × Nat × Nat × Nat × String :=
     | _ :: rest => go model maxStates runs threads shard rest
   go "all-train" 0 3 1 "tree" args
 
+@[noinline] def benchTpc7 (maxStates runs threads : Nat) (shard : String) := runTpc 7 maxStates runs threads shard
+@[noinline] def benchTpc8 (maxStates runs threads : Nat) (shard : String) := runTpc 8 maxStates runs threads shard
+@[noinline] def benchGerman33 (maxStates runs threads : Nat) (shard : String) := runGerman 3 3 maxStates runs threads shard
+@[noinline] def benchDining8 (maxStates runs threads : Nat) (shard : String) := runDining 8 maxStates runs threads shard
+@[noinline] def benchDining12 (maxStates runs threads : Nat) (shard : String) := runDining 12 maxStates runs threads shard
+@[noinline] def benchDining14 (maxStates runs threads : Nat) (shard : String) := runDining 14 maxStates runs threads shard
+@[noinline] def benchPaxos2 (maxStates runs threads : Nat) (shard : String) := runPaxos 2 maxStates runs threads shard
+@[noinline] def benchPaxos3 (maxStates runs threads : Nat) (shard : String) := runPaxos 3 maxStates runs threads shard
+
 end Benchmarks.PerfBench
 
-set_option maxHeartbeats 800000 in
 open Benchmarks.PerfBench in
 def main (args : List String) : IO Unit := do
   let (model, maxStates, runs, threads, shard) := parseArgs args
   match model with
   | "oracle" => runOracle threads shard
   | "tpc7" =>
-    let (st, ms, tag) ← runTpc 7 maxStates runs threads shard
+    let (st, ms, tag) ← benchTpc7 maxStates runs threads shard
     printMetric "tpc7" st ms tag threads shard
   | "tpc8" =>
-    let (st, ms, tag) ← runTpc 8 maxStates runs threads shard
+    let (st, ms, tag) ← benchTpc8 maxStates runs threads shard
     printMetric "tpc8" st ms tag threads shard
   | "german33" =>
-    let (st, ms, tag) ← runGerman 3 3 maxStates runs threads shard
+    let (st, ms, tag) ← benchGerman33 maxStates runs threads shard
     printMetric "german33" st ms tag threads shard
   | "dining8" =>
-    let (st, ms, tag) ← runDining 8 maxStates runs threads shard
+    let (st, ms, tag) ← benchDining8 maxStates runs threads shard
     printMetric "dining8" st ms tag threads shard
   | "dining12" =>
-    let (st, ms, tag) ← runDining 12 maxStates runs threads shard
+    let (st, ms, tag) ← benchDining12 maxStates runs threads shard
     printMetric "dining12" st ms tag threads shard
   | "dining14" =>
-    let (st, ms, tag) ← runDining 14 maxStates runs threads shard
+    let (st, ms, tag) ← benchDining14 maxStates runs threads shard
     printMetric "dining14" st ms tag threads shard
   | "paxos2" =>
-    let (st, ms, tag) ← runPaxos 2 maxStates runs threads shard
+    let (st, ms, tag) ← benchPaxos2 maxStates runs threads shard
     printMetric "paxos2" st ms tag threads shard
   | "paxos3" =>
-    let (st, ms, tag) ← runPaxos 3 maxStates runs threads shard
+    let (st, ms, tag) ← benchPaxos3 maxStates runs threads shard
     printMetric "paxos3" st ms tag threads shard
   | "all-train" =>
-    let (s1, m1, t1) ← runTpc 8 (if maxStates > 0 then maxStates else 100000) runs threads shard
+    let (s1, m1, t1) ← benchTpc8 (if maxStates > 0 then maxStates else 100000) runs threads shard
     printMetric "tpc8" s1 m1 t1 threads shard
-    let (s2, m2, t2) ← runGerman 3 3 (if maxStates > 0 then maxStates else 100000) runs threads shard
+    let (s2, m2, t2) ← benchGerman33 (if maxStates > 0 then maxStates else 100000) runs threads shard
     printMetric "german33" s2 m2 t2 threads shard
-    let (s3, m3, t3) ← runDining 12 (if maxStates > 0 then maxStates else 20000) runs threads shard
+    let (s3, m3, t3) ← benchDining12 (if maxStates > 0 then maxStates else 20000) runs threads shard
     printMetric "dining12" s3 m3 t3 threads shard
-    let (s4, m4, t4) ← runPaxos 2 (if maxStates > 0 then maxStates else 100000) runs threads shard
+    let (s4, m4, t4) ← benchPaxos2 (if maxStates > 0 then maxStates else 100000) runs threads shard
     printMetric "paxos2" s4 m4 t4 threads shard
   | other =>
     throw <| IO.userError s!"Unknown model: {other}"
