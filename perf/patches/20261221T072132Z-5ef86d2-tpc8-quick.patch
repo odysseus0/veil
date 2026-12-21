@@ -1,0 +1,1157 @@
+From 5ef86d282442929563653c7a492b07f4c8135fc8 Mon Sep 17 00:00:00 2001
+From: tengjizhang <odysseus0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:55:50 -0800
+Subject: [PATCH] perf: replace linked-list fQueue with Array-backed FIFO and
+ throttle IO polling in Sequential BFS
+
+
+diff --git a/Veil/Core/Tools/ModelChecker/Concrete/Containers.lean b/Veil/Core/Tools/ModelChecker/Concrete/Containers.lean
+index acd761ce..ac8b6f2e 100644
+--- a/Veil/Core/Tools/ModelChecker/Concrete/Containers.lean
++++ b/Veil/Core/Tools/ModelChecker/Concrete/Containers.lean
+@@ -8,24 +8,29 @@ meta import Veil.Util.Tactics
+ @[expose] public section
+ 
+ 
+-/-- Functional Queue, from https://vfoley.xyz/functional-queues. -/
++/-- Flat `Array`-backed FIFO queue with amortized O(1) enqueue/dequeue, zero per-item `List.cons`
++allocations, and iterative (non-recursive) destruction so million-element frontiers never overflow
++the C stack. -/
+ structure fQueue (α : Type) where
+-  front : List α
+-  back : List α
+-  sz : Nat := 0
+-  h_sz : sz = front.length + back.length := by decide
++  data : Array α
++  head : Nat := 0
++  h_head : head ≤ data.size := by omega
+ 
+ namespace fQueue
+ 
++@[grind]
++def toList {α} (q : fQueue α) : List α :=
++  q.data.toList.drop q.head
++
+ instance : Membership α (fQueue α) where
+-  mem q x := x ∈ q.front ∨ x ∈ q.back
++  mem q x := x ∈ q.toList
+ 
+-def empty {α} : fQueue α := ⟨[], [], 0, rfl⟩
++def empty {α} : fQueue α := ⟨#[], 0, Nat.le_refl 0⟩
+ 
+ instance {α} : Inhabited (fQueue α) := ⟨empty⟩
+ 
+ instance [BEq α] : BEq (fQueue α) where
+-  beq q1 q2 := q1.front == q2.front && q1.back == q2.back
++  beq q1 q2 := q1.data.toList == q2.data.toList && q1.head == q2.head
+ 
+ private instance [BEq α] [PartialEquivBEq α] : PartialEquivBEq (List α) where
+   symm {l1 l2} h := by
+@@ -67,86 +72,60 @@ private instance [BEq α] [ReflBEq α] : ReflBEq (List α) where
+ 
+ instance [BEq α] [EquivBEq α] : EquivBEq (fQueue α) where
+   symm {a b} h := by
+-    change (b.front == a.front && b.back == a.back) = true
+-    have h : (a.front == b.front && a.back == b.back) = true := h
++    change (b.data.toList == a.data.toList && b.head == a.head) = true
++    have h : (a.data.toList == b.data.toList && a.head == b.head) = true := h
+     simp only [Bool.and_eq_true] at h ⊢
+-    exact ⟨(BEq.comm (α := List α) ▸ h.1 :), (BEq.comm (α := List α) ▸ h.2 :)⟩
++    exact ⟨(BEq.comm (α := List α) ▸ h.1 :), BEq.symm h.2⟩
+   trans {a b c} h1 h2 := by
+-    change (a.front == c.front && a.back == c.back) = true
+-    have h1 : (a.front == b.front && a.back == b.back) = true := h1
+-    have h2 : (b.front == c.front && b.back == c.back) = true := h2
++    change (a.data.toList == c.data.toList && a.head == c.head) = true
++    have h1 : (a.data.toList == b.data.toList && a.head == b.head) = true := h1
++    have h2 : (b.data.toList == c.data.toList && b.head == c.head) = true := h2
+     simp only [Bool.and_eq_true] at h1 h2 ⊢
+-    exact ⟨BEq.trans (α := List α) h1.1 h2.1, BEq.trans (α := List α) h1.2 h2.2⟩
++    exact ⟨BEq.trans (α := List α) h1.1 h2.1, BEq.trans h1.2 h2.2⟩
+   rfl {a} := by
+-    change (a.front == a.front && a.back == a.back) = true
++    change (a.data.toList == a.data.toList && a.head == a.head) = true
+     simp
+ 
+ instance [BEq α] [LawfulBEq α] : LawfulBEq (fQueue α) where
+   eq_of_beq {q1 q2} h := by
+-    rcases q1 with ⟨f1, b1, s1, hs1⟩
+-    rcases q2 with ⟨f2, b2, s2, hs2⟩
+-    change (f1 == f2 && b1 == b2) = true at h
++    rcases q1 with ⟨d1, h1, hp1⟩
++    rcases q2 with ⟨d2, h2, hp2⟩
++    change (d1.toList == d2.toList && h1 == h2) = true at h
+     rw [Bool.and_eq_true] at h
+-    have hf := eq_of_beq h.1; have hb := eq_of_beq h.2
+-    subst hf; subst hb
+-    have : s1 = s2 := by omega
+-    subst this; rfl
++    have hd : d1 = d2 := Array.ext' (eq_of_beq h.1)
++    have hh := eq_of_beq h.2
++    subst hd; subst hh; rfl
+ 
+ instance [Hashable α] : Hashable (fQueue α) where
+-  hash q :=
+-    -- Step 1: hash front left-to-right
+-    let h1 := q.front.foldl (init := 0) fun acc x => mixHash acc (hash x)
+-    -- Step 2: continue hashing rear right-to-left (= rear.reverse order)
+-    q.back.foldr (init := h1) fun x acc => mixHash acc (hash x)
++  hash q := mixHash (hash q.data) (hash q.head)
+ 
+ instance [BEq α] [Hashable α] [LawfulBEq α] [LawfulHashable α] : LawfulHashable (fQueue α) where
+   hash_eq {q1 q2} h := by
+-    rcases q1 with ⟨f1, b1, s1, hs1⟩
+-    rcases q2 with ⟨f2, b2, s2, hs2⟩
+-    change (f1 == f2 && b1 == b2) = true at h
+-    rw [Bool.and_eq_true] at h
+-    have hf := eq_of_beq h.1; have hb := eq_of_beq h.2
+-    subst hf; subst hb; rfl
+-
+-@[grind]
+-def norm {α} (q : fQueue α) : fQueue α :=
+-  match hf : q.front with
+-  | []    => ⟨q.back.reverse, [], q.sz, by simp [q.h_sz, hf, List.length_reverse]⟩
+-  | _::_  => q
+-
+-@[simp]
+-theorem norm_sz {α} (q : fQueue α) : (norm q).sz = q.sz := by
+-  unfold norm
+-  split <;> rfl
++    have := eq_of_beq h
++    subst this; rfl
+ 
+-@[grind]
++@[inline, grind]
+ def enqueue {α} (q : fQueue α) (x : α) : fQueue α :=
+-  ⟨q.front, x :: q.back, q.sz + 1, by simp [q.h_sz, List.length_cons]; omega⟩ -- O(1)
++  ⟨q.data.push x, q.head, by have := q.h_head; simp [Array.size_push]; omega⟩
+ 
+-@[grind]
++@[inline, grind]
+ def dequeue? {α} (q : fQueue α) : Option (α × fQueue α) :=
+-  let nq := norm q
+-  match hf : nq.front with
+-  | []        => none
+-  | x :: xs   => some (x, ⟨xs, nq.back, q.sz - 1, by
+-      have h1 := nq.h_sz
+-      have h2 : nq.sz = q.sz := norm_sz q
+-      simp only [hf, List.length_cons] at h1
+-      omega⟩)
++  if h : q.head < q.data.size then
++    let x := q.data[q.head]
++    let head' := q.head + 1
++    let q' : fQueue α :=
++      if head' ≥ 1024 && head' * 2 ≥ q.data.size then
++        ⟨q.data.extract head' q.data.size, 0, Nat.zero_le _⟩
++      else
++        ⟨q.data, head', by omega⟩
++    some (x, q')
++  else
++    none
+ 
+ def dequeueD {α} [Inhabited α] (q : fQueue α) : α × fQueue α :=
+-  let nq := norm q
+-  match hf : nq.front with
+-  | []        => (default, nq)
+-  | x :: xs   => (x, ⟨xs, nq.back, q.sz - 1, by
+-      have h1 := nq.h_sz
+-      have h2 : nq.sz = q.sz := norm_sz q
+-      simp only [hf, List.length_cons] at h1
+-      omega⟩)
+-
+-@[grind]
+-def toList {α} (q : fQueue α) : List α :=
+-  q.front ++ q.back.reverse
++  match q.dequeue? with
++  | some p => p
++  | none => (default, q)
+ 
+ instance [Repr α] : Repr (fQueue α) where
+   reprPrec q p := reprPrec q.toList p
+@@ -158,78 +137,27 @@ instance [Lean.ToJson α] : Lean.ToJson (fQueue α) where
+ instance [Veil.Display α] : Veil.Display (fQueue α) where
+   display q := Veil.Display.display q.toList
+ 
+-@[grind]
+-def isEmpty {α} (q : fQueue α) : Bool := q.sz = 0
++@[inline, grind]
++def isEmpty {α} (q : fQueue α) : Bool := q.head == q.data.size
+ 
+--- FIXME: Why not just name `sz` as `size` in the structure definition?
+-@[grind]
+-def size {α} (q : fQueue α) : Nat := q.sz
++@[inline, grind]
++def size {α} (q : fQueue α) : Nat := q.data.size - q.head
+ 
+ @[grind]
+ def toArray {α} (q : fQueue α) : Array α :=
+-  -- CHECK Is there an implementation with better complexity
+-  q.front.toArray ++ q.back.toArray.reverse
++  q.data.extract q.head q.data.size
+ 
+ @[grind]
+ def ofList {α} (xs : List α) : fQueue α :=
+-  ⟨xs, [], xs.length, rfl⟩
++  ⟨xs.toArray, 0, Nat.zero_le _⟩
+ 
+-def ofListWithKnownLength {α} (xs : List α) (len : { n : Nat // n = xs.length }) : fQueue α :=
+-  ⟨xs, [], len.val, len.property⟩
++def ofListWithKnownLength {α} (xs : List α) (_len : { n : Nat // n = xs.length }) : fQueue α :=
++  ofList xs
+ 
+ @[simp] theorem ofListWithKnownLength_eq_ofList {α} (xs : List α)
+-    (len : { n : Nat // n = xs.length }) : ofListWithKnownLength xs len = ofList xs := by
+-  rcases len with ⟨n, rfl⟩ ; rfl
+-
+-/-- Enqueue multiple elements, maintaining FIFO order. O(|items|). -/
+-def enqueueBatch {α} (q : fQueue α) (items : List α) : fQueue α :=
+-  ⟨q.front, items.reverseAux q.back, q.sz + items.length, by
+-    simp [List.reverseAux_eq, List.length_append, List.length_reverse, q.h_sz]
+-    omega⟩
+-
+-/-- Dequeue up to `n` elements. Returns dequeued elements (in FIFO order)
+-    and the remaining queue. O(min(n, sz)) amortized. -/
+-def dequeueBatch {α} (q : fQueue α) (n : Nat) : List α × fQueue α :=
+-  if h : q.sz ≤ n then
+-    -- Not enough elements — return everything
+-    (q.toList, ⟨[], [], 0, rfl⟩)
+-  else
+-    -- q.sz > n: will dequeue exactly n elements
+-    let res := q.front.splitAt n
+-    match h' : res with
+-    | (fromFront, frontRest) =>
+-      let nFront := fromFront.length
+-      if h'' : nFront ≥ n then
+-        -- Got all n from front
+-        (fromFront, ⟨frontRest, q.back, q.sz - n, by
+-          rcases q with ⟨f, b, sz, h_sz⟩
+-          subst res nFront ; dsimp only at *
+-          grind
+-          ⟩)
+-      else
+-        -- front had < n, need (n - nFront) more from back.
+-        -- Since q.sz > n, back has enough → result size = q.sz - n.
+-        let res' := q.back.reverse.splitAt (n - nFront)
+-        match h''' : res' with
+-        | (fromBack, backRest) =>
+-          (fromFront ++ fromBack, ⟨backRest, [], q.sz - n, by
+-            rcases q with ⟨f, b, sz, h_sz⟩
+-            subst res nFront ; dsimp only at *
+-            grind⟩)
+-
+--- ## Functional correctness of the functional queue
+-
+-@[simp, grind =]
+-theorem norm_toList {α} (q : fQueue α) :
+-    fQueue.toList (fQueue.norm q) = fQueue.toList q := by
+-  cases q with | mk f b _ => cases f <;> simp [norm, toList]
+-
+-@[simp, grind =]
+-theorem norm_idem {α} (q : fQueue α) :
+-    fQueue.norm (fQueue.norm q) = fQueue.norm q := by grind
++    (len : { n : Nat // n = xs.length }) : ofListWithKnownLength xs len = ofList xs := rfl
+ 
+-theorem norm_eq_self_of_front_ne_nil {α} {q : fQueue α} (h : q.front ≠ []) :
+-    fQueue.norm q = q := by grind
++-- ## Functional correctness of the array-backed FIFO queue
+ 
+ @[simp, grind =]
+ theorem toList_empty {α : Type} : fQueue.toList (fQueue.empty : fQueue α) = ([] : List α) := by
+@@ -237,43 +165,61 @@ theorem toList_empty {α : Type} : fQueue.toList (fQueue.empty : fQueue α) = ([
+ 
+ @[simp, grind =]
+ theorem dequeue?_empty {α : Type} : fQueue.dequeue? (fQueue.empty : fQueue α) = none := by
+-  simp [fQueue.empty, fQueue.dequeue?, fQueue.norm]
+-
++  simp [fQueue.empty, fQueue.dequeue?]
+ 
+ @[simp, grind =]
+ theorem toList_enqueue {α : Type} (q : fQueue α) (x : α) :
+     fQueue.toList (fQueue.enqueue q x) = fQueue.toList q ++ [x] := by
+-  simp only [toList, enqueue, List.reverse_cons, List.append_assoc]
+-
+-
+-@[grind .]
+-theorem front_imples_in_queue {α : Type} {q : fQueue α} {x : α}
+-    (h_front : x ∈ q.front) :
+-    x ∈ fQueue.toList q := by
+-  simp only [toList, List.mem_append, List.mem_reverse]; left; exact h_front
+-
+-@[grind .]
+-theorem back_imples_in_queue {α : Type} {q : fQueue α} {x : α}
+-    (h_back : x ∈ q.back) :
+-    x ∈ fQueue.toList q := by
+-  simp only [toList, List.mem_append, List.mem_reverse]; right; exact h_back
+-
++  rcases q with ⟨d, h, hp⟩
++  simp only [toList, enqueue, Array.toList_push, List.drop_append]
++  have hsub : h - d.size = 0 := Nat.sub_eq_zero_of_le hp
++  simp [hsub]
+ 
+ @[simp, grind! .]
+ theorem dequeue?_spec {α : Type} (q : fQueue α) :
+     match fQueue.dequeue? q with
+     | none => fQueue.toList q = []
+-    | some (x, q') => fQueue.toList q = x :: fQueue.toList q' := by grind
++    | some (x, q') => fQueue.toList q = x :: fQueue.toList q' := by
++  rcases q with ⟨d, h, hp⟩
++  unfold dequeue? toList
++  by_cases hlt : h < d.size
++  · simp only [hlt, ↓reduceDIte]
++    have hcons : d.toList.drop h = d[h] :: d.toList.drop (h + 1) := by
++      have hlt' : h < d.toList.length := by simpa using hlt
++      rw [List.drop_eq_getElem_cons hlt']
++      rfl
++    by_cases hcmp : (decide (h + 1 ≥ 1024) && decide ((h + 1) * 2 ≥ d.size)) = true
++    · simp only [hcmp, ↓reduceIte, Array.toList_extract, List.drop_zero, List.extract_eq_take_drop]
++      have htake : (d.toList.drop (h + 1)).take (d.size - (h + 1)) = d.toList.drop (h + 1) := by
++        apply List.take_of_length_le; simp
++      rw [htake]
++      exact hcons
++    · simp only [hcmp, Bool.false_eq_true, ↓reduceIte]
++      exact hcons
++  · simp only [hlt, ↓reduceDIte]
++    apply List.drop_eq_nil_of_le
++    simp only [Array.length_toList]
++    omega
+ 
+ @[simp, grind =]
+ theorem dequeue?_eq_none_iff_toList_nil {α} (q : fQueue α) :
+-    fQueue.dequeue? q = none ↔ fQueue.toList q = [] := by grind
++    fQueue.dequeue? q = none ↔ fQueue.toList q = [] := by
++  have hspec := dequeue?_spec q
++  cases h : q.dequeue? with
++  | none => simp [h] at hspec ⊢; exact hspec
++  | some p => simp [h] at hspec ⊢; rw [hspec]; simp
+ 
+-/-- if `toList q = x :: xs`，then `dequeue? q = some (x, q')` and `toList q' = xs`。 -/
+ theorem dequeue?_cons_view {α : Type} {q : fQueue α} {x : α} {xs : List α}
+     (h : fQueue.toList q = x :: xs) :
+-    ∃ q', fQueue.dequeue? q = some (x, q') ∧ fQueue.toList q' = xs := by grind
+-
++    ∃ q', fQueue.dequeue? q = some (x, q') ∧ fQueue.toList q' = xs := by
++  have hspec := dequeue?_spec q
++  cases hd : q.dequeue? with
++  | none => simp [hd] at hspec; rw [hspec] at h; cases h
++  | some p =>
++    simp [hd] at hspec
++    rw [h] at hspec
++    cases hspec
++    exact ⟨p.2, rfl, rfl⟩
+ 
+ theorem fQueue_dequeue_mem {α : Type} [Inhabited α]
+     (sq : fQueue α) (st : α) (sq' : fQueue α)
+@@ -283,19 +229,16 @@ theorem fQueue_dequeue_mem {α : Type} [Inhabited α]
+   simp only [h_dequeue] at spec
+   simp [spec]
+ 
+-
+ @[simp, grind =]
+ theorem foldl_enqueue_toList {α : Type} (L : List α) (q : fQueue α) :
+     (L.foldl fQueue.enqueue q).toList = q.toList ++ L := by
+   induction L generalizing q with
+   | nil => simp
+   | cons x xs ih =>
+-    rw [List.foldl_cons]
+-    rw [ih (q.enqueue x)]
+-    grind
+-
++    rw [List.foldl_cons, ih (q.enqueue x), toList_enqueue]
++    simp
+ 
+-/-- If dequeue? returns some, the element is in the original queue -/
++/-- If dequeue? returns some, any element of the tail was in the original queue. -/
+ @[grind →]
+ theorem mem_of_mem_dequeue_tail {α : Type} (q q' : fQueue α) (x y : α)
+     (h_dequeue : fQueue.dequeue? q = some (x, q'))
+@@ -303,30 +246,12 @@ theorem mem_of_mem_dequeue_tail {α : Type} (q q' : fQueue α) (x y : α)
+     y ∈ q := by
+   have spec := dequeue?_spec q
+   rw [h_dequeue] at spec
+-  -- spec: toList q = x :: toList q'
+-  unfold Membership.mem instMembership at h_mem ⊢
+-  cases h_mem with
+-  | inl h_front =>
+-    -- y ∈ q'.front
+-    -- Need to show: y ∈ q.front ∨ y ∈ q.back
+-    unfold toList at spec
+-    have : y ∈ q.front ++ q.back.reverse := by
+-      rw [spec]
+-      simp [h_front]
+-    simp [List.mem_append, List.mem_reverse] at this
+-    exact this
+-  | inr h_back =>
+-    -- y ∈ q'.back
+-    unfold toList at spec
+-    have : y ∈ q.front ++ q.back.reverse := by
+-      rw [spec]
+-      simp [List.mem_append, List.mem_reverse, h_back]
+-    simp [List.mem_append, List.mem_reverse] at this
+-    exact this
+-
+-
+-
+-/-- An element is in the queue after enqueuing it -/
++  change y ∈ q'.toList at h_mem
++  change y ∈ q.toList
++  rw [spec]
++  exact List.mem_cons_of_mem x h_mem
++
++/-- An element is in the queue after enqueuing it. -/
+ theorem mem_enqueue {α : Type} (q : fQueue α) (x : α) :
+     x ∈ fQueue.toList (fQueue.enqueue q x) := by
+   rw [toList_enqueue]
+@@ -338,85 +263,63 @@ theorem mem_of_dequeue {α : Type} (q q' : fQueue α) (x : α)
+     x ∈ q := by
+   have spec := dequeue?_spec q
+   rw [h_dequeue] at spec
+-  unfold Membership.mem instMembership
+-  unfold toList at spec
+-  have h_mem : x ∈ q.front ++ q.back.reverse := by
+-    grind
+-  unfold Membership.mem
+-  grind
++  change x ∈ q.toList
++  rw [spec]
++  exact List.mem_cons_self
+ 
+-/-- isEmpty returns true iff both front and back are empty -/
+-@[grind =]
+-theorem isEmpty_iff_empty_lists {α : Type} (q : fQueue α) :
+-    q.isEmpty = true ↔ q.front = [] ∧ q.back = [] := by cases q ; simp [isEmpty] ; aesop
+-
+-/-- isEmpty returns true iff both front and back are empty -/
+ @[grind =]
+ theorem not_mem_iff_isEmpty {α : Type} (q : fQueue α) :
+     q.isEmpty = true ↔ ∀ a : α, a ∉ q := by
+-  simp +instances [isEmpty_iff_empty_lists, fQueue.instMembership, List.eq_nil_iff_forall_not_mem]
+-  grind
++  rcases q with ⟨d, h, hp⟩
++  simp only [isEmpty, beq_iff_eq]
++  constructor
++  · intro heq a ha
++    change a ∈ d.toList.drop h at ha
++    have hnil : d.toList.drop h = [] := List.drop_eq_nil_of_le (by simp [heq])
++    rw [hnil] at ha
++    cases ha
++  · intro hnot
++    have hnil : d.toList.drop h = [] := List.eq_nil_iff_forall_not_mem.mpr hnot
++    have hle : d.toList.length ≤ h := List.drop_eq_nil_iff.mp hnil
++    simp only [Array.length_toList] at hle
++    omega
+ 
+-/-- If isEmpty is true, then dequeue? returns none -/
+ @[grind =]
+ theorem dequeue?_none_of_isEmpty {α : Type} (q : fQueue α)
+     (h : q.isEmpty = true) :
+     q.dequeue? = none := by
+-  have ⟨h_front, h_back⟩ := isEmpty_iff_empty_lists q |>.mp h
+-  unfold dequeue? norm
+-  grind
+-
+-
++  rcases q with ⟨d, hd, hp⟩
++  simp only [isEmpty, beq_iff_eq] at h
++  simp [dequeue?, h]
+ 
+ @[grind =]
+ theorem isEmpty_of_dequeue?_none {α : Type} (q : fQueue α) (h : q.dequeue? = none) :
+-    q.isEmpty = true := by cases q ; simp [isEmpty, fQueue.toList] at * ; grind
+-
+-/-- Enqueue preserves the head element: if dequeue? returns some (head, tail),
+-    then after enqueuing a new element, dequeue? still returns the same head -/
+-theorem dequeue?_enqueue {α : Type} (q : fQueue α) (x : α) (head : α) (tail : fQueue α)
+-  (h_dequeue : q.dequeue? = some (head, tail))
+-  : ∃ tail', (q.enqueue x).dequeue? = some (head, tail') := by
+-  have h_spec := dequeue?_spec q
+-  rw [h_dequeue] at h_spec
+-  simp only at h_spec
+-  have h_enqueue_toList : (q.enqueue x).toList = q.toList ++ [x] := toList_enqueue q x
+-  rw [h_spec] at h_enqueue_toList
+-  simp only [List.cons_append] at h_enqueue_toList
+-  have ⟨tail', h_dequeue', h_toList'⟩ := dequeue?_cons_view h_enqueue_toList
+-  exact ⟨tail', h_dequeue'⟩
+-
+-
+-/-- Corollary: If a queue is non-empty, enqueue preserves the head element.
+-    More precisely, if q.dequeue? = some (head, tail), then
+-    (q.enqueue x).dequeue? = some (head, tail') for some tail' -/
+-theorem enqueue_preserves_head {α : Type} (q : fQueue α) (x : α) (head : α)
+-  (h_nonempty : ∃ tail, q.dequeue? = some (head, tail))
+-  : ∃ tail', (q.enqueue x).dequeue? = some (head, tail') := by
+-  obtain ⟨tail, h⟩ := h_nonempty
+-  exact dequeue?_enqueue q x head tail h
+-
+-
+-/-- If an element is in a list, it is in the queue constructed from that list -/
++    q.isEmpty = true := by
++  have hnil := (dequeue?_eq_none_iff_toList_nil q).mp h
++  exact (not_mem_iff_isEmpty q).mpr fun a ha => by
++    change a ∈ q.toList at ha
++    rw [hnil] at ha
++    cases ha
++
+ theorem mem_ofList {α : Type} (L : List α) (x : α) :
+   x ∈ L ↔ x ∈ fQueue.ofList L := by
+-  unfold fQueue.ofList ; simp +instances [fQueue.instMembership] at *
++  change x ∈ L ↔ x ∈ (L.toArray.toList.drop 0)
++  simp
+ 
+ theorem mem_toList {α : Type} (L : fQueue α) (x : α) :
+-  x ∈ L ↔ x ∈ fQueue.toList L := by
+-  unfold fQueue.toList ; simp +instances [fQueue.instMembership] at *
++  x ∈ L ↔ x ∈ fQueue.toList L := Iff.rfl
+ 
+ @[grind =]
+ theorem mem_enqueue_iff {α : Type} (q : fQueue α) (x y : α) :
+   x ∈ q.enqueue y ↔ x ∈ q ∨ x = y := by
+-  rw [mem_toList, mem_toList, toList_enqueue] ; simp
++  rw [mem_toList, mem_toList, toList_enqueue]; simp
+ 
+ @[grind .]
+ theorem mem_dequeue_iff {α : Type} (q q' : fQueue α) (x y : α)
+   (h : q.dequeue? = some (y, q')) :
+   x ∈ q ↔ x ∈ q' ∨ x = y := by
+-  have tmp := dequeue?_spec q ; simp [h] at tmp
+-  rw [mem_toList, mem_toList, tmp] ; grind
++  have tmp := dequeue?_spec q; simp [h] at tmp
++  rw [mem_toList, mem_toList, tmp]; grind
+ 
+ end fQueue
+ 
+diff --git a/Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean b/Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean
+index 26dc038a..d6ef66f3 100644
+--- a/Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean
++++ b/Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean
+@@ -684,7 +684,8 @@ def breadthFirstSearchSequential.loop {m : Type → Type}
+   (cancelToken : IO.CancelToken)
+   (maxStates : Nat)
+   (sctx : LawfulSequentialSearchContext (fp := fp) sys params)
+-  (lastUpdateTime : Nat) :
++  (lastUpdateTime : Nat)
++  (stepsSinceCheck : UInt32) :
+   m { sctx : LawfulSequentialSearchContext (fp := fp) sys params // sctx.val.base.finished.isSome } := do
+   if h_finished : sctx.val.base.finished.isSome then
+     return ⟨sctx, h_finished⟩
+@@ -704,14 +705,18 @@ def breadthFirstSearchSequential.loop {m : Type → Type}
+       -- If we found a violation, mark it so handoff is prevented
+       trySetViolationFound progressInstanceId ctx'
+       tryUpdateProgressWithNewFrontierDepth progressInstanceId oldFrontierDepth ctx' stats' sq'.size log'.size
+-      let newtime? ← checkCancellationWithPeriodicUpdate progressInstanceId lastUpdateTime updateTimeInterval cancelToken ctx' stats' sq'.size log'.size
+       let sctx : LawfulSequentialSearchContext (fp := fp) sys params := Subtype.mk ⟨ctx', stats', log', sq'⟩ (heq.symm ▸ h_sctx')
+       if maxStates > 0 && log'.size >= maxStates && !ctx'.finished.isSome then
+         return sctx.setReachedStateBound params log'.size
+-      match newtime? with
+-      | .updateTime t => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx t
+-      | .searchCancelled => return sctx.setCancelled params
+-      | .noUpdate => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx lastUpdateTime
++      let nextSteps := stepsSinceCheck + 1
++      if nextSteps < 4096 then
++        breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx lastUpdateTime nextSteps
++      else
++        let newtime? ← checkCancellationWithPeriodicUpdate progressInstanceId lastUpdateTime updateTimeInterval cancelToken ctx' stats' sq'.size log'.size
++        match newtime? with
++        | .updateTime t => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx t 0
++        | .searchCancelled => return sctx.setCancelled params
++        | .noUpdate => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx lastUpdateTime 0
+ partial_fixpoint
+ 
+ omit th in
+@@ -734,7 +739,7 @@ def breadthFirstSearchSequential {m : Type → Type}
+     (fun th' st initS onS initF onF => folder.foldTr th' st initS onS initF onF)
+     (fun th' st initS onS initF onF => folder.foldTr_eq th' st initS onS initF onF)
+     updateTimeInterval progressInstanceId cancelToken maxStates
+-    (Subtype.mk (SequentialSearchContext.initial sys) (SequentialSearchContext.initial_invs sys params)) 0
++    (Subtype.mk (SequentialSearchContext.initial sys) (SequentialSearchContext.initial_invs sys params)) 0 0
+   let ⟨⟨⟨ctx, stats, log, sq⟩, _⟩, _⟩ := res
+   updateProgressDuringBFS progressInstanceId ctx stats sq.size log.size
+   return res
+diff --git a/witnesses.toml b/witnesses.toml
+index 209f2713..75cedad3 100644
+--- a/witnesses.toml
++++ b/witnesses.toml
+@@ -12,3 +12,16 @@ CHECK-NOT: IteratedArrow_curry
+ CHECK-NOT: Function_comp
+ CHECK: instFieldRepresentation
+ """
++
++[witnesses.array_fqueue_enqueue]
++claim = "fQueue.enqueue pushes onto a flat Array (lean_array_push) with zero List.cons allocation"
++section = "Trial 3"
++command = ["cat", ".lake/build/ir/Veil/Core/Tools/ModelChecker/Concrete/Containers.c"]
++sources = ["Veil/Core/Tools/ModelChecker/Concrete/Containers.lean"]
++select = ["^LEAN_EXPORT lean_object\\* lp_veil_fQueue_enqueue___redArg\\("]
++end = "^}"
++check = """
++CHECK: LEAN_EXPORT lean_object* lp_veil_fQueue_enqueue___redArg(
++CHECK: lean_array_push
++CHECK-NOT: lean_alloc_ctor(1, 2, 0)
++"""
+# working-tree diff
+diff --git a/Veil/Core/Tools/ModelChecker/Concrete/Checker.lean b/Veil/Core/Tools/ModelChecker/Concrete/Checker.lean
+index ef1868b1..c9bee600 100644
+--- a/Veil/Core/Tools/ModelChecker/Concrete/Checker.lean
++++ b/Veil/Core/Tools/ModelChecker/Concrete/Checker.lean
+@@ -131,7 +131,7 @@ private def runFindReachableThen {ρ σ κ σₕ α : Type} {m : Type → Type}
+     return (← keepingThen mctx (finish result)).1
+   | none => do
+     let ⟨sctx, h_fin⟩ ← breadthFirstSearchSequential (σₕ := σₕ) params sys 60000 progressInstanceId cancelToken folder
+-    let result := searchResult sys pickSource params sctx.val.base (logLookup sctx.val.log) sctx.val.log.size
++    let result := searchResult sys pickSource params sctx.val.base (fun y => sctx.val.log.get? y) sctx.val.log.size
+       (sctx.property.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.log_invs, h.toViolationTerminationSound⟩) h_fin
+     return (← keepingThen sctx (finish result)).1
+ 
+diff --git a/Veil/Core/Tools/ModelChecker/Concrete/SearchContext.lean b/Veil/Core/Tools/ModelChecker/Concrete/SearchContext.lean
+index cc9b8700..3e7be2d9 100644
+--- a/Veil/Core/Tools/ModelChecker/Concrete/SearchContext.lean
++++ b/Veil/Core/Tools/ModelChecker/Concrete/SearchContext.lean
+@@ -3,6 +3,7 @@ module
+ public import Veil.Core.Tools.ModelChecker.Concrete.Core
+ public import Veil.Core.Tools.ModelChecker.Concrete.Subtypes
+ public import Veil.Core.Tools.ModelChecker.Concrete.Containers
++public import Veil.Core.Tools.ModelChecker.Concrete.FlatLog
+ public import Veil.Core.Tools.ModelChecker.Concrete.TraceRecovery
+ public import Veil.Util.ShardedMapUInt
+ 
+@@ -19,7 +20,7 @@ structure SequentialSearchContext (σ κ σₕ : Type) (T : Type → Type) [fp :
+   actionStats : T ActionStat
+   /-- The seen set, with how each seen state was first reached; `recoverTrace` rebuilds a
+   counterexample trace from it. -/
+-  log : Std.HashMap σₕ (LogEntry σₕ κ)
++  log : FlatLog σₕ (LogEntry σₕ κ)
+   queue : fQueue (QueueItem σₕ σ)
+ 
+ variable {ρ σ κ σₕ : Type} {T : Type → Type}
+@@ -61,7 +62,7 @@ the search has queued and the violations it has recorded. Kept apart from
+ structure SequentialSearchContext.LogSound (sctx : SequentialSearchContext σ κ σₕ T)
+     (rep : σₕ → Option σ) (dep : σₕ → Nat) : Prop
+     extends BaseSearchContext.ViolationTerminationSound sys params sctx.base rep where
+-  log_invs : LogInvariants sys (logLookup sctx.log) rep dep
++  log_invs : LogInvariants sys (fun y => sctx.log.get? y) rep dep
+   queue_rep : ∀ item ∈ sctx.queue, rep item.fingerprint = some item.state
+ 
+ abbrev LawfulSequentialSearchContext (stateInTransit : Option σ := .none) : Type :=
+diff --git a/Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean b/Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean
+index d6ef66f3..8473680d 100644
+--- a/Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean
++++ b/Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean
+@@ -9,14 +9,13 @@ public section
+ namespace Veil.ModelChecker.Concrete
+ open Veil fQueue
+ 
+-variable {ρ σ κ σₕ : Type} {T : Type → Type} [fp : StateFingerprint σ σₕ] [LabelTable κ T]
++variable {ρ σ κ σₕ : Type} {T : Type → Type} [fp : StateFingerprint σ σₕ] [Inhabited σₕ] [LabelTable κ T]
+   (params : SearchParameters ρ σ) (th : ρ)
+ 
+--- CHECK inline this later? seems a good target to inline
+ /-- Process a single neighbor node during BFS traversal: the `idx`-th success of the state with
+-fingerprint `fpSt`, at depth `nextDepth`. If the neighbor has been seen, return the current
+-context unchanged. Otherwise, add it to the log and enqueue it. -/
+--- @[inline, specialize]
++fingerprint `fpSt`, at depth `nextDepth`. Uses single-probe `FlatLog.insertIfNew` with lazy
++`LogEntry` construction so duplicates allocate zero heap objects. -/
++@[inline]
+ def SequentialSearchContext.tryExploreNeighbor
+   (fpSt : @& σₕ)         -- fingerprint of state we're coming from (pre-state), for logging
+   (nextDepth : @& Nat)   -- depth of the current state + 1
+@@ -27,11 +26,12 @@ def SequentialSearchContext.tryExploreNeighbor
+   : SequentialSearchContext σ κ σₕ T :=
+   let ⟨ctx, stats, log, sq⟩ := sctx
+   let fingerprint := fp.view succ
+-  if log.contains fingerprint then
+-    ⟨ctx, LabelTable.modify label (ActionStat.increment false) stats, log, sq⟩
++  let (seen, log') := log.insertIfNew fingerprint (fun _ => .step fpSt label idx)
++  if seen then
++    ⟨ctx, LabelTable.modify label (ActionStat.increment false) stats, log', sq⟩
+   else
+     ⟨ctx, LabelTable.modify label (ActionStat.increment true) stats,
+-      log.insert fingerprint (.step fpSt label idx), sq.enqueue ⟨fingerprint, succ, nextDepth⟩⟩
++      log', sq.enqueue ⟨fingerprint, succ, nextDepth⟩⟩
+ 
+ -- CHECK inline this later? seems a good target to inline
+ -- @[inline, specialize]
+@@ -195,18 +195,61 @@ theorem SequentialSearchContext.processSuccessors_preserves_invs
+   | nil => simp ; assumption
+   | cons x succs ih =>
+     rcases x with ⟨⟨label, postState⟩, h⟩ ; dsimp [List.foldlIdx] ; apply ih
+-    · fun_cases tryExploreNeighbor <;> dsimp at h_not_finished <;> simp [h_not_finished]
++    · unfold tryExploreNeighbor
++      rcases sctx with ⟨ctx, stats, log, sq⟩
++      dsimp only
++      split <;> exact h_not_finished
+     · clear ih
+-      fun_cases tryExploreNeighbor
+-      on_goal 1=> cases sctx_invs ; constructor <;> assumption
+-      -- enqueue case
+-      rename_i ctx stats log sq fingerprint h_not_seen ; subst fingerprint
+-      simp at h_not_seen h_not_finished
+-      rcases sctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_init_incl, h_q_emp, h_closed⟩ ; simp at h_q_sound
+-      have h_post_reachable : sys.reachable postState :=
+-        .step curr postState h_reachable ⟨label, h⟩
+-      constructor ; on_goal 1=> constructor
+-      all_goals dsimp only at * ; grind
++      rcases sctx with ⟨ctx, stats, log, sq⟩
++      unfold tryExploreNeighbor
++      dsimp only
++      have hspec := FlatLog.insertIfNew_spec log (fp.view postState) (fun _ => .step fpSt label start)
++      generalize hres : log.insertIfNew (fp.view postState) (fun _ => .step fpSt label start) = ins at hspec ⊢
++      rcases ins with ⟨seen, log'⟩
++      dsimp only at hspec ⊢
++      rcases sctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_init_incl, h_q_emp, h_closed⟩
++      have h_post_reachable : sys.reachable postState := .step curr postState h_reachable ⟨label, h⟩
++      cases seen
++      · simp only [Bool.false_eq_true, ↓reduceIte]
++        obtain ⟨_, hget⟩ := hspec
++        have hmem_log' : ∀ y, y ∈ log' ↔ y = fp.view postState ∨ y ∈ log := by
++          intro y
++          change (log'.get? y).isSome = true ↔ _
++          rw [hget]
++          cases heq : (fp.view postState == y)
++          · have hne : y ≠ fp.view postState := fun h => by subst h; simp at heq
++            simp only [Bool.false_eq_true, ↓reduceIte, hne, false_or]; rfl
++          · simp [(eq_of_beq heq).symm]
++        refine ⟨⟨?_, ?_⟩, fun s hs => (hmem_log' _).mpr (Or.inr (h_init_incl s hs)),
++                (fun hf => by dsimp only at hf; rw [h_not_finished] at hf; cases hf), ?_⟩
++        · intro x st ⟨d, hd⟩
++          rw [fQueue.mem_enqueue_iff] at hd
++          rcases hd with hq | heq
++          · obtain ⟨hr, hs, hfp⟩ := h_q_sound x st ⟨d, hq⟩
++            exact ⟨hr, (hmem_log' x).mpr (Or.inr hs), hfp⟩
++          · cases heq
++            exact ⟨h_post_reachable, (hmem_log' _).mpr (Or.inl rfl), rfl⟩
++        · intro x hx
++          rcases (hmem_log' x).mp hx with rfl | hlog
++          · exact ⟨postState, h_post_reachable, rfl⟩
++          · exact h_vis_sound x hlog
++        · intro hinj hfin u hu hnottr hseen hnotq l v hstep
++          rcases (hmem_log' (fp.view u)).mp hseen with heq | hseen_old
++          · exfalso
++            have hpu : u = postState := hinj hu h_post_reachable heq
++            subst hpu
++            exact hnotq (depth + 1) ((fQueue.mem_enqueue_iff _ _ _).mpr (Or.inr rfl))
++          · exact (hmem_log' _).mpr (Or.inr (h_closed hinj hfin u hu hnottr hseen_old
++              (fun d hd => hnotq d ((fQueue.mem_enqueue_iff _ _ _).mpr (Or.inl hd))) l v hstep))
++      · simp only [↓reduceIte]
++        obtain ⟨_, hget⟩ := hspec
++        have hmem_log' : ∀ y, y ∈ log' ↔ y ∈ log := by
++          intro y; change (log'.get? y).isSome = true ↔ (log.get? y).isSome = true; rw [hget]
++        refine ⟨⟨fun x st h => let ⟨hr, hs, hfp⟩ := h_q_sound x st h; ⟨hr, (hmem_log' x).mpr hs, hfp⟩,
++                 fun x hx => h_vis_sound x ((hmem_log' x).mp hx)⟩,
++                fun s hs => (hmem_log' _).mpr (h_init_incl s hs), h_q_emp,
++                fun hinj hfin u hu hnottr hseen hnotq l v hstep =>
++                  (hmem_log' _).mpr (h_closed hinj hfin u hu hnottr ((hmem_log' _).mp hseen) hnotq l v hstep)⟩
+ 
+ theorem SequentialSearchContext.processSuccessors_add_to_seen
+   {sctx : SequentialSearchContext σ κ σₕ T}
+@@ -221,7 +264,31 @@ theorem SequentialSearchContext.processSuccessors_add_to_seen
+     dsimp [processSuccessors, List.foldlIdx]
+     intro l v hv
+     apply ih l v
+-    fun_cases tryExploreNeighbor <;> dsimp only at * <;> grind
++    rcases sctx with ⟨ctx, stats, log, sq⟩
++    unfold tryExploreNeighbor
++    dsimp only
++    have hspec := FlatLog.insertIfNew_spec log (fp.view postState) (fun _ => .step fpSt label start)
++    generalize hres : log.insertIfNew (fp.view postState) (fun _ => .step fpSt label start) = ins at hspec ⊢
++    rcases ins with ⟨seen, log'⟩
++    dsimp only at hspec ⊢
++    cases seen
++    · simp only [Bool.false_eq_true, ↓reduceIte]
++      obtain ⟨_, hget⟩ := hspec
++      rcases hv with hmem | hseen
++      · rcases List.mem_cons.mp hmem with heq | htail
++        · cases heq; right; change (log'.get? _).isSome = true; rw [hget]; simp
++        · left; exact htail
++      · right; change (log'.get? _).isSome = true; rw [hget]
++        cases heq : (fp.view postState == fp.view v)
++        · simp only [Bool.false_eq_true, ↓reduceIte]; exact hseen
++        · simp
++    · simp only [↓reduceIte]
++      obtain ⟨hmem_p, hget⟩ := hspec
++      rcases hv with hmem | hseen
++      · rcases List.mem_cons.mp hmem with heq | htail
++        · cases heq; right; change (log'.get? _).isSome = true; rw [hget]; exact hmem_p
++        · left; exact htail
++      · right; change (log'.get? _).isSome = true; rw [hget]; exact hseen
+ 
+ theorem SequentialSearchContext.bfsStep_preserves_invs
+   {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+@@ -293,26 +360,56 @@ theorem SequentialSearchContext.processSuccessors_log_sound_mono
+   | cons x succs ih =>
+     rcases x with ⟨⟨⟨label, succ⟩, idx⟩, hmem⟩
+     dsimp [List.foldl]
+-    fun_cases tryExploreNeighbor
+-    · apply ih <;> try assumption
+-      rcases hls with ⟨⟨hv, hf⟩, hlog, hq⟩ ; exact ⟨⟨hv, hf⟩, hlog, hq⟩    -- `hls` is not affected by the changed fields
+-    · rename_i ctx stats log sq fingerprint hnotseen ; subst fingerprint
+-      rcases hls with ⟨⟨hv, hf⟩, hlog, hq⟩
+-      dsimp only at *
+-      simp at hnotseen
++    rcases sctx with ⟨ctx, stats, log, sq⟩
++    unfold tryExploreNeighbor
++    dsimp only
++    have hspec := FlatLog.insertIfNew_spec log (fp.view succ) (fun _ => .step fpSt label idx)
++    generalize hres : log.insertIfNew (fp.view succ) (fun _ => .step fpSt label idx) = ins at hspec ⊢
++    rcases ins with ⟨seen, log'⟩
++    dsimp only at hspec ⊢
++    rcases hls with ⟨⟨hv, hf⟩, hlog, hq⟩
++    cases seen
++    · simp only [Bool.false_eq_true, ↓reduceIte]
++      obtain ⟨hnotseen, hget⟩ := hspec
++      have hnot_get : log.get? (fp.view succ) = none := by
++        cases hg : log.get? (fp.view succ) with
++        | none => rfl
++        | some _ => exact absurd (by change (log.get? _).isSome = true; simp [hg]) hnotseen
++      have hrep_none : rep (fp.view succ) = none := by
++        cases hr : rep (fp.view succ) with
++        | none => rfl
++        | some s =>
++          have hmem_log := hlog.rep_mem (fp.view succ) (by simp [hr])
++          dsimp only at hmem_log
++          rw [hnot_get] at hmem_log; cases hmem_log
+       have hle : ∀ x s, rep x = some s → repUpdate rep (fp.view succ) succ x = some s := by
+-        unfold repUpdate ; grind [LogInvariants.mem_of_rep_isSome]
++        intro x s hx
++        unfold repUpdate
++        cases hxe : (x == fp.view succ)
++        · simp [hx]
++        · rw [eq_of_beq hxe, hrep_none] at hx; cases hx
++      have hlook_eq : (fun y => log'.get? y) = lookUpdate (fun y => log.get? y) (fp.view succ) (.step fpSt label idx) := by
++        funext y; exact hget y
+       have hls1 : SequentialSearchContext.LogSound sys params
+           ⟨ctx, LabelTable.modify label (ActionStat.increment true) stats,
+-            log.insert (fp.view succ) (.step fpSt label idx), sq.enqueue ⟨fp.view succ, succ, depth + 1⟩⟩
++            log', sq.enqueue ⟨fp.view succ, succ, depth + 1⟩⟩
+           (repUpdate rep (fp.view succ) succ) (depUpdate dep (fp.view succ) (dep fpSt + 1)) :=
+         ⟨⟨fun v hv' => (hv v hv').mono sys hle, hf.mono sys hle⟩,
+-         by rw [logLookup_insert] ; apply hlog.update_step <;> try trivial
++         by rw [hlook_eq] ; apply hlog.update_step <;> try trivial
+             all_goals grind [List.mem_zipIdx_iff_getElem?],
+-         fun item hi => by rw [fQueue.mem_enqueue_iff] at hi ; unfold repUpdate ; grind [LogInvariants.mem_of_rep_isSome]⟩
+-      obtain ⟨rep', dep', hmono, hls'⟩ := ih hls1
+-        (by unfold repUpdate ; grind [LogInvariants.mem_of_rep_isSome])
++         fun item hi => by
++           rw [fQueue.mem_enqueue_iff] at hi
++           rcases hi with hq_in | rfl
++           · exact hle _ _ (hq item hq_in)
++           · unfold repUpdate; simp⟩
++      obtain ⟨rep', dep', hmono, hls'⟩ := ih hls1 (hle _ _ hrep)
+       exact ⟨rep', dep', fun x s hs => hmono x s (hle x s hs), hls'⟩
++    · simp only [↓reduceIte]
++      obtain ⟨_, hget⟩ := hspec
++      have hlook_eq : (fun y => log'.get? y) = (fun y => log.get? y) := funext hget
++      apply ih (rep := rep) (dep := dep)
++      · exact ⟨⟨hv, hf⟩, hlook_eq ▸ hlog, hq⟩
++      · exact hrep
+ 
+ theorem SequentialSearchContext.processSuccessors_log_sound
+   {sctx : SequentialSearchContext σ κ σₕ T} {rep : σₕ → Option σ} {dep : σₕ → Nat}
+@@ -389,7 +486,7 @@ private theorem processSuccessors_base_eq
+ private theorem processSuccessors_with_base
+     (fpSt : σₕ) (depth start : Nat) (succs : List (κ × σ))
+     (ctx₁ ctx₂ : BaseSearchContext σ κ σₕ) (stats : T ActionStat)
+-    (log : Std.HashMap σₕ (LogEntry σₕ κ)) (sq : fQueue (QueueItem σₕ σ)) :
++    (log : FlatLog σₕ (LogEntry σₕ κ)) (sq : fQueue (QueueItem σₕ σ)) :
+     let res := (SequentialSearchContext.mk ctx₁ stats log sq).processSuccessors fpSt depth start succs
+     (SequentialSearchContext.mk ctx₂ stats log sq).processSuccessors fpSt depth start succs =
+       ⟨ctx₂, res.actionStats, res.log, res.queue⟩ := by
+diff --git a/Veil/Core/Tools/ModelChecker/Concrete/SequentialLemmas.lean b/Veil/Core/Tools/ModelChecker/Concrete/SequentialLemmas.lean
+index 7de25c8f..ebd509ac 100644
+--- a/Veil/Core/Tools/ModelChecker/Concrete/SequentialLemmas.lean
++++ b/Veil/Core/Tools/ModelChecker/Concrete/SequentialLemmas.lean
+@@ -14,82 +14,212 @@ variable {ρ σ κ σₕ : Type} {T : Type → Type}
+   (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th)
+   (params : SearchParameters ρ σ)
+ 
++section Init
++variable [Inhabited σₕ]
++
+ @[expose, inline]
+ def initialLogAndRepresentativesCoreSequential (i : Nat)
+-    (acc : (List (QueueItem σₕ σ)) × Std.HashMap σₕ (LogEntry σₕ κ)) (s : σ) :=
++    (acc : (List (QueueItem σₕ σ)) × FlatLog σₕ (LogEntry σₕ κ)) (s : σ) :=
+   let (a, l) := acc
+   let x := fp.view s
+-  if l.contains x then (a, l) else (⟨x, s, 0⟩ :: a, l.insert x (.init i))
++  let (seen, l') := l.insertIfNew x (fun _ => .init i)
++  if seen then (a, l') else (⟨x, s, 0⟩ :: a, l')
+ 
+ @[expose, inline]
+ def initialLogAndRepresentativesSequential (initialStates : List σ) :
+-    Nat × (List (QueueItem σₕ σ)) × Std.HashMap σₕ (LogEntry σₕ κ) :=
++    Nat × (List (QueueItem σₕ σ)) × FlatLog σₕ (LogEntry σₕ κ) :=
+   Veil.List.foldlIdxWithLengthReturned
+     (f := initialLogAndRepresentativesCoreSequential)
+-    (init := ([], ∅)) (final := Prod.mk) initialStates
+-
+-theorem initialLogAndRepresentativesSequential_eq_dedupFold (initialStates : List σ) :
+-    initialLogAndRepresentativesSequential (κ := κ) initialStates =
+-      (initialStates.length,
+-        dedupFold (fun x : σ × Nat => fp.view x.1) (fun x => .init x.2)
+-          (fun x => (⟨fp.view x.1, x.1, 0⟩ : QueueItem σₕ σ)) initialStates.zipIdx) := by
+-  rw [initialLogAndRepresentativesSequential, Veil.List.foldlIdxWithLengthReturned_eq_foldlIdx,
+-    List.foldlIdx_eq_foldl_zipIdx] ; simp only [Nat.zero_add] ; rfl
++    (init := ([], FlatLog.empty)) (final := Prod.mk) initialStates
+ 
+ /-- Sequential initialization keeps the initial-state indices only in the log. -/
+ @[expose] def SequentialSearchContext.initial : SequentialSearchContext σ κ σₕ T :=
+-  let (eq := hres) (len, reps, log) := initialLogAndRepresentativesSequential (κ := κ) sys.initStates
+-  ⟨BaseSearchContext.initial len, LabelTable.replicate (κ := κ) default, log, fQueue.ofListWithKnownLength reps
+-    ⟨log.size, by
+-      rw [initialLogAndRepresentativesSequential_eq_dedupFold] at hres
+-      simp [Prod.ext_iff] at hres
+-      rcases hres with ⟨-, h1, h2⟩ ; subst_vars
+-      rw [← Std.HashMap.length_keys]
+-      refine DedupFoldDescription.length_keys
+-        (dedupFold_description (fun x : σ × Nat => fp.view x.1)
+-          (fun x => (LogEntry.init x.2 : LogEntry σₕ κ))
+-          (fun x => (⟨fp.view x.1, x.1, 0⟩ : QueueItem σₕ σ)) sys.initStates.zipIdx)
+-        Std.HashMap.nodup_keys ?_
+-      intro k ; rw [Std.HashMap.mem_keys, Std.HashMap.mem_iff_isSome_getElem?]⟩⟩
++  let (len, reps, log) := initialLogAndRepresentativesSequential (κ := κ) sys.initStates
++  ⟨BaseSearchContext.initial len, LabelTable.replicate (κ := κ) default, log, fQueue.ofList reps⟩
++
++private theorem initialLogAndRepresentativesSequential_invs (initialStates : List σ) :
++    let res := initialLogAndRepresentativesSequential (fp := fp) (κ := κ) initialStates
++    res.1 = initialStates.length ∧
++    (∀ item ∈ res.2.1, item.depth = 0 ∧ item.fingerprint = fp.view item.state ∧
++      item.fingerprint ∈ res.2.2 ∧
++      ∃ j, initialStates[j]? = some item.state ∧ res.2.2.get? item.fingerprint = some (.init j)) ∧
++    (∀ x, x ∈ res.2.2 → ∃ j s, initialStates[j]? = some s ∧ x = fp.view s ∧ res.2.2.get? x = some (.init j) ∧ ⟨x, s, 0⟩ ∈ res.2.1) ∧
++    (∀ s ∈ initialStates, fp.view s ∈ res.2.2) := by
++  unfold initialLogAndRepresentativesSequential
++  rw [Veil.List.foldlIdxWithLengthReturned_eq_foldlIdx, List.foldlIdx_eq_foldl_zipIdx]
++  simp only [Nat.zero_add]
++  refine ⟨trivial, ?_⟩
++  suffices ∀ (xs : List (σ × Nat)) (acc : List (QueueItem σₕ σ) × FlatLog σₕ (LogEntry σₕ κ)),
++      (∀ (s : σ) (j : Nat), (s, j) ∈ xs → initialStates[j]? = some s) →
++      (∀ item ∈ acc.1, item.depth = 0 ∧ item.fingerprint = fp.view item.state ∧
++        item.fingerprint ∈ acc.2 ∧
++        ∃ j, initialStates[j]? = some item.state ∧ acc.2.get? item.fingerprint = some (.init j)) →
++      (∀ x, x ∈ acc.2 → ∃ j s, initialStates[j]? = some s ∧ x = fp.view s ∧ acc.2.get? x = some (.init j) ∧ ⟨x, s, 0⟩ ∈ acc.1) →
++      let res := xs.foldl (fun a p => initialLogAndRepresentativesCoreSequential p.2 a p.1) acc
++      (∀ item ∈ res.1, item.depth = 0 ∧ item.fingerprint = fp.view item.state ∧
++        item.fingerprint ∈ res.2 ∧
++        ∃ j, initialStates[j]? = some item.state ∧ res.2.get? item.fingerprint = some (.init j)) ∧
++      (∀ x, x ∈ res.2 → ∃ j s, initialStates[j]? = some s ∧ x = fp.view s ∧ res.2.get? x = some (.init j) ∧ ⟨x, s, 0⟩ ∈ res.1) ∧
++      (∀ s j, (s, j) ∈ xs → fp.view s ∈ res.2) ∧
++      (∀ x, x ∈ acc.2 → x ∈ res.2) by
++    have hmain := this initialStates.zipIdx ([], FlatLog.empty)
++      (fun s j hmem => by
++        have h := (List.mem_zipIdx_iff_getElem?).mp hmem
++        simpa using h)
++      (fun _ h => nomatch h)
++      (fun x hx => absurd hx (FlatLog.not_mem_empty 64 x))
++    refine ⟨hmain.1, hmain.2.1, fun s hs => ?_⟩
++    obtain ⟨j, hj⟩ := List.getElem?_of_mem hs
++    exact hmain.2.2.1 s j ((List.mem_zipIdx_iff_getElem?).mpr (by simpa using hj))
++  intro xs
++  induction xs with
++  | nil =>
++    intro acc _ h1 h2
++    exact ⟨h1, h2, fun _ _ h => absurd h (List.not_mem_nil), fun _ h => h⟩
++  | cons hd tl ih =>
++    intro acc hxs h1 h2
++    rcases hd with ⟨s, j⟩
++    dsimp only [List.foldl, initialLogAndRepresentativesCoreSequential]
++    have hspec := FlatLog.insertIfNew_spec acc.2 (fp.view s) (fun _ => .init j)
++    generalize hres : acc.2.insertIfNew (fp.view s) (fun _ => .init j) = ins at hspec ⊢
++    rcases ins with ⟨seen, l'⟩
++    dsimp only at hspec ⊢
++    have htl : ∀ s' j', (s', j') ∈ tl → initialStates[j']? = some s' :=
++      fun s' j' hm => hxs s' j' (List.mem_cons_of_mem _ hm)
++    have hsj : initialStates[j]? = some s := hxs s j List.mem_cons_self
++    cases seen
++    · simp only [Bool.false_eq_true, ↓reduceIte]
++      obtain ⟨hnotmem, hget⟩ := hspec
++      have h1' : ∀ item ∈ (⟨fp.view s, s, 0⟩ :: acc.1), item.depth = 0 ∧ item.fingerprint = fp.view item.state ∧
++          item.fingerprint ∈ l' ∧
++          ∃ j', initialStates[j']? = some item.state ∧ l'.get? item.fingerprint = some (.init j') := by
++        intro item hitem
++        rcases List.mem_cons.mp hitem with rfl | htail
++        · refine ⟨rfl, rfl, ?_, j, hsj, ?_⟩
++          · change (l'.get? (fp.view s)).isSome = true; rw [hget]; simp
++          · rw [hget]; simp
++        · obtain ⟨hd0, hfp, hmem, j', hj', hget'⟩ := h1 item htail
++          have hne : (fp.view s == item.fingerprint) = false := by
++            cases hb : (fp.view s == item.fingerprint)
++            · rfl
++            · exact absurd (eq_of_beq hb ▸ hmem) hnotmem
++          refine ⟨hd0, hfp, ?_, j', hj', ?_⟩
++          · change (l'.get? item.fingerprint).isSome = true
++            rw [hget, hne]; exact hmem
++          · rw [hget, hne]; exact hget'
++      have h2' : ∀ x, x ∈ l' → ∃ j' s', initialStates[j']? = some s' ∧ x = fp.view s' ∧ l'.get? x = some (.init j') ∧ ⟨x, s', 0⟩ ∈ (⟨fp.view s, s, 0⟩ :: acc.1) := by
++        intro x hx
++        change (l'.get? x).isSome = true at hx
++        rw [hget] at hx
++        cases hkx : (fp.view s == x)
++        · simp only [hkx, Bool.false_eq_true, ↓reduceIte] at hx
++          obtain ⟨j', s', hj', hfp', hget', hmem'⟩ := h2 x hx
++          exact ⟨j', s', hj', hfp', by rw [hget, hkx]; exact hget', List.mem_cons_of_mem _ hmem'⟩
++        · have heq := eq_of_beq hkx
++          subst heq
++          exact ⟨j, s, hsj, rfl, by rw [hget]; simp, List.mem_cons_self⟩
++      have hrec := ih (⟨fp.view s, s, 0⟩ :: acc.1, l') htl h1' h2'
++      refine ⟨hrec.1, hrec.2.1, fun s' j' hm => ?_, fun x hx => ?_⟩
++      · rcases List.mem_cons.mp hm with heq | htail
++        · cases heq
++          apply hrec.2.2.2
++          change (l'.get? (fp.view s)).isSome = true; rw [hget]; simp
++        · exact hrec.2.2.1 s' j' htail
++      · apply hrec.2.2.2
++        change (l'.get? x).isSome = true
++        rw [hget]
++        cases hkx : (fp.view s == x)
++        · simp only [Bool.false_eq_true, ↓reduceIte]; exact hx
++        · simp
++    · simp only [↓reduceIte]
++      obtain ⟨hmem, hget⟩ := hspec
++      have h1' : ∀ item ∈ acc.1, item.depth = 0 ∧ item.fingerprint = fp.view item.state ∧
++          item.fingerprint ∈ l' ∧
++          ∃ j', initialStates[j']? = some item.state ∧ l'.get? item.fingerprint = some (.init j') := by
++        intro item hitem
++        obtain ⟨hd0, hfp, hm, j', hj', hg'⟩ := h1 item hitem
++        exact ⟨hd0, hfp, by change (l'.get? _).isSome = true; rw [hget]; exact hm, j', hj', by rw [hget]; exact hg'⟩
++      have h2' : ∀ x, x ∈ l' → ∃ j' s', initialStates[j']? = some s' ∧ x = fp.view s' ∧ l'.get? x = some (.init j') ∧ ⟨x, s', 0⟩ ∈ acc.1 := by
++        intro x hx
++        have hx' : x ∈ acc.2 := by change (acc.2.get? x).isSome = true; rw [← hget]; exact hx
++        obtain ⟨j', s', hj', hfp', hg', hmem'⟩ := h2 x hx'
++        exact ⟨j', s', hj', hfp', by rw [hget]; exact hg', hmem'⟩
++      have hrec := ih (acc.1, l') htl h1' h2'
++      refine ⟨hrec.1, hrec.2.1, fun s' j' hm => ?_, fun x hx => ?_⟩
++      · rcases List.mem_cons.mp hm with heq | htail
++        · cases heq
++          apply hrec.2.2.2
++          change (l'.get? (fp.view s)).isSome = true; rw [hget]; exact hmem
++        · exact hrec.2.2.1 s' j' htail
++      · apply hrec.2.2.2
++        change (l'.get? x).isSome = true; rw [hget]; exact hx
+ 
+ theorem SequentialSearchContext.initial_invs :
+   SequentialSearchContextInvariants sys params .none (SequentialSearchContext.initial (fp := fp) sys) ∧
+     ∃ rep dep, (SequentialSearchContext.initial (fp := fp) sys).LogSound sys params rep dep := by
+-  have h : DedupFoldDescription
+-      (key := fun x : σ × Nat => fp.view x.1)
+-      (val := fun x => (LogEntry.init x.2 : LogEntry σₕ κ))
+-      (proj := fun x => (⟨fp.view x.1, x.1, 0⟩ : QueueItem σₕ σ))
+-      (lst := Prod.fst) (look := fun acc y => acc.2[y]?)
+-      sys.initStates.zipIdx (initialLogAndRepresentativesSequential (κ := κ) sys.initStates).2 := by
+-    rw [initialLogAndRepresentativesSequential_eq_dedupFold] ; apply dedupFold_description
+-  simp only [SequentialSearchContext.initial, fQueue.ofListWithKnownLength_eq_ofList,
+-    BaseSearchContext.initial]
+-  generalize (initialLogAndRepresentativesSequential (κ := κ) (fp := fp) sys.initStates) = res at h ⊢
+-  rcases h with ⟨reps, h0, h1, h2, h3, h4⟩ ; rcases res with ⟨len, states, log⟩
+-  dsimp only at * ; subst h0 ; simp at h3 h4
+-  constructor ; on_goal 1=> constructor ; on_goal 1=> constructor
+-  all_goals (try simp [SequentialSearchContext.isStableClosed, ← fQueue.mem_ofList]) ; (try solve | intros ; grind)
+-  · intros ; subst_vars ; simp
+-    simp only [Std.HashMap.mem_iff_isSome_getElem?, Option.isSome_iff_exists, h4]
+-    grind
+-  · grind [Std.HashMap.mem_iff_isSome_getElem?, Option.isSome_iff_exists]
+-  · intros s hin ; simp only [Std.HashMap.mem_iff_isSome_getElem?, Option.isSome_iff_exists, h4]
+-    simp [List.mk_mem_zipIdx_iff_getElem?] at h2
+-    replace ⟨i, hi⟩ := List.getElem?_of_mem hin
+-    specialize h2 _ _ hi ; aesop
+-  · simp only [Std.HashMap.mem_iff_isSome_getElem?, Option.isSome_iff_exists, h4]
+-    grind
+-  · let rep (a : σₕ) := (log[a]?).bind fun
++  have h := initialLogAndRepresentativesSequential_invs (fp := fp) (κ := κ) sys.initStates
++  simp only [SequentialSearchContext.initial, BaseSearchContext.initial]
++  generalize initialLogAndRepresentativesSequential (fp := fp) (κ := κ) sys.initStates = res at h ⊢
++  rcases res with ⟨len, reps, log⟩
++  dsimp only at h ⊢
++  obtain ⟨_, hreps, hlog, hinit⟩ := h
++  constructor
++  · refine ⟨⟨?_, ?_⟩, hinit, by simp, ?_⟩
++    · intro x st ⟨d, hd⟩
++      have hmem : (⟨x, st, d⟩ : QueueItem σₕ σ) ∈ reps := (fQueue.mem_ofList reps _).mpr hd
++      obtain ⟨_, hfp, hseen, j, hj, _⟩ := hreps _ hmem
++      exact ⟨.init st (List.mem_of_getElem? hj), hseen, hfp⟩
++    · intro x hx
++      obtain ⟨j, s, hj, hfp, _, _⟩ := hlog x hx
++      exact ⟨s, .init s (List.mem_of_getElem? hj), hfp⟩
++    · intro hinj _ u hu _ hseen hnotq _ _ _
++      exfalso
++      obtain ⟨j, s, hj, hfp, _, hmem_reps⟩ := hlog (fp.view u) hseen
++      have hs_reach : sys.reachable s := .init s (List.mem_of_getElem? hj)
++      have hsu : s = u := hinj hs_reach hu hfp.symm
++      subst hsu
++      exact hnotq 0 ((fQueue.mem_ofList reps _).mp hmem_reps)
++  · let rep (a : σₕ) := (log.get? a).bind fun
+       | .init j => sys.initStates[j]?
+       | .step .. => none
+-    exists rep, fun _ => 0 ; dsimp [rep]
+-    refine ⟨⟨by simp, by simp [TerminationSound]⟩, ?_, ?_⟩    -- nothing recorded yet
+-    on_goal 1=> constructor
+-    all_goals (try simp [← fQueue.mem_ofList, Option.bind_eq_some_iff]) ; try grind
+-    · intros ; subst_vars ; simp [h4] ; grind
++    exists rep, fun _ => 0
++    refine ⟨⟨by simp, by simp [TerminationSound]⟩, ?_, ?_⟩
++    · constructor
++      · intro x s hrep
++        dsimp [rep] at hrep
++        cases hg : log.get? x with
++        | none => simp [hg] at hrep
++        | some e =>
++          simp only [hg, Option.bind_some] at hrep
++          cases e with
++          | init j =>
++            dsimp only at hrep
++            obtain ⟨j', s', hj', hfp', hg', _⟩ := hlog x (by change (log.get? x).isSome = true; simp [hg])
++            rw [hg] at hg'; cases hg'
++            rw [hj'] at hrep; cases hrep
++            exact hfp'.symm
++          | step _ _ _ => simp at hrep
++      · intro x hmem
++        dsimp [rep] at hmem
++        cases hg : log.get? x with
++        | none => simp [hg] at hmem
++        | some _ => simp
++      · intro x j hg
++        obtain ⟨j', s', hj', _, hg', _⟩ := hlog x (by change (log.get? x).isSome = true; simp [hg])
++        rw [hg] at hg'; cases hg'
++        exact ⟨s', by dsimp [rep]; simp [hg, hj'], hj'⟩
++      · intro x p l i hg
++        obtain ⟨j', _, _, _, hg', _⟩ := hlog x (by change (log.get? x).isSome = true; simp [hg])
++        rw [hg] at hg'; cases hg'
++    · intro item hitem
++      have hmem : item ∈ reps := (fQueue.mem_ofList reps _).mpr hitem
++      obtain ⟨_, _, _, j, hj, hg⟩ := hreps item hmem
++      dsimp [rep]; simp [hg, hj]
++
++end Init
+ 
+ theorem SequentialSearchContextInvariants.setCancelled
+-  {ctx : BaseSearchContext σ κ σₕ} {stats : T ActionStat} {log : Std.HashMap σₕ (LogEntry σₕ κ)}
++  {ctx : BaseSearchContext σ κ σₕ} {stats : T ActionStat} {log : FlatLog σₕ (LogEntry σₕ κ)}
+   {sq : fQueue (QueueItem σₕ σ)}
+   (h : SequentialSearchContextInvariants sys params .none ⟨ctx, stats, log, sq⟩) :
+   SequentialSearchContextInvariants sys params .none ⟨{ ctx with finished := some (.earlyTermination .cancelled) }, stats, log, sq⟩ := by
+@@ -98,7 +228,7 @@ theorem SequentialSearchContextInvariants.setCancelled
+   all_goals dsimp only at * ; try solve | assumption | grind
+ 
+ theorem SequentialSearchContext.LogSound.setCancelled
+-  {ctx : BaseSearchContext σ κ σₕ} {stats : T ActionStat} {log : Std.HashMap σₕ (LogEntry σₕ κ)}
++  {ctx : BaseSearchContext σ κ σₕ} {stats : T ActionStat} {log : FlatLog σₕ (LogEntry σₕ κ)}
+   {sq : fQueue (QueueItem σₕ σ)}
+   {rep : σₕ → Option σ} {dep : σₕ → Nat}
+   (h : SequentialSearchContext.LogSound sys params ⟨ctx, stats, log, sq⟩ rep dep) :
+@@ -106,7 +236,7 @@ theorem SequentialSearchContext.LogSound.setCancelled
+   rcases h with ⟨⟨hv, _⟩, hlog, hq⟩ ; exact ⟨⟨hv, by simp [TerminationSound]⟩, hlog, hq⟩
+ 
+ theorem SequentialSearchContextInvariants.setReachedStateBound
+-  {ctx : BaseSearchContext σ κ σₕ} {stats : T ActionStat} {log : Std.HashMap σₕ (LogEntry σₕ κ)}
++  {ctx : BaseSearchContext σ κ σₕ} {stats : T ActionStat} {log : FlatLog σₕ (LogEntry σₕ κ)}
+   {sq : fQueue (QueueItem σₕ σ)} {states : Nat}
+   (h : SequentialSearchContextInvariants sys params .none ⟨ctx, stats, log, sq⟩) :
+   SequentialSearchContextInvariants sys params .none ⟨{ ctx with finished := some (.earlyTermination (.reachedStateBound states)) }, stats, log, sq⟩ := by
+@@ -115,7 +245,7 @@ theorem SequentialSearchContextInvariants.setReachedStateBound
+   all_goals dsimp only at * ; try solve | assumption | grind
+ 
+ theorem SequentialSearchContext.LogSound.setReachedStateBound
+-  {ctx : BaseSearchContext σ κ σₕ} {stats : T ActionStat} {log : Std.HashMap σₕ (LogEntry σₕ κ)}
++  {ctx : BaseSearchContext σ κ σₕ} {stats : T ActionStat} {log : FlatLog σₕ (LogEntry σₕ κ)}
+   {sq : fQueue (QueueItem σₕ σ)} {states : Nat}
+   {rep : σₕ → Option σ} {dep : σₕ → Nat}
+   (h : SequentialSearchContext.LogSound sys params ⟨ctx, stats, log, sq⟩ rep dep) :

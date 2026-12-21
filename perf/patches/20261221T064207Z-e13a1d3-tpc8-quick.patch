@@ -1,0 +1,728 @@
+From e13a1d3d861e7935f0f04d2fd050bb35aaea7dd4 Mon Sep 17 00:00:00 2001
+From: tengjizhang <odysseus0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:33:08 -0800
+Subject: [PATCH] bench: add reachedStateBound early termination and 4-regime
+ PerfBench harness
+
+
+diff --git a/Benchmarks/PerfBench.lean b/Benchmarks/PerfBench.lean
+new file mode 100644
+index 00000000..19267d4c
+--- /dev/null
++++ b/Benchmarks/PerfBench.lean
+@@ -0,0 +1,296 @@
++import Veil
++import Examples.TLA.TwoPhaseCommit
++import Examples.TLA.German
++import Examples.LivenessMC.TLAPlus.DiningPhilosophers
++import Examples.TLA.Paxos
++import Examples.AWS.AWSBuggy
++
++set_option maxRecDepth 2048
++set_option synthInstance.maxSize 4096
++
++open Veil
++open Veil.ModelChecker
++open Veil.ModelChecker.Concrete
++open scoped Veil TwoPhaseCommit GermanCacheCoherence DiningPhilosophers Paxos AWSDnsRace
++
++namespace Benchmarks.PerfBench
++
++@[noinline] def timeIO {α : Type} (act : IO α) : IO (α × Float) := do
++  let t0 ← IO.monoNanosNow
++  let r ← act
++  let t1 ← IO.monoNanosNow
++  return (r, (t1 - t0).toFloat / 1e6)
++
++def medianOf (xs : Array Float) : Float :=
++  let sorted := xs.qsort (· < ·)
++  if sorted.size == 0 then 0.0 else sorted[sorted.size / 2]!
++
++def benchIO {α : Type} (runs : Nat) (act : IO α) : IO (α × Float) := do
++  let mut times : Array Float := #[]
++  let (first, t0) ← timeIO act
++  times := times.push t0
++  for _ in [:runs - 1] do
++    let (_, ti) ← timeIO act
++    times := times.push ti
++  return (first, medianOf times)
++
++def fmtF (x : Float) (dec : Nat := 2) : String :=
++  let scale := (10 : Float) ^ dec.toFloat
++  let rounded := (x * scale + 0.5).toUInt64.toNat
++  let pow10 := 10 ^ dec
++  let whole := rounded / pow10
++  let frac := rounded % pow10
++  let fracStr := toString frac
++  let pad := String.ofList (List.replicate (dec - fracStr.length) '0')
++  s!"{whole}.{pad}{fracStr}"
++
++def resultStates {ρ σ κ σₕ : Type} (r : ModelCheckingResult ρ σ κ σₕ) : Nat × Bool × String :=
++  match r with
++  | .noViolationFound n reason =>
++    let tag := match reason with
++      | .exploredAllReachableStates => "SAFE"
++      | .earlyTermination (.reachedStateBound _) => "CAPPED"
++      | .earlyTermination _ => "EARLY"
++    (n, true, tag)
++  | .foundViolation _ k tr? _ =>
++    let steps := match tr? with | some tr => tr.steps.size | none => 0
++    (steps, false, s!"VIOLATION({reprStr k},steps={steps})")
++  | .cancelled => (0, false, "CANCELLED")
++
++def withStateBound (maxStates : Nat) (conds : List EarlyTerminationCondition) : List EarlyTerminationCondition :=
++  if maxStates > 0 then conds ++ [.reachedStateBound maxStates] else conds
++
++/-! ## Regime 1: Packed <= 64b (`TwoPhaseCommit`) -/
++
++@[inline] def runTpc (N : Nat) [NeZero N] (maxStates : Nat) (runs : Nat) : IO (Nat × Float × String) := do
++  let th : TwoPhaseCommit.Theory (Fin N) TwoPhaseCommit.RMStateType_IndT TwoPhaseCommit.TMStateType_IndT := {}
++  let sys :=
++    letI : Veil.LogSwitch := ⟨false⟩
++    TwoPhaseCommit.enumerableTransitionSystem (Fin N) TwoPhaseCommit.RMStateType_IndT TwoPhaseCommit.TMStateType_IndT th
++  let folder :=
++    letI : Veil.LogSwitch := ⟨false⟩
++    TwoPhaseCommit.transitionFolder (Fin N) TwoPhaseCommit.RMStateType_IndT TwoPhaseCommit.TMStateType_IndT th
++  let pickSrc : Unit → PickSource _ _ := fun _ =>
++    letI : Veil.LogSwitch := ⟨true⟩
++    TwoPhaseCommit.pickSource (Fin N) TwoPhaseCommit.RMStateType_IndT TwoPhaseCommit.TMStateType_IndT th
++  let params : SearchParameters _ _ := veil_dsimp_field_reads% {
++    assumptions := []
++    invariants := [
++      SafetyProperty.mk (name := `TCConsistency)
++        (property := fun th st => TwoPhaseCommit.TCConsistency th st)
++    ]
++    terminating := SafetyProperty.mk (name := `termination_0)
++      (property := fun th st => TwoPhaseCommit.termination_0 th st)
++    stateConstraints := []
++    earlyTerminationConditions := withStateBound maxStates [.foundViolatingState, .assertionFailed, .deadlockOccurred]
++  }
++  let tok ← IO.CancelToken.new
++  let (r, ms) ← benchIO runs do
++    findReachable (σₕ := Nat) (ShardOf := TreeMapShard Nat) sys pickSrc params none 0 tok folder
++  let (st, _, tag) := resultStates r
++  return (st, ms, tag)
++
++/-! ## Regime 2: Packed > 64b DRAM-bound (`German`) -/
++
++@[inline] def runGerman (N D : Nat) [NeZero N] [NeZero D] (maxStates : Nat) (runs : Nat) : IO (Nat × Float × String) := do
++  let th : GermanCacheCoherence.Theory GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin N) (Fin D) :=
++    { initData := 0 }
++  let sys :=
++    letI : Veil.LogSwitch := ⟨false⟩
++    GermanCacheCoherence.enumerableTransitionSystem
++      GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin N) (Fin D) th
++  let folder :=
++    letI : Veil.LogSwitch := ⟨false⟩
++    GermanCacheCoherence.transitionFolder
++      GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin N) (Fin D) th
++  let pickSrc : Unit → PickSource _ _ := fun _ =>
++    letI : Veil.LogSwitch := ⟨true⟩
++    GermanCacheCoherence.pickSource
++      GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin N) (Fin D) th
++  let params : SearchParameters _ _ := veil_dsimp_field_reads% {
++    assumptions := []
++    invariants := [
++      SafetyProperty.mk (name := `ctrlProp) (property := fun th st => GermanCacheCoherence.ctrlProp th st),
++      SafetyProperty.mk (name := `DataProp) (property := fun th st => GermanCacheCoherence.DataProp th st)
++    ]
++    terminating := SafetyProperty.mk (name := `termination_0)
++      (property := fun th st => GermanCacheCoherence.termination_0 th st)
++    stateConstraints := []
++    earlyTerminationConditions := withStateBound maxStates [.foundViolatingState, .assertionFailed, .deadlockOccurred]
++  }
++  let tok ← IO.CancelToken.new
++  let (r, ms) ← benchIO runs do
++    findReachable (σₕ := Nat) (ShardOf := TreeMapShard Nat) sys pickSrc params none 0 tok folder
++  let (st, _, tag) := resultStates r
++  return (st, ms, tag)
++
++/-! ## Regime 3: Wide / `ExtTreeMap` (`DiningPhilosophers`) -/
++
++def mkDiningTheory (N : Nat) [NeZero N] : DiningPhilosophers.Theory (Fin N) DiningPhilosophers.pcLabel_IndT :=
++  { succ := fun p => p + 1,
++    pred := fun p => p - 1,
++    ph := fun k => ⟨(k - 1) % N, Nat.mod_lt _ (Nat.pos_of_ne_zero (NeZero.ne N))⟩ }
++
++@[inline] def runDining (N : Nat) [NeZero N] (maxStates : Nat) (runs : Nat) : IO (Nat × Float × String) := do
++  let th := mkDiningTheory N
++  let sys :=
++    letI : Veil.LogSwitch := ⟨false⟩
++    DiningPhilosophers.enumerableTransitionSystem (Fin N) DiningPhilosophers.pcLabel_IndT th
++  let folder :=
++    letI : Veil.LogSwitch := ⟨false⟩
++    DiningPhilosophers.transitionFolder (Fin N) DiningPhilosophers.pcLabel_IndT th
++  let pickSrc : Unit → PickSource _ _ := fun _ =>
++    letI : Veil.LogSwitch := ⟨true⟩
++    DiningPhilosophers.pickSource (Fin N) DiningPhilosophers.pcLabel_IndT th
++  let params : SearchParameters _ _ := veil_dsimp_field_reads% {
++    assumptions := []
++    invariants := [
++      SafetyProperty.mk (name := `ExclusiveAccess)
++        (property := fun th st => DiningPhilosophers.ExclusiveAccess th st)
++    ]
++    terminating := SafetyProperty.mk (name := `termination_0)
++      (property := fun th st => DiningPhilosophers.termination_0 th st)
++    stateConstraints := []
++    earlyTerminationConditions := withStateBound maxStates [.foundViolatingState, .assertionFailed, .deadlockOccurred]
++  }
++  let tok ← IO.CancelToken.new
++  let (r, ms) ← benchIO runs do
++    findReachable (σₕ := Nat) (ShardOf := TreeMapShard Nat) sys pickSrc params none 0 tok folder
++  let (st, _, tag) := resultStates r
++  return (st, ms, tag)
++
++/-! ## Regime 4: Quantifier-heavy (`Paxos`) -/
++
++@[inline] def runPaxos (maxBallot : Nat) (maxStates : Nat) (runs : Nat) : IO (Nat × Float × String) := do
++  let th : Paxos.Theory (Fin 3) (Fin 3) (MinQuorum (Fin 3)) maxBallot
++      (OrdList (Paxos.PaxosMsg (Fin 3) (Fin 3) maxBallot)) (OrdList (Fin 3)) := {}
++  let sys :=
++    letI : Veil.LogSwitch := ⟨false⟩
++    Paxos.enumerableTransitionSystem (Fin 3) (Fin 3) (MinQuorum (Fin 3)) maxBallot
++      (OrdList (Paxos.PaxosMsg (Fin 3) (Fin 3) maxBallot)) (OrdList (Fin 3)) th
++  let folder :=
++    letI : Veil.LogSwitch := ⟨false⟩
++    Paxos.transitionFolder (Fin 3) (Fin 3) (MinQuorum (Fin 3)) maxBallot
++      (OrdList (Paxos.PaxosMsg (Fin 3) (Fin 3) maxBallot)) (OrdList (Fin 3)) th
++  let pickSrc : Unit → PickSource _ _ := fun _ =>
++    letI : Veil.LogSwitch := ⟨true⟩
++    Paxos.pickSource (Fin 3) (Fin 3) (MinQuorum (Fin 3)) maxBallot
++      (OrdList (Paxos.PaxosMsg (Fin 3) (Fin 3) maxBallot)) (OrdList (Fin 3)) th
++  let params : SearchParameters _ _ := veil_dsimp_field_reads% {
++    assumptions := [
++      TheoryProperty.mk (name := `quorum_intersection)
++        (property := fun th => Paxos.quorum_intersection th)
++    ]
++    invariants := [
++      SafetyProperty.mk (name := `Consistency) (property := fun th st => Paxos.Consistency th st),
++      SafetyProperty.mk (name := `TypeOK) (property := fun th st => Paxos.TypeOK th st)
++    ]
++    stateConstraints := []
++    earlyTerminationConditions := withStateBound maxStates [.foundViolatingState, .assertionFailed]
++  }
++  let tok ← IO.CancelToken.new
++  let (r, ms) ← benchIO runs do
++    findReachable (σₕ := Nat) (ShardOf := TreeMapShard Nat) sys pickSrc params none 0 tok folder
++  let (st, _, tag) := resultStates r
++  return (st, ms, tag)
++
++/-! ## Violation Oracle (`AWSDnsRace`) -/
++
++def runAwsBuggy : IO (Nat × Bool × String) := do
++  let th : AWSDnsRace.Theory (Fin 2) AWSDnsRace.EnactorPC_IndT :=
++    { max_plan := 3, plan_age_threshold := 2 }
++  let sys :=
++    letI : Veil.LogSwitch := ⟨false⟩
++    AWSDnsRace.enumerableTransitionSystem (Fin 2) AWSDnsRace.EnactorPC_IndT th
++  let folder :=
++    letI : Veil.LogSwitch := ⟨false⟩
++    AWSDnsRace.transitionFolder (Fin 2) AWSDnsRace.EnactorPC_IndT th
++  let pickSrc : Unit → PickSource _ _ := fun _ =>
++    letI : Veil.LogSwitch := ⟨true⟩
++    AWSDnsRace.pickSource (Fin 2) AWSDnsRace.EnactorPC_IndT th
++  let params : SearchParameters _ _ := veil_dsimp_field_reads% {
++    assumptions := []
++    invariants := [
++      SafetyProperty.mk (name := `DnsConsistent) (property := fun th st => AWSDnsRace.DnsConsistent th st)
++    ]
++    stateConstraints := []
++    earlyTerminationConditions := [.foundViolatingState, .assertionFailed]
++  }
++  let tok ← IO.CancelToken.new
++  let r ← findReachable (σₕ := Nat) (ShardOf := TreeMapShard Nat) sys pickSrc params none 0 tok folder
++  return resultStates r
++
++def printMetric (name : String) (states : Nat) (ms : Float) (tag : String) : IO Unit := do
++  let nsPerState := if states > 0 then (ms * 1e6) / states.toFloat else 0.0
++  IO.println s!"model={name} status={tag} states={states} ms={fmtF ms 2} ns_per_state={fmtF nsPerState 1}"
++
++def runOracle : IO Unit := do
++  let (sTpc3, _, tTpc3) ← runTpc 3 0 1
++  if sTpc3 != 288 || tTpc3 != "SAFE" then
++    throw <| IO.userError s!"ORACLE FAIL: tpc3 expected SAFE 288, got {tTpc3} {sTpc3}"
++  let (sTpc5, _, tTpc5) ← runTpc 5 0 1
++  if sTpc5 != 8832 || tTpc5 != "SAFE" then
++    throw <| IO.userError s!"ORACLE FAIL: tpc5 expected SAFE 8832, got {tTpc5} {sTpc5}"
++  let (sDin5, _, tDin5) ← runDining 5 0 1
++  if sDin5 != 67 || tDin5 != "SAFE" then
++    throw <| IO.userError s!"ORACLE FAIL: dining5 expected SAFE 67, got {tDin5} {sDin5}"
++  let (sGer22, _, tGer22) ← runGerman 2 2 0 1
++  if sGer22 != 23106 || tGer22 != "SAFE" then
++    throw <| IO.userError s!"ORACLE FAIL: german22 expected SAFE 23106, got {tGer22} {sGer22}"
++  let (sAws, okAws, tAws) ← runAwsBuggy
++  if okAws || sAws == 0 then
++    throw <| IO.userError s!"ORACLE FAIL: aws_buggy expected violation with trace, got {tAws}"
++  IO.println s!"ORACLE PASS (tpc3={sTpc3}, tpc5={sTpc5}, dining5={sDin5}, german22={sGer22}, aws_buggy={tAws})"
++
++def parseArgs (args : List String) : String × Nat × Nat :=
++  let rec go (model : String) (maxStates : Nat) (runs : Nat) : List String → String × Nat × Nat
++    | [] => (model, maxStates, runs)
++    | "--oracle" :: rest => go "oracle" maxStates runs rest
++    | "--model" :: m :: rest => go m maxStates runs rest
++    | "--max-states" :: n :: rest => go model (n.toNat?.getD maxStates) runs rest
++    | "--runs" :: r :: rest => go model maxStates (max 1 (r.toNat?.getD runs)) rest
++    | _ :: rest => go model maxStates runs rest
++  go "all-train" 0 3 args
++
++end Benchmarks.PerfBench
++
++open Benchmarks.PerfBench in
++def main (args : List String) : IO Unit := do
++  let (model, maxStates, runs) := parseArgs args
++  match model with
++  | "oracle" => runOracle
++  | "tpc7" =>
++    let (st, ms, tag) ← runTpc 7 maxStates runs
++    printMetric "tpc7" st ms tag
++  | "tpc8" =>
++    let (st, ms, tag) ← runTpc 8 maxStates runs
++    printMetric "tpc8" st ms tag
++  | "german33" =>
++    let (st, ms, tag) ← runGerman 3 3 maxStates runs
++    printMetric "german33" st ms tag
++  | "dining8" =>
++    let (st, ms, tag) ← runDining 8 maxStates runs
++    printMetric "dining8" st ms tag
++  | "dining12" =>
++    let (st, ms, tag) ← runDining 12 maxStates runs
++    printMetric "dining12" st ms tag
++  | "dining14" =>
++    let (st, ms, tag) ← runDining 14 maxStates runs
++    printMetric "dining14" st ms tag
++  | "paxos2" =>
++    let (st, ms, tag) ← runPaxos 2 maxStates runs
++    printMetric "paxos2" st ms tag
++  | "paxos3" =>
++    let (st, ms, tag) ← runPaxos 3 maxStates runs
++    printMetric "paxos3" st ms tag
++  | "all-train" =>
++    let (s1, m1, t1) ← runTpc 8 (if maxStates > 0 then maxStates else 100000) runs
++    printMetric "tpc8" s1 m1 t1
++    let (s2, m2, t2) ← runGerman 3 3 (if maxStates > 0 then maxStates else 100000) runs
++    printMetric "german33" s2 m2 t2
++    let (s3, m3, t3) ← runDining 12 (if maxStates > 0 then maxStates else 20000) runs
++    printMetric "dining12" s3 m3 t3
++    let (s4, m4, t4) ← runPaxos 2 (if maxStates > 0 then maxStates else 100000) runs
++    printMetric "paxos2" s4 m4 t4
++  | other =>
++    throw <| IO.userError s!"Unknown model: {other}"
+diff --git a/Veil/Core/Tools/ModelChecker/Concrete/Checker.lean b/Veil/Core/Tools/ModelChecker/Concrete/Checker.lean
+index 7fefa64a..ef1868b1 100644
+--- a/Veil/Core/Tools/ModelChecker/Concrete/Checker.lean
++++ b/Veil/Core/Tools/ModelChecker/Concrete/Checker.lean
+@@ -41,6 +41,9 @@ def searchResult {ρ σ κ σₕ : Type} {th : ρ}
+   | some (.earlyTermination (.reachedDepthBound _)) =>
+     -- No violation found within depth bound; report number of states explored
+     .noViolationFound distinctCount (.earlyTermination (.reachedDepthBound ctx.completedDepth))
++  | some (.earlyTermination (.reachedStateBound _)) =>
++    -- No violation found within state bound; report number of states explored
++    .noViolationFound distinctCount (.earlyTermination (.reachedStateBound distinctCount))
+   | some (.earlyTermination .cancelled) =>
+     -- Search was cancelled by the user
+     .cancelled
+diff --git a/Veil/Core/Tools/ModelChecker/Concrete/Core.lean b/Veil/Core/Tools/ModelChecker/Concrete/Core.lean
+index af84e3eb..f7f3ae63 100644
+--- a/Veil/Core/Tools/ModelChecker/Concrete/Core.lean
++++ b/Veil/Core/Tools/ModelChecker/Concrete/Core.lean
+@@ -234,6 +234,7 @@ def checkViolationsAndMaybeTerminate
+   let earlyTermination := params.earlyTerminationConditions.findSome? fun
+     | .foundViolatingState => if safetyViolation then some (.foundViolatingState fpSt safetyViolations) else none
+     | .reachedDepthBound bound => if completedDepth >= bound then some (.reachedDepthBound bound) else none
++    | .reachedStateBound _ => none  -- State bound is checked in the search loop against distinct states
+     | .deadlockOccurred => if deadlock then some (.deadlockOccurred fpSt) else none
+     | .assertionFailed => assertionFailures.head?.map fun f => .assertionFailed fpSt f.error
+     | .cancelled => none  -- Cancellation is handled externally via cancel token, not through early termination conditions
+@@ -259,6 +260,7 @@ theorem checkViolationsAndMaybeTerminate_no_violation
+   | deadlockOccurred => rfl
+   | assertionFailed => rfl
+   | cancelled => rfl
++  | reachedStateBound _ => rfl
+   | reachedDepthBound bound =>
+     have hnot : ¬ (completedDepth ≥ bound) := by
+       have h' := List.any_eq_false.mp h_depth (.reachedDepthBound bound) hc
+@@ -281,6 +283,7 @@ def BaseSearchContext.processState
+       match x with
+       | .foundViolatingState fp violations => {ctx with finished := some (.earlyTermination (.foundViolatingState fp violations))}
+       | .reachedDepthBound bound => {ctx with finished := some (.earlyTermination (.reachedDepthBound bound))}
++      | .reachedStateBound states => {ctx with finished := some (.earlyTermination (.reachedStateBound states))}
+       | .deadlockOccurred fp => {ctx with finished := some (.earlyTermination (.deadlockOccurred fp))}
+       | .assertionFailed fp exId => {ctx with finished := some (.earlyTermination (.assertionFailed fp exId))}
+       | .cancelled => {ctx with finished := some (.earlyTermination .cancelled)}
+diff --git a/Veil/Core/Tools/ModelChecker/Concrete/MapReduce.lean b/Veil/Core/Tools/ModelChecker/Concrete/MapReduce.lean
+index 7e87c6b5..29f75e04 100644
+--- a/Veil/Core/Tools/ModelChecker/Concrete/MapReduce.lean
++++ b/Veil/Core/Tools/ModelChecker/Concrete/MapReduce.lean
+@@ -1431,6 +1431,17 @@ def LawfulMapReduceSearchContextMain.setCancelled {params : SearchParameters ρ
+     ⟨mctx.property.1.setCancelled, mctx.property.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.setCancelled⟩⟩⟩,
+     rfl⟩
+ 
++/-- `mctx` marked as having reached the configured state bound, which finishes it. -/
++def LawfulMapReduceSearchContextMain.setReachedStateBound {params : SearchParameters ρ σ} {th : ρ}
++  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
++  (mctx : LawfulMapReduceSearchContextMain (fp := fp) (Shard := Shard) (numShards := numShards) sys params)
++  (states : Nat) :
++  { mctx : LawfulMapReduceSearchContextMain (fp := fp) (Shard := Shard) (numShards := numShards) sys params //
++    mctx.val.base.finished.isSome } :=
++  ⟨⟨{ mctx.val with base := { mctx.val.base with finished := some (.earlyTermination (.reachedStateBound states)) } },
++    ⟨mctx.property.1.setReachedStateBound, mctx.property.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.setReachedStateBound⟩⟩⟩,
++    rfl⟩
++
+ /-- The search loop of `breadthFirstSearchParallel`, from `mctx`. It returns only once the search
+ has finished, so the context it returns records why. Marked `@[specialize]` so the monomorphic
+ streaming `foldTr` function specializes directly into the parallel worker loop. -/
+@@ -1450,6 +1461,7 @@ def breadthFirstSearchParallel.loop {m : Type → Type}
+   (parallelCfg : ParallelConfig)
+   (progressInstanceId : Nat)
+   (cancelToken : IO.CancelToken)
++  (maxStates : Nat)
+   (mctx : LawfulMapReduceSearchContextMain (fp := fp) (Shard := Shard) (numShards := parallelCfg.numShards) sys params)
+   (lastUpdateTime : Nat) :
+   m { mctx : LawfulMapReduceSearchContextMain (fp := fp) (Shard := Shard) (numShards := parallelCfg.numShards)
+@@ -1524,12 +1536,14 @@ def breadthFirstSearchParallel.loop {m : Type → Type}
+         -- Prove invariants are preserved using local invariants from `lawfulResults`
+         let mctx : LawfulMapReduceSearchContextMain (fp := fp) (Shard := Shard) (numShards := parallelCfg.numShards)
+             sys params := Subtype.mk ⟨base', statesGenerated', distinctStates', tovisitLen', tovisit', globalSeen'⟩ (heq.symm ▸ h_mctx')
++        if maxStates > 0 && globalSeen'.size >= maxStates && !base'.finished.isSome then
++          return mctx.setReachedStateBound globalSeen'.size
+         -- Check for cancellation/handoff at most once per second
+         let newtime? ← checkCancellationWithoutPeriodicUpdate progressInstanceId lastUpdateTime 1000 cancelToken
+         match newtime? with
+-        | .updateTime t => breadthFirstSearchParallel.loop params sys foldTr hfold parallelCfg progressInstanceId cancelToken mctx t
++        | .updateTime t => breadthFirstSearchParallel.loop params sys foldTr hfold parallelCfg progressInstanceId cancelToken maxStates mctx t
+         | .searchCancelled => return mctx.setCancelled
+-        | .noUpdate => breadthFirstSearchParallel.loop params sys foldTr hfold parallelCfg progressInstanceId cancelToken mctx lastUpdateTime
++        | .noUpdate => breadthFirstSearchParallel.loop params sys foldTr hfold parallelCfg progressInstanceId cancelToken maxStates mctx lastUpdateTime
+ partial_fixpoint
+ 
+ @[inline]
+@@ -1545,10 +1559,14 @@ def breadthFirstSearchParallel {m : Type → Type}
+   (folder : TransitionFolder sys := .ofTr sys) :
+   m { mctx : LawfulMapReduceSearchContextMain (fp := fp) (Shard := Shard) (numShards := parallelCfg.numShards)
+         sys params // mctx.val.base.finished.isSome } := do
++  let maxStates := params.earlyTerminationConditions.foldl (init := 0) fun acc c =>
++    match c with
++    | .reachedStateBound n => if acc == 0 then n else min acc n
++    | _ => acc
+   let res ← breadthFirstSearchParallel.loop (fp := fp) params sys
+     (fun th' st initS onS initF onF => folder.foldTr th' st initS onS initF onF)
+     (fun th' st initS onS initF onF => folder.foldTr_eq th' st initS onS initF onF)
+-    parallelCfg progressInstanceId cancelToken
++    parallelCfg progressInstanceId cancelToken maxStates
+     (Subtype.mk (MapReduceSearchContextMain.initial sys.initStates)
+       ⟨MapReduceSearchContextMainInvariants.initial sys params, MapReduceSearchContextMain.LogSound.initial sys params⟩) 0
+   -- Final update to ensure stats reflect finished state, with the depth of the last frontier
+diff --git a/Veil/Core/Tools/ModelChecker/Concrete/MapReduceLemmas.lean b/Veil/Core/Tools/ModelChecker/Concrete/MapReduceLemmas.lean
+index 0e258021..68a60d64 100644
+--- a/Veil/Core/Tools/ModelChecker/Concrete/MapReduceLemmas.lean
++++ b/Veil/Core/Tools/ModelChecker/Concrete/MapReduceLemmas.lean
+@@ -70,6 +70,22 @@ theorem MapReduceSearchContextMain.LogSound.setCancelled [MapShard σₕ (LogEnt
+     { mctx with base := { mctx.base with finished := some (.earlyTermination .cancelled) } } rep dep := by
+   rcases h with ⟨⟨hv, _⟩, hlog, hq⟩ ; exact ⟨⟨hv, by simp [TerminationSound]⟩, hlog, hq⟩
+ 
++theorem MapReduceSearchContextMainInvariants.setReachedStateBound
++  {mctx : MapReduceSearchContextMain σ κ σₕ T Shard numShards} {states : Nat}
++  (mctx_invs : MapReduceSearchContextMainInvariants sys params mctx) :
++  MapReduceSearchContextMainInvariants sys params
++    { mctx with base := { mctx.base with finished := some (.earlyTermination (.reachedStateBound states)) } } := by
++  rcases mctx with ⟨ctx, gen, dist, mlen, q, gs⟩ ; rcases mctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_init_incl, h_q_emp, h_closed, h_len⟩ ; dsimp only at *
++  constructor ; on_goal 1=> constructor
++  all_goals (try dsimp only) ; try solve | assumption | grind
++
++theorem MapReduceSearchContextMain.LogSound.setReachedStateBound [MapShard σₕ (LogEntry σₕ κ) Shard]
++  {mctx : MapReduceSearchContextMain σ κ σₕ T Shard numShards} {states : Nat} {rep : σₕ → Option σ} {dep : σₕ → Nat}
++  (h : mctx.LogSound sys params rep dep) :
++  MapReduceSearchContextMain.LogSound sys params
++    { mctx with base := { mctx.base with finished := some (.earlyTermination (.reachedStateBound states)) } } rep dep := by
++  rcases h with ⟨⟨hv, _⟩, hlog, hq⟩ ; exact ⟨⟨hv, by simp [TerminationSound]⟩, hlog, hq⟩
++
+ theorem MapReduceSearchContextMainInvariants.bfs_completeness
+   {mctx : MapReduceSearchContextMain σ κ σₕ T Shard numShards}
+   (mctx_invs : MapReduceSearchContextMainInvariants sys params mctx)
+diff --git a/Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean b/Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean
+index 76e976e4..26dc038a 100644
+--- a/Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean
++++ b/Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean
+@@ -650,6 +650,18 @@ def LawfulSequentialSearchContext.setCancelled {th : ρ}
+       h_sctx.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, SequentialSearchContext.LogSound.setCancelled sys params h⟩⟩⟩,
+     rfl⟩
+ 
++omit th in
++/-- `sctx` marked as having reached the configured state bound, which finishes it. -/
++def LawfulSequentialSearchContext.setReachedStateBound {th : ρ}
++  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
++  (sctx : LawfulSequentialSearchContext (fp := fp) sys params) (states : Nat) :
++  { sctx : LawfulSequentialSearchContext (fp := fp) sys params // sctx.val.base.finished.isSome } :=
++  let ⟨⟨ctx, stats, log, sq⟩, h_sctx⟩ := sctx
++  ⟨⟨⟨{ ctx with finished := some (.earlyTermination (.reachedStateBound states)) }, stats, log, sq⟩,
++    ⟨SequentialSearchContextInvariants.setReachedStateBound sys params h_sctx.1,
++      h_sctx.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, SequentialSearchContext.LogSound.setReachedStateBound sys params h⟩⟩⟩,
++    rfl⟩
++
+ omit th in
+ /-- The search loop of `breadthFirstSearchSequential`, from `sctx`. It returns only once the search
+ has finished, so the context it returns records why. Marked `@[specialize]` so the monomorphic
+@@ -670,6 +682,7 @@ def breadthFirstSearchSequential.loop {m : Type → Type}
+   (updateTimeInterval : Nat)
+   (progressInstanceId : Nat)
+   (cancelToken : IO.CancelToken)
++  (maxStates : Nat)
+   (sctx : LawfulSequentialSearchContext (fp := fp) sys params)
+   (lastUpdateTime : Nat) :
+   m { sctx : LawfulSequentialSearchContext (fp := fp) sys params // sctx.val.base.finished.isSome } := do
+@@ -693,10 +706,12 @@ def breadthFirstSearchSequential.loop {m : Type → Type}
+       tryUpdateProgressWithNewFrontierDepth progressInstanceId oldFrontierDepth ctx' stats' sq'.size log'.size
+       let newtime? ← checkCancellationWithPeriodicUpdate progressInstanceId lastUpdateTime updateTimeInterval cancelToken ctx' stats' sq'.size log'.size
+       let sctx : LawfulSequentialSearchContext (fp := fp) sys params := Subtype.mk ⟨ctx', stats', log', sq'⟩ (heq.symm ▸ h_sctx')
++      if maxStates > 0 && log'.size >= maxStates && !ctx'.finished.isSome then
++        return sctx.setReachedStateBound params log'.size
+       match newtime? with
+-      | .updateTime t => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken sctx t
++      | .updateTime t => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx t
+       | .searchCancelled => return sctx.setCancelled params
+-      | .noUpdate => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken sctx lastUpdateTime
++      | .noUpdate => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx lastUpdateTime
+ partial_fixpoint
+ 
+ omit th in
+@@ -711,10 +726,14 @@ def breadthFirstSearchSequential {m : Type → Type}
+   (cancelToken : IO.CancelToken)
+   (folder : TransitionFolder sys := .ofTr sys) :
+   m { sctx : LawfulSequentialSearchContext (fp := fp) sys params // sctx.val.base.finished.isSome } := do
++  let maxStates := params.earlyTerminationConditions.foldl (init := 0) fun acc c =>
++    match c with
++    | .reachedStateBound n => if acc == 0 then n else min acc n
++    | _ => acc
+   let res ← breadthFirstSearchSequential.loop (fp := fp) params sys
+     (fun th' st initS onS initF onF => folder.foldTr th' st initS onS initF onF)
+     (fun th' st initS onS initF onF => folder.foldTr_eq th' st initS onS initF onF)
+-    updateTimeInterval progressInstanceId cancelToken
++    updateTimeInterval progressInstanceId cancelToken maxStates
+     (Subtype.mk (SequentialSearchContext.initial sys) (SequentialSearchContext.initial_invs sys params)) 0
+   let ⟨⟨⟨ctx, stats, log, sq⟩, _⟩, _⟩ := res
+   updateProgressDuringBFS progressInstanceId ctx stats sq.size log.size
+diff --git a/Veil/Core/Tools/ModelChecker/Concrete/SequentialLemmas.lean b/Veil/Core/Tools/ModelChecker/Concrete/SequentialLemmas.lean
+index a6bcfda7..7de25c8f 100644
+--- a/Veil/Core/Tools/ModelChecker/Concrete/SequentialLemmas.lean
++++ b/Veil/Core/Tools/ModelChecker/Concrete/SequentialLemmas.lean
+@@ -105,6 +105,23 @@ theorem SequentialSearchContext.LogSound.setCancelled
+   SequentialSearchContext.LogSound sys params ⟨{ ctx with finished := some (.earlyTermination .cancelled) }, stats, log, sq⟩ rep dep := by
+   rcases h with ⟨⟨hv, _⟩, hlog, hq⟩ ; exact ⟨⟨hv, by simp [TerminationSound]⟩, hlog, hq⟩
+ 
++theorem SequentialSearchContextInvariants.setReachedStateBound
++  {ctx : BaseSearchContext σ κ σₕ} {stats : T ActionStat} {log : Std.HashMap σₕ (LogEntry σₕ κ)}
++  {sq : fQueue (QueueItem σₕ σ)} {states : Nat}
++  (h : SequentialSearchContextInvariants sys params .none ⟨ctx, stats, log, sq⟩) :
++  SequentialSearchContextInvariants sys params .none ⟨{ ctx with finished := some (.earlyTermination (.reachedStateBound states)) }, stats, log, sq⟩ := by
++  rcases h with ⟨⟨h_q_sound, h_vis_sound⟩, h_init_incl, h_q_emp, h_closed⟩
++  constructor ; on_goal 1 => constructor
++  all_goals dsimp only at * ; try solve | assumption | grind
++
++theorem SequentialSearchContext.LogSound.setReachedStateBound
++  {ctx : BaseSearchContext σ κ σₕ} {stats : T ActionStat} {log : Std.HashMap σₕ (LogEntry σₕ κ)}
++  {sq : fQueue (QueueItem σₕ σ)} {states : Nat}
++  {rep : σₕ → Option σ} {dep : σₕ → Nat}
++  (h : SequentialSearchContext.LogSound sys params ⟨ctx, stats, log, sq⟩ rep dep) :
++  SequentialSearchContext.LogSound sys params ⟨{ ctx with finished := some (.earlyTermination (.reachedStateBound states)) }, stats, log, sq⟩ rep dep := by
++  rcases h with ⟨⟨hv, _⟩, hlog, hq⟩ ; exact ⟨⟨hv, by simp [TerminationSound]⟩, hlog, hq⟩
++
+ /-- When finishing processing a state, we move from having that state `curr`
+ in transit to having no state in transit, provided that all successfully
+ reachable neighbors of `curr` in transit have been seen. -/
+diff --git a/Veil/Core/Tools/ModelChecker/Interface.lean b/Veil/Core/Tools/ModelChecker/Interface.lean
+index a20ca7c5..b19b989a 100644
+--- a/Veil/Core/Tools/ModelChecker/Interface.lean
++++ b/Veil/Core/Tools/ModelChecker/Interface.lean
+@@ -55,6 +55,7 @@ inductive EarlyTerminationCondition where
+   | deadlockOccurred
+   | assertionFailed
+   | reachedDepthBound (depth : Nat)
++  | reachedStateBound (maxStates : Nat)
+   | cancelled
+ deriving Inhabited, Hashable, BEq, Repr
+ 
+@@ -65,13 +66,14 @@ inductive EarlyTerminationReason (σₕ : Type) where
+   | deadlockOccurred (fp : σₕ)
+   | assertionFailed (fp : σₕ) (exceptionId : Int)
+   | reachedDepthBound (depth : Nat)
++  | reachedStateBound (states : Nat)
+   | cancelled
+ deriving Inhabited, Hashable, BEq, Repr
+ 
+ /-- Check if the termination reason represents a violation that should prevent handoff. -/
+ def EarlyTerminationReason.isViolation {σₕ : Type} : EarlyTerminationReason σₕ → Bool
+   | .foundViolatingState _ _ | .deadlockOccurred _ | .assertionFailed _ _ => true
+-  | .reachedDepthBound _ | .cancelled => false
++  | .reachedDepthBound _ | .reachedStateBound _ | .cancelled => false
+ 
+ instance [ToJson σₕ] : ToJson (EarlyTerminationReason σₕ) where
+   toJson
+@@ -79,6 +81,7 @@ instance [ToJson σₕ] : ToJson (EarlyTerminationReason σₕ) where
+     | .deadlockOccurred fp => Json.mkObj [("kind", "deadlock_occurred"), ("state_fingerprint", toJson fp)]
+     | .assertionFailed fp exId => Json.mkObj [("kind", "assertion_failed"), ("state_fingerprint", toJson fp), ("exception_id", toJson exId)]
+     | .reachedDepthBound depth => Json.mkObj [("kind", "reached_depth_bound"), ("depth", toJson depth)]
++    | .reachedStateBound states => Json.mkObj [("kind", "reached_state_bound"), ("states", toJson states)]
+     | .cancelled => Json.mkObj [("kind", "cancelled")]
+ 
+ inductive TerminationReason (σₕ : Type) where
+diff --git a/lakefile.lean b/lakefile.lean
+index c72dfff0..9be6398a 100644
+--- a/lakefile.lean
++++ b/lakefile.lean
+@@ -132,6 +132,11 @@ lean_lib Examples {
+   globs := #[.submodules `Examples]
+ }
+ 
++lean_exe bench_mc {
++  root := `Benchmarks.PerfBench
++  buildType := .relWithDebInfo
++}
++
+ /-- Compile C emitted by Veil's execution commands using this workspace's native dependencies. -/
+ script veilModelCheckBuild args do
+   let [sourceFile, buildDir] := args
+# working-tree diff
+diff --git a/Veil/Frontend/DSL/State/Concrete.lean b/Veil/Frontend/DSL/State/Concrete.lean
+index 51bbddd9..735d323f 100644
+--- a/Veil/Frontend/DSL/State/Concrete.lean
++++ b/Veil/Frontend/DSL/State/Concrete.lean
+@@ -146,7 +146,7 @@ variable {FieldDomain : List Type} {FieldCodomain : Type}
+   (equiv : IteratedProd FieldDomain ≃ α)
+   (instfin : IteratedProd (FieldDomain.map Enumeration))
+ 
+-def FieldRepresentation.FinmapLike.get (fc : γ) : CanonicalField FieldDomain FieldCodomain :=
++@[inline] def FieldRepresentation.FinmapLike.get (fc : γ) : CanonicalField FieldDomain FieldCodomain :=
+   IteratedArrow.curry (inst.get fc ∘ equiv)
+ 
+ def FieldRepresentation.FinmapLike.setSingle'Core
+@@ -161,7 +161,7 @@ def FieldRepresentation.FinmapLike.setSingle'
+   (v : CanonicalField FieldDomain FieldCodomain) (fc : γ) :=
+   delta% FieldRepresentation.FinmapLike.setSingle'Core equiv v fc (fa.footprintRaw instfin)
+ 
+-@[instance_reducible]
++@[inline, instance_reducible]
+ def instFinmapLikeAsFieldRep : FieldRepresentation FieldDomain FieldCodomain γ where
+   get := delta% FieldRepresentation.FinmapLike.get equiv
+   setSingle := FieldRepresentation.FinmapLike.setSingle' equiv instfin
+@@ -226,7 +226,7 @@ def HybridFinmapLike.setSingle
+     | some footprint => .concrete <|
+       FieldRepresentation.FinmapLike.setSingle'Core equiv v fc' footprint
+ 
+-@[instance_reducible]
++@[inline, instance_reducible]
+ def instHybridFinmapLikeAsFieldRep : FieldRepresentation FieldDomain FieldCodomain
+   (HybridFinmapLike γ FieldDomain FieldCodomain) where
+   get := HybridFinmapLike.get equiv
+@@ -256,19 +256,19 @@ end ConcreteUpdates
+ section ConcreteInstances
+ 
+ -- `BitVecAsFinset` itself is defined in `BitVecAsFinset.lean`.
+-instance [FinEncodable α] : FinmapLike α Bool (BitVecAsFinset α) where
++@[inline] instance [FinEncodable α] : FinmapLike α Bool (BitVecAsFinset α) where
+   get mp a := mp.bits.getLsbInline (FinEncodable.equiv a).val  -- not `mp.bits[_]`, see `getLsbInline`
+   insert a b mp := if b then mp.insert a else mp.erase a
+ 
+-instance [BEq α] [Hashable α] : FinmapLike α Bool (Std.HashSet α) where
++@[inline] instance [BEq α] [Hashable α] : FinmapLike α Bool (Std.HashSet α) where
+   get mp a := mp.contains a
+   insert a b mp := if b then mp.insert a else mp.erase a
+ 
+-instance {cmp : α → α → Ordering} : FinmapLike α Bool (Std.TreeSet α cmp) where
++@[inline] instance {cmp : α → α → Ordering} : FinmapLike α Bool (Std.TreeSet α cmp) where
+   get mp a := mp.contains a
+   insert a b mp := if b then mp.insert a else mp.erase a
+ 
+-instance {cmp : α → α → Ordering} [Std.TransCmp cmp] : FinmapLike α Bool (Std.ExtTreeSet α cmp) where
++@[inline] instance {cmp : α → α → Ordering} [Std.TransCmp cmp] : FinmapLike α Bool (Std.ExtTreeSet α cmp) where
+   get mp a := mp.contains a
+   insert a b mp := if b then mp.insert a else mp.erase a
+ 
+@@ -321,7 +321,7 @@ instance [FinEncodable α] [FinEncodable β] : FinEncodable (BitVecAsFinmap α 
+     left_inv := fun _ => rfl
+     right_inv := fun _ => rfl }
+ 
+-instance [FinEncodable α] [FinEncodable β] [Inhabited β] : FinmapLike α β (BitVecAsFinmap α β) where
++@[inline] instance [FinEncodable α] [FinEncodable β] [Inhabited β] : FinmapLike α β (BitVecAsFinmap α β) where
+   get mp a :=
+     -- this special check is kind of annoying, but there seems no better way?
+     let ida := FinEncodable.equiv a
+@@ -338,7 +338,7 @@ instance [FinEncodable α] [FinEncodable β] [Inhabited β] : FinmapLike α β (
+     let newval := BitVec.ofFin <| idb.castLE Nat.bitLength_range
+     ⟨mp.bits ^^^ ((newval ^^^ oldval |>.zeroExtend _) <<< offset)⟩
+ 
+-instance [inst : FinEncodable α] : FinmapLike α β (ArrayAsFinmap α β) where
++@[inline] instance [inst : FinEncodable α] : FinmapLike α β (ArrayAsFinmap α β) where
+   get mp a := mp.val[(inst.equiv a).val]'(mp.property ▸ (inst.equiv a).isLt)
+   insert a b mp := ⟨mp.val.set (inst.equiv a) b (mp.property ▸ (inst.equiv a).isLt),
+     (Eq.symm (Array.size_set (xs := mp.val) (i := inst.equiv a) (v := b) (mp.property ▸ (inst.equiv a |>.isLt)))) ▸ mp.property⟩
+@@ -346,20 +346,20 @@ instance [inst : FinEncodable α] : FinmapLike α β (ArrayAsFinmap α β) where
+ -- NOTE: This has the same content as above, but since now `ArrayAsFinset` and
+ -- `ArrayAsFinmap` are two different structures, this might be necessary?
+ -- Same for the `LawfulFinmapLike (ArrayAsFinset α)` below
+-instance [inst : FinEncodable α] : FinmapLike α Bool (ArrayAsFinset α) where
++@[inline] instance [inst : FinEncodable α] : FinmapLike α Bool (ArrayAsFinset α) where
+   get mp a := mp.val[(inst.equiv a).val]'(mp.property ▸ (inst.equiv a).isLt)
+   insert a b mp := ⟨mp.val.set (inst.equiv a) b (mp.property ▸ (inst.equiv a).isLt),
+     (Eq.symm (Array.size_set (xs := mp.val) (i := inst.equiv a) (v := b) (mp.property ▸ (inst.equiv a |>.isLt)))) ▸ mp.property⟩
+ 
+-instance [BEq α] [Hashable α] [Inhabited β] : FinmapLike α β (Std.HashMap α β) where
++@[inline] instance [BEq α] [Hashable α] [Inhabited β] : FinmapLike α β (Std.HashMap α β) where
+   get mp a := mp.getD a default
+   insert a b mp := mp.insert a b
+ 
+-instance {cmp : α → α → Ordering} [Inhabited β] : FinmapLike α β (Std.TreeMap α β cmp) where
++@[inline] instance {cmp : α → α → Ordering} [Inhabited β] : FinmapLike α β (Std.TreeMap α β cmp) where
+   get mp a := mp.getD a default
+   insert a b mp := mp.insert a b
+ 
+-instance {cmp : α → α → Ordering} [Std.TransCmp cmp] [Inhabited β] : FinmapLike α β (Std.ExtTreeMap α β cmp) where
++@[inline] instance {cmp : α → α → Ordering} [Std.TransCmp cmp] [Inhabited β] : FinmapLike α β (Std.ExtTreeMap α β cmp) where
+   get mp a := mp.getD a default
+   insert a b mp := mp.insert a b
+ 
+diff --git a/Veil/Frontend/DSL/State/Types.lean b/Veil/Frontend/DSL/State/Types.lean
+index 0c717360..701224bb 100644
+--- a/Veil/Frontend/DSL/State/Types.lean
++++ b/Veil/Frontend/DSL/State/Types.lean
+@@ -104,21 +104,21 @@ abbrev IteratedProd' (ts : List Type) : Type :=
+   | [t] => t
+   | t :: ts' => t × IteratedProd' ts'
+ 
+-def IteratedProd.toIteratedProd' {ts : List Type}
++@[inline] def IteratedProd.toIteratedProd' {ts : List Type}
+   (a : IteratedProd ts) : IteratedProd' ts :=
+   match ts, a with
+   | [], _ => ()
+   | [_], (x, _) => x
+   | _ :: _ :: _, (x, xs) => (x, IteratedProd.toIteratedProd' xs)
+ 
+-def IteratedProd.ofIteratedProd' {ts : List Type}
++@[inline] def IteratedProd.ofIteratedProd' {ts : List Type}
+   (a : IteratedProd' ts) : IteratedProd ts :=
+   match ts, a with
+   | [], _ => ()
+   | [_], x => (x, ())
+   | _ :: _ :: _, (x, xs) => (x, IteratedProd.ofIteratedProd' xs)
+ 
+-def IteratedProd'.equiv {ts : List Type} : IteratedProd ts ≃ IteratedProd' ts where
++@[inline] def IteratedProd'.equiv {ts : List Type} : IteratedProd ts ≃ IteratedProd' ts where
+   toFun := IteratedProd.toIteratedProd'
+   invFun := IteratedProd.ofIteratedProd'
+   left_inv := by
+@@ -148,14 +148,14 @@ low-transparency elaboration can expose its arrow structure without unfolding
+   | [] => codomain
+   | t :: ts => t → IteratedArrow codomain ts
+ 
+-def IteratedArrow.curry {codomain : Type} {ts : List Type}
++@[inline] def IteratedArrow.curry {codomain : Type} {ts : List Type}
+   (k : (IteratedProd ts) → codomain) : IteratedArrow codomain ts :=
+   match ts with
+   | [] => k ()
+   | t :: _ =>
+     fun (x : t) => IteratedArrow.curry (fun xs => k (x, xs))
+ 
+-def IteratedArrow.uncurry {codomain : Type} {ts : List Type}
++@[inline] def IteratedArrow.uncurry {codomain : Type} {ts : List Type}
+   (f : IteratedArrow codomain ts) (args : IteratedProd ts) : codomain :=
+   match ts, f, args with
+   | [], f, () => f

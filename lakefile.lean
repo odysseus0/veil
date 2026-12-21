@@ -137,6 +137,11 @@ lean_exe bench_mc {
   buildType := .relWithDebInfo
 }
 
+lean_exe heldout_mc {
+  root := `Benchmarks.HeldoutBench
+  buildType := .relWithDebInfo
+}
+
 /-- Compile C emitted by Veil's execution commands using this workspace's native dependencies. -/
 script veilModelCheckBuild args do
   let [sourceFile, buildDir] := args

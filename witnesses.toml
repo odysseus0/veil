@@ -28,17 +28,17 @@ CHECK-NOT: lean_alloc_ctor(1, 2, 0)
 """
 
 [witnesses.no_iterated_prod_wrapper]
-claim = "Non-recursive IteratedProd.toIteratedProd' + arity 0..3 FinmapLike.setSingle' eliminates tuple allocation and toIteratedProd' calls from generated field representation accessors"
-section = "Trial 5"
+claim = "Non-recursive IteratedProd.toIteratedProd' + arity 0..3 FinmapLike.setSingle' + @[macro_inline] instFieldRepresentation eliminates all toIteratedProd' wrapper calls from generated TwoPhaseCommit transitions"
+section = "Trial 5 / Trial 7"
 command = ["cat", ".lake/build/ir/Examples/TLA/TwoPhaseCommit.c"]
 sources = ["Veil/Frontend/DSL/State/Types.lean", "Veil/Frontend/DSL/State/Concrete.lean"]
-select = ["^LEAN_EXPORT lean_object\\* lp_veil_TwoPhaseCommit_instFieldRepresentation___redArg___lam__0\\(.*\\)\\{$"]
+select = ["^LEAN_EXPORT lean_object\\* lp_veil_TwoPhaseCommit_RMPrepare_ext_fold___redArg\\(.*\\)\\{$"]
 end = "^}"
 check = """
-CHECK: LEAN_EXPORT lean_object* lp_veil_TwoPhaseCommit_instFieldRepresentation___redArg___lam__0(
+CHECK: LEAN_EXPORT lean_object* lp_veil_TwoPhaseCommit_RMPrepare_ext_fold___redArg(
 CHECK-NOT: IteratedProd_toIteratedProd_x27
-CHECK-NOT: lean_alloc_ctor
-CHECK: lean_array_fget_borrowed
+CHECK-NOT: FieldRepresentation_FinmapLike_setSingle
+CHECK-NOT: IteratedProd_foldMap
 """
 
 [witnesses.direct_transition_update]
