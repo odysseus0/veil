@@ -56,7 +56,6 @@ CHECK-NOT: FieldRepresentation_FinmapLike_setSingle
 CHECK-NOT: IteratedProd_foldMap
 CHECK-NOT: instFieldRepresentation
 """
-<<<<<<< HEAD
 
 [witnesses.flat_nat_probe_loop]
 claim = "FlatNatLog.probeLoop compiles to a zero-allocation flat Array Nat linear-probe loop (lean_array_uget_borrowed + lean_nat_dec_eq) with zero lean_cstr_to_nat, zero heap allocation, and zero AssocList chasing"
@@ -130,4 +129,34 @@ CHECK: LEAN_EXPORT uint64_t lp_veil_Std_DTreeMap_Internal_Impl_foldlM
 CHECK: lean_ctor_get_uint8
 CHECK: lean_uint64_mix_hash
 CHECK-NOT: DiningPhilosophers_instHashableFork_hash
+"""
+
+[witnesses.inline_ghost_functions]
+claim = "@[reducible, macro_inline] on non-relation Veil ghost functions (with DefinitionVal.all := [fullName]) eliminates out-of-line RightFork calls and Theory re-allocation from DiningPhilosophers ExclusiveAccess"
+section = "Stream F / Trial 1"
+command = ["cat", ".lake/build/ir/Benchmarks/PerfBench.c"]
+sources = ["Veil/Util/Meta.lean", "Veil/Frontend/DSL/Module/Util/Assemble.lean"]
+select = ["^LEAN_EXPORT uint8_t lp_veil_Veil_allLT_go___at___00Benchmarks_PerfBench_benchDining12_spec__0___redArg\\(.*\\)\\{$"]
+end = "^LEAN_EXPORT "
+check = """
+CHECK: LEAN_EXPORT uint8_t lp_veil_Veil_allLT_go___at___00Benchmarks_PerfBench_benchDining12_spec__0___redArg(
+CHECK-NOT: DiningPhilosophers_RightFork
+CHECK-NOT: lean_alloc_ctor(0, 3, 0)
+"""
+
+[witnesses.usize_ordarray_binary_search]
+claim = "Unboxed USize OrdArray binary search + .macroInline derived Ord compiles Paxos membership lookup to pure size_t register arithmetic + lean_array_uget_borrowed with inlined Msg comparison (zero Paxos_instOrdMsg_ord, zero lean_nat_shiftr)"
+section = "Stream F / Trials 1-4"
+command = ["cat", ".lake/build/ir/Benchmarks/PerfBench.c"]
+sources = ["Veil/Util/SortedArray.lean", "Veil/Frontend/DSL/Module/Util/VeilDeclAttr.lean", "Veil/Frontend/Std.lean"]
+select = ["^LEAN_EXPORT uint8_t lp_veil_OrdArray_ordArrayContainsAux___at___00Benchmarks_PerfBench_benchPaxos2_spec__19___redArg\\(.*\\)\\{$"]
+end = "^LEAN_EXPORT "
+check = """
+CHECK: LEAN_EXPORT uint8_t lp_veil_OrdArray_ordArrayContainsAux___at___00Benchmarks_PerfBench_benchPaxos2_spec__19___redArg(
+CHECK: lean_usize_dec_lt
+CHECK: lean_usize_shift_right
+CHECK: lean_array_uget_borrowed
+CHECK: switch(lean_obj_tag(
+CHECK-NOT: Paxos_instOrdMsg_ord
+CHECK-NOT: lean_nat_shiftr
 """
