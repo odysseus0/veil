@@ -31,6 +31,286 @@ and comparison here are compiler primitives that the C backend inlines. -/
 @[simp] theorem BitVec.getLsbInline_eq_getLsbD (x : BitVec w) (i : Nat) :
     x.getLsbInline i = x.getLsbD i := rfl
 
+theorem BitVec.shiftLeft_one_lt_two_pow {i w : Nat} (hi : i < w) :
+    1 <<< i < 2 ^ w := by
+  rw [Nat.shiftLeft_eq, Nat.one_mul]
+  exact Nat.pow_lt_pow_right (by decide) hi
+
+theorem BitVec.or_shiftLeft_one_lt_two_pow {x i w : Nat} (hx : x < 2 ^ w) (hi : i < w) :
+    x ||| (1 <<< i) < 2 ^ w :=
+  Nat.or_lt_two_pow hx (BitVec.shiftLeft_one_lt_two_pow hi)
+
+theorem BitVec.clearBit_lt_two_pow {x i w : Nat} (hx : x < 2 ^ w) (hi : i < w) :
+    (x ||| (1 <<< i)) ^^^ (1 <<< i) < 2 ^ w :=
+  Nat.xor_lt_two_pow (BitVec.or_shiftLeft_one_lt_two_pow hx hi) (BitVec.shiftLeft_one_lt_two_pow hi)
+
+private theorem nat_toUInt64_toNat_of_lt {n : Nat} (h : n < 2 ^ 64) :
+    n.toUInt64.toNat = n := by
+  simp [Nat.toUInt64, UInt64.toNat_ofNat', Nat.mod_eq_of_lt h]
+
+private theorem two_pow_le_two_pow_64 {w : Nat} (hw : w ≤ 63) : 2 ^ w < 2 ^ 64 :=
+  Nat.pow_lt_pow_right (by decide) (by omega)
+
+private theorem uint64_shiftLeft_one_toNat {i : Nat} (hi : i < 64) :
+    ((1 : UInt64) <<< i.toUInt64).toNat = 1 <<< i := by
+  have hi64 : i < 2 ^ 64 := Nat.lt_trans hi (by decide)
+  rw [UInt64.toNat_shiftLeft, nat_toUInt64_toNat_of_lt hi64, Nat.mod_eq_of_lt hi]
+  simp only [UInt64.toNat_one]
+  exact Nat.mod_eq_of_lt (BitVec.shiftLeft_one_lt_two_pow hi)
+
+private theorem uint64_setBit_toNat {w : Nat} (hw : w ≤ 63) (x : BitVec w) (i : Fin w) :
+    (x.toNat.toUInt64 ||| ((1 : UInt64) <<< i.val.toUInt64)).toNat = x.toNat ||| (1 <<< i.val) := by
+  have hx64 : x.toNat < 2 ^ 64 := Nat.lt_trans x.isLt (two_pow_le_two_pow_64 hw)
+  have hi64 : i.val < 64 := Nat.lt_of_lt_of_le i.isLt (by omega)
+  rw [UInt64.toNat_or, nat_toUInt64_toNat_of_lt hx64, uint64_shiftLeft_one_toNat hi64]
+
+private theorem uint64_clearBit_toNat {w : Nat} (hw : w ≤ 63) (x : BitVec w) (i : Fin w) :
+    let bit : UInt64 := (1 : UInt64) <<< i.val.toUInt64
+    ((x.toNat.toUInt64 ||| bit) ^^^ bit).toNat =
+      (x.toNat ||| (1 <<< i.val)) ^^^ (1 <<< i.val) := by
+  have hx64 : x.toNat < 2 ^ 64 := Nat.lt_trans x.isLt (two_pow_le_two_pow_64 hw)
+  have hi64 : i.val < 64 := Nat.lt_of_lt_of_le i.isLt (by omega)
+  simp only [UInt64.toNat_xor, UInt64.toNat_or, nat_toUInt64_toNat_of_lt hx64,
+    uint64_shiftLeft_one_toNat hi64]
+
+/-- Test bit `i : Fin w` using unboxed `UInt64` shift+mask when `w ≤ 63`, avoiding `lean_nat_shiftr`. -/
+@[inline] def BitVec.getBitInline {w : Nat} (x : BitVec w) (i : Fin w) : Bool :=
+  if w ≤ 63 then
+    ((x.toNat.toUInt64 >>> i.val.toUInt64) &&& 1) != 0
+  else
+    1 &&& (x.toNat >>> i.val) != 0
+
+@[simp] theorem BitVec.getBitInline_eq_getLsbD {w : Nat} (x : BitVec w) (i : Fin w) :
+    x.getBitInline i = x.getLsbD i.val := by
+  rw [← BitVec.getLsbInline_eq_getLsbD]
+  unfold BitVec.getBitInline BitVec.getLsbInline
+  split
+  · rename_i hw
+    have hx64 : x.toNat < 2 ^ 64 := Nat.lt_trans x.isLt (two_pow_le_two_pow_64 hw)
+    have hi64 : i.val < 64 := Nat.lt_of_lt_of_le i.isLt (by omega)
+    have hi264 : i.val < 2 ^ 64 := Nat.lt_trans hi64 (by decide)
+    have hshift : ((x.toNat.toUInt64 >>> i.val.toUInt64) &&& 1).toNat = 1 &&& (x.toNat >>> i.val) := by
+      rw [UInt64.toNat_and, UInt64.toNat_shiftRight, nat_toUInt64_toNat_of_lt hx64,
+        nat_toUInt64_toNat_of_lt hi264, Nat.mod_eq_of_lt hi64, UInt64.toNat_one, Nat.and_comm]
+    cases h : ((x.toNat.toUInt64 >>> i.val.toUInt64) &&& 1 != 0)
+    · have h0 : ((x.toNat.toUInt64 >>> i.val.toUInt64) &&& 1) = 0 := by simpa using h
+      have h0' : 1 &&& (x.toNat >>> i.val) = 0 := by rw [← hshift, h0]; rfl
+      simp [h0']
+    · have hne : ((x.toNat.toUInt64 >>> i.val.toUInt64) &&& 1) ≠ 0 := by simpa using h
+      have hne' : 1 &&& (x.toNat >>> i.val) ≠ 0 := by
+        intro heq; apply hne; apply UInt64.ext; rw [UInt64.toNat_zero, hshift]; exact heq
+      exact (bne_iff_ne.mpr hne').symm
+  · rfl
+
+/-- Set bit `i` of `x` using unboxed `UInt64` shift+or when `w ≤ 63` (zero GMP allocation). -/
+@[inline] def BitVec.setBitInline {w : Nat} (x : BitVec w) (i : Fin w) : BitVec w :=
+  if hw : w ≤ 63 then
+    BitVec.ofFin ⟨(x.toNat.toUInt64 ||| ((1 : UInt64) <<< i.val.toUInt64)).toNat, by
+      rw [uint64_setBit_toNat hw]; exact BitVec.or_shiftLeft_one_lt_two_pow x.isLt i.isLt⟩
+  else
+    BitVec.ofFin ⟨x.toNat ||| (1 <<< i.val), BitVec.or_shiftLeft_one_lt_two_pow x.isLt i.isLt⟩
+
+/-- Clear bit `i` of `x` using unboxed `UInt64` shift+or+xor when `w ≤ 63` (zero GMP allocation). -/
+@[inline] def BitVec.clearBitInline {w : Nat} (x : BitVec w) (i : Fin w) : BitVec w :=
+  if hw : w ≤ 63 then
+    let bit : UInt64 := (1 : UInt64) <<< i.val.toUInt64
+    BitVec.ofFin ⟨((x.toNat.toUInt64 ||| bit) ^^^ bit).toNat, by
+      rw [uint64_clearBit_toNat hw]; exact BitVec.clearBit_lt_two_pow x.isLt i.isLt⟩
+  else
+    let bit := 1 <<< i.val
+    BitVec.ofFin ⟨(x.toNat ||| bit) ^^^ bit, BitVec.clearBit_lt_two_pow x.isLt i.isLt⟩
+
+private theorem testBit_one_eq (k : Nat) : Nat.testBit 1 k = decide (k = 0) := by
+  cases k <;> simp [Nat.testBit_succ]
+
+@[simp] theorem BitVec.getLsbD_setBitInline {w : Nat} (x : BitVec w) (i : Fin w) (j : Nat) :
+    (x.setBitInline i).getLsbD j = (decide (i.val = j) || x.getLsbD j) := by
+  have htoNat : (x.setBitInline i).toNat = x.toNat ||| (1 <<< i.val) := by
+    unfold BitVec.setBitInline
+    split
+    · rename_i hw; simp [uint64_setBit_toNat hw]
+    · simp
+  simp only [BitVec.getLsbD, htoNat, Nat.testBit_or, Nat.testBit_shiftLeft, testBit_one_eq]
+  by_cases h : i.val = j
+  · subst h; simp
+  · by_cases hle : i.val ≤ j
+    · have hne : j - i.val ≠ 0 := by omega
+      simp [h, hle, hne]
+    · simp [h, hle]
+
+@[simp] theorem BitVec.getLsbD_clearBitInline {w : Nat} (x : BitVec w) (i : Fin w) (j : Nat) :
+    (x.clearBitInline i).getLsbD j = (!decide (i.val = j) && x.getLsbD j) := by
+  have htoNat : (x.clearBitInline i).toNat = (x.toNat ||| (1 <<< i.val)) ^^^ (1 <<< i.val) := by
+    unfold BitVec.clearBitInline
+    split
+    · rename_i hw; simp [uint64_clearBit_toNat hw]
+    · simp
+  simp only [BitVec.getLsbD, htoNat, Nat.testBit_xor, Nat.testBit_or, Nat.testBit_shiftLeft, testBit_one_eq]
+  by_cases h : i.val = j
+  · subst h; simp
+  · by_cases hle : i.val ≤ j
+    · have hne : j - i.val ≠ 0 := by omega
+      simp [h, hle, hne]
+    · simp [h, hle]
+
+private theorem uint64_lowMask_toNat {bl : Nat} (hbl : bl < 64) :
+    (((1 : UInt64) <<< bl.toUInt64) - 1).toNat = 2 ^ bl - 1 := by
+  have h1 : ((1 : UInt64) <<< bl.toUInt64).toNat = 1 <<< bl := uint64_shiftLeft_one_toNat hbl
+  have hpow : 1 <<< bl = 2 ^ bl := by rw [Nat.shiftLeft_eq, Nat.one_mul]
+  have hpos : 1 ≤ 2 ^ bl := Nat.one_le_two_pow
+  rw [UInt64.toNat_sub_of_le]
+  · simp only [h1, hpow, UInt64.toNat_one]
+  · exact UInt64.le_iff_toNat_le.mpr (by simp only [h1, hpow, UInt64.toNat_one]; exact hpos)
+
+private theorem uint64_extractField_toNat {w : Nat} (hw : w ≤ 63) (x : BitVec w)
+    (offset bl : Nat) (h : offset + bl ≤ w) :
+    let mask : UInt64 := ((1 : UInt64) <<< bl.toUInt64) - 1
+    ((x.toNat.toUInt64 >>> offset.toUInt64) &&& mask).toNat = (x.extractLsb' offset bl).toNat := by
+  have hx64 : x.toNat < 2 ^ 64 := Nat.lt_trans x.isLt (two_pow_le_two_pow_64 hw)
+  have hoff64 : offset < 64 := by omega
+  have hoff264 : offset < 2 ^ 64 := Nat.lt_trans hoff64 (by decide)
+  have hbl64 : bl < 64 := by omega
+  simp only [UInt64.toNat_and, UInt64.toNat_shiftRight, nat_toUInt64_toNat_of_lt hx64,
+    nat_toUInt64_toNat_of_lt hoff264, Nat.mod_eq_of_lt hoff64, uint64_lowMask_toNat hbl64,
+    BitVec.extractLsb'_toNat, Nat.and_two_pow_sub_one_eq_mod]
+
+/-- Extract `bl` bits starting at `offset` using unboxed `UInt64` shift+mask when `w ≤ 63`. -/
+@[inline] def BitVec.extractFieldInline {w : Nat} (x : BitVec w) (offset bl : Nat)
+    (h : offset + bl ≤ w) : BitVec bl :=
+  if hw : w ≤ 63 then
+    let mask : UInt64 := ((1 : UInt64) <<< bl.toUInt64) - 1
+    BitVec.ofFin ⟨((x.toNat.toUInt64 >>> offset.toUInt64) &&& mask).toNat, by
+      rw [uint64_extractField_toNat hw x offset bl h]; exact (x.extractLsb' offset bl).isLt⟩
+  else
+    x.extractLsb' offset bl
+
+theorem BitVec.extractFieldInline_eq_extractLsb' {w : Nat} (x : BitVec w) (offset bl : Nat)
+    (h : offset + bl ≤ w) :
+    x.extractFieldInline offset bl h = x.extractLsb' offset bl := by
+  unfold BitVec.extractFieldInline
+  split
+  · rename_i hw
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_ofFin]
+    exact uint64_extractField_toNat hw x offset bl h
+  · rfl
+
+private theorem uint64_setField_toNat {w bl : Nat} (hw : w ≤ 63) (x : BitVec w)
+    (offset : Nat) (v : BitVec bl) (h : offset + bl ≤ w) :
+    let mask : UInt64 := (((1 : UInt64) <<< bl.toUInt64) - 1) <<< offset.toUInt64
+    let cleared : UInt64 := (x.toNat.toUInt64 ||| mask) ^^^ mask
+    (cleared ||| (v.toNat.toUInt64 <<< offset.toUInt64)).toNat =
+      (x ^^^ ((v ^^^ x.extractLsb' offset bl |>.zeroExtend w) <<< offset)).toNat := by
+  have hx64 : x.toNat < 2 ^ 64 := Nat.lt_trans x.isLt (two_pow_le_two_pow_64 hw)
+  have hv64 : v.toNat < 2 ^ 64 := Nat.lt_trans v.isLt (Nat.pow_lt_pow_right (by decide) (by omega))
+  have hoff64 : offset < 64 := by omega
+  have hoff264 : offset < 2 ^ 64 := Nat.lt_trans hoff64 (by decide)
+  have hbl64 : bl < 64 := by omega
+  have hmask_lt : (2 ^ bl - 1) * 2 ^ offset < 2 ^ w := by
+    calc (2 ^ bl - 1) * 2 ^ offset < 2 ^ bl * 2 ^ offset :=
+          Nat.mul_lt_mul_of_pos_right (Nat.sub_lt (Nat.two_pow_pos bl) (by decide)) (Nat.two_pow_pos offset)
+      _ = 2 ^ (bl + offset) := (Nat.pow_add 2 bl offset).symm
+      _ ≤ 2 ^ w := Nat.pow_le_pow_right (by decide) (by omega)
+  have hv_shift_lt : v.toNat * 2 ^ offset < 2 ^ w := by
+    calc v.toNat * 2 ^ offset < 2 ^ bl * 2 ^ offset :=
+          Nat.mul_lt_mul_of_pos_right v.isLt (Nat.two_pow_pos offset)
+      _ = 2 ^ (bl + offset) := (Nat.pow_add 2 bl offset).symm
+      _ ≤ 2 ^ w := Nat.pow_le_pow_right (by decide) (by omega)
+  have hmask_toNat : ((((1 : UInt64) <<< bl.toUInt64) - 1) <<< offset.toUInt64).toNat =
+      (2 ^ bl - 1) <<< offset := by
+    rw [UInt64.toNat_shiftLeft, uint64_lowMask_toNat hbl64, nat_toUInt64_toNat_of_lt hoff264,
+      Nat.mod_eq_of_lt hoff64, Nat.shiftLeft_eq]
+    exact Nat.mod_eq_of_lt (Nat.lt_trans hmask_lt (two_pow_le_two_pow_64 hw))
+  have hv_toNat : (v.toNat.toUInt64 <<< offset.toUInt64).toNat = v.toNat <<< offset := by
+    rw [UInt64.toNat_shiftLeft, nat_toUInt64_toNat_of_lt hv64, nat_toUInt64_toNat_of_lt hoff264,
+      Nat.mod_eq_of_lt hoff64, Nat.shiftLeft_eq]
+    exact Nat.mod_eq_of_lt (Nat.lt_trans hv_shift_lt (two_pow_le_two_pow_64 hw))
+  apply Nat.eq_of_testBit_eq
+  intro j
+  simp only [UInt64.toNat_or, UInt64.toNat_xor, nat_toUInt64_toNat_of_lt hx64,
+    hmask_toNat, hv_toNat, Nat.testBit_or, Nat.testBit_xor, Nat.testBit_shiftLeft,
+    Nat.testBit_two_pow_sub_one, BitVec.toNat_xor, BitVec.toNat_shiftLeft,
+    BitVec.zeroExtend, BitVec.toNat_setWidth, BitVec.extractLsb'_toNat, Nat.testBit_mod_two_pow]
+  by_cases hj : j < w
+  · simp only [hj, decide_true, Bool.true_and]
+    by_cases hge : offset ≤ j
+    · by_cases hlt : j - offset < bl
+      · have h1 : decide (j - offset < w) = true := decide_eq_true (by omega)
+        simp only [hge, hlt, h1, decide_true, Bool.true_and, Nat.testBit_shiftRight]
+        have hadd : offset + (j - offset) = j := by omega
+        rw [hadd]
+        cases x.toNat.testBit j <;> cases v.toNat.testBit (j - offset) <;> rfl
+      · have hv0 : v.toNat.testBit (j - offset) = false :=
+          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le v.isLt (Nat.pow_le_pow_right (by decide) (by omega)))
+        simp [hge, hlt, hv0]
+    · simp [hge]
+  · have hx0 : x.toNat.testBit j = false :=
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le x.isLt (Nat.pow_le_pow_right (by decide) (by omega)))
+    have hge : offset ≤ j := by omega
+    have hlt : ¬ (j - offset < bl) := by omega
+    have hv0 : v.toNat.testBit (j - offset) = false :=
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le v.isLt (Nat.pow_le_pow_right (by decide) (by omega)))
+    simp [hj, hx0, hge, hlt, hv0]
+
+/-- Replace `bl` bits starting at `offset` with `v` using unboxed `UInt64` bit ops when `w ≤ 63`. -/
+@[inline] def BitVec.setFieldInline {w bl : Nat} (x : BitVec w) (offset : Nat) (v : BitVec bl)
+    (h : offset + bl ≤ w) : BitVec w :=
+  if hw : w ≤ 63 then
+    let mask : UInt64 := (((1 : UInt64) <<< bl.toUInt64) - 1) <<< offset.toUInt64
+    let cleared : UInt64 := (x.toNat.toUInt64 ||| mask) ^^^ mask
+    BitVec.ofFin ⟨(cleared ||| (v.toNat.toUInt64 <<< offset.toUInt64)).toNat, by
+      rw [uint64_setField_toNat hw x offset v h]
+      exact (x ^^^ ((v ^^^ x.extractLsb' offset bl |>.zeroExtend w) <<< offset)).isLt⟩
+  else
+    let oldval := x.extractLsb' offset bl
+    x ^^^ ((v ^^^ oldval |>.zeroExtend w) <<< offset)
+
+theorem BitVec.setFieldInline_eq {w bl : Nat} (x : BitVec w) (offset : Nat) (v : BitVec bl)
+    (h : offset + bl ≤ w) :
+    x.setFieldInline offset v h = x ^^^ ((v ^^^ x.extractLsb' offset bl |>.zeroExtend w) <<< offset) := by
+  unfold BitVec.setFieldInline
+  split
+  · rename_i hw
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_ofFin]
+    exact uint64_setField_toNat hw x offset v h
+  · rfl
+
+/-- Thin wrapper around `BitVec w` whose `Hashable` instance is `@[always_inline]` (avoiding
+out-of-line `l_BitVec_hash` calls in tight model-checking loops). -/
+@[ext]
+structure PackedBitVec (w : Nat) where
+  bits : BitVec w
+deriving DecidableEq, BEq, Inhabited
+
+@[always_inline]
+instance {w : Nat} : Hashable (PackedBitVec w) where
+  hash x := hash x.bits.toNat
+
+instance {w : Nat} : Ord (PackedBitVec w) where
+  compare a b := compare a.bits b.bits
+
+instance {w : Nat} : ReflBEq (PackedBitVec w) where
+  rfl := by intro a; exact BEq.rfl (a := a.bits)
+
+instance {w : Nat} : LawfulBEq (PackedBitVec w) where
+  eq_of_beq := by intro a b h; exact PackedBitVec.ext (eq_of_beq (α := BitVec w) h)
+
+instance {w : Nat} : LawfulHashable (PackedBitVec w) where
+  hash_eq := by intro a b h; rw [eq_of_beq h]
+
+instance {w : Nat} : Std.ReflOrd (PackedBitVec w) where
+  compare_self := by intro a; exact Std.ReflOrd.compare_self (a := a.bits)
+
+instance {w : Nat} : Std.OrientedOrd (PackedBitVec w) where
+  eq_swap := by intro a b; exact Std.OrientedOrd.eq_swap (a := a.bits) (b := b.bits)
+
+instance {w : Nat} : Std.TransOrd (PackedBitVec w) where
+  isLE_trans := by intro a b c h1 h2; exact Std.TransOrd.isLE_trans (a := a.bits) (b := b.bits) (c := c.bits) h1 h2
+
+instance {w : Nat} : Std.LawfulEqOrd (PackedBitVec w) where
+  eq_of_compare := by intro a b h; exact PackedBitVec.ext (Std.LawfulEqOrd.eq_of_compare (a := a.bits) (b := b.bits) h)
+
 /-- The bit vector of width `n` whose lowest `k` bits are set. -/
 def BitVec.lowOnes (n k : Nat) : BitVec n := BitVec.setWidth n (BitVec.allOnes k)
 
@@ -124,10 +404,10 @@ def members (s : BitVecAsFinset α) : Array α :=
 def empty : BitVecAsFinset α := ⟨0⟩
 /-- The full set containing all elements of `α`. -/
 def full : BitVecAsFinset α := ⟨BitVec.allOnes _⟩
-def insert (a : α) (s : BitVecAsFinset α) : BitVecAsFinset α :=
-  ⟨s.bits ||| BitVec.twoPow _ (inst.equiv a)⟩
-def erase (a : α) (s : BitVecAsFinset α) : BitVecAsFinset α :=
-  ⟨s.bits &&& ~~~BitVec.twoPow _ (inst.equiv a)⟩
+@[inline] def insert (a : α) (s : BitVecAsFinset α) : BitVecAsFinset α :=
+  ⟨s.bits.setBitInline (inst.equiv a)⟩
+@[inline] def erase (a : α) (s : BitVecAsFinset α) : BitVecAsFinset α :=
+  ⟨s.bits.clearBitInline (inst.equiv a)⟩
 def inter (s t : BitVecAsFinset α) : BitVecAsFinset α := ⟨s.bits &&& t.bits⟩
 def union (s t : BitVecAsFinset α) : BitVecAsFinset α := ⟨s.bits ||| t.bits⟩
 def ofList (l : List α) : BitVecAsFinset α := l.foldl (fun s a => s.insert a) empty

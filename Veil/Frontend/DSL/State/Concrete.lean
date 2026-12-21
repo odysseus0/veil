@@ -4,6 +4,7 @@ public import Std
 public meta import Veil.Util.Tactics
 public import Veil.Frontend.DSL.State.Interface
 public import Veil.Frontend.DSL.State.BitVecAsFinset
+public import Veil.Frontend.DSL.State.SmallArray
 public meta import Veil.Frontend.DSL.Module.Names
 
 @[expose] public section
@@ -62,10 +63,10 @@ class LawfulFinmapLike /- (α : outParam (Type u)) (β : outParam (Type v)) -/ (
     inst.get (inst.insert a b mp) a' = if a = a' then b else inst.get mp a'
 
 def ArrayAsFinmap (α : Type u) [inst : FinEncodable α] (β : Type v) : Type v :=
-  { arr : Array β // inst.card = arr.size }
+  { _arr : SmallArray inst.card β // True }
 
 def ArrayAsFinset (α : Type u) [inst : FinEncodable α] : Type :=
-  { arr : Array Bool // inst.card = arr.size }
+  { _bits : PackedBitVec inst.card // True }
 
 veil_derive_wrapper_instances ArrayAsFinmap
 veil_derive_wrapper_instances ArrayAsFinset
@@ -77,13 +78,13 @@ veil_derive_wrapper_instances ArrayAsFinset
     a = b := Subtype.ext h
 
 instance [inst : FinEncodable α] [Inhabited β] : Inhabited (ArrayAsFinmap α β) :=
-  ⟨⟨Array.replicate inst.card default, Eq.symm Array.size_replicate⟩⟩
+  ⟨⟨SmallArray.replicate inst.card default, trivial⟩⟩
 
 instance [inst : FinEncodable α] : Inhabited (ArrayAsFinset α) :=
-  ⟨⟨Array.replicate inst.card false, Eq.symm Array.size_replicate⟩⟩
+  ⟨⟨⟨0⟩, trivial⟩⟩
 
 instance [inst : FinEncodable α] : Membership α (ArrayAsFinset α) where
-  mem b a := b.val[(inst.equiv a).val]'(b.property ▸ (inst.equiv a).isLt)
+  mem b a := b.val.bits.getBitInline (inst.equiv a) = true
 
 end FinmapLike
 
@@ -300,7 +301,7 @@ section ConcreteInstances
 
 -- `BitVecAsFinset` itself is defined in `BitVecAsFinset.lean`.
 @[inline] instance [FinEncodable α] : FinmapLike α Bool (BitVecAsFinset α) where
-  get mp a := mp.bits.getLsbInline (FinEncodable.equiv a).val  -- not `mp.bits[_]`, see `getLsbInline`
+  get mp a := mp.bits.getBitInline (FinEncodable.equiv a)
   insert a b mp := if b then mp.insert a else mp.erase a
 
 @[inline] instance [BEq α] [Hashable α] : FinmapLike α Bool (Std.HashSet α) where
@@ -318,9 +319,16 @@ section ConcreteInstances
 instance [FinEncodable α] [DecidableEq α] : LawfulFinmapLike (BitVecAsFinset α) where
   insert_get a a' b mp := by
     simp only [FinmapLike.get, FinmapLike.insert, BitVecAsFinset.insert, BitVecAsFinset.erase,
-      BitVec.getLsbInline_eq_getLsbD]
-    have := FinEncodable.equiv (α := α) |>.injective
-    split_ifs <;> simp_all <;> grind [Fin.val_inj]
+      BitVec.getBitInline_eq_getLsbD]
+    have hinj := (FinEncodable.equiv (α := α)).injective
+    cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, BitVec.getLsbD_setBitInline,
+      BitVec.getLsbD_clearBitInline] <;> split_ifs with h
+    · subst h; simp
+    · have hne : (FinEncodable.equiv a).val ≠ (FinEncodable.equiv a').val := fun hv => h (hinj (Fin.ext hv))
+      simp [hne]
+    · subst h; simp
+    · have hne : (FinEncodable.equiv a).val ≠ (FinEncodable.equiv a').val := fun hv => h (hinj (Fin.ext hv))
+      simp [hne]
 
 instance [DecidableEq α] [Hashable α] [LawfulHashable α] : LawfulFinmapLike (Std.HashSet α) where
   insert_get a a' b mp := by
@@ -364,35 +372,34 @@ instance [FinEncodable α] [FinEncodable β] : FinEncodable (BitVecAsFinmap α �
     left_inv := fun _ => rfl
     right_inv := fun _ => rfl }
 
+theorem fin_mul_add_le {n bl : Nat} (i : Fin n) : i.val * bl + bl ≤ n * bl := by
+  calc i.val * bl + bl = (i.val + 1) * bl := by rw [Nat.add_mul, Nat.one_mul]
+    _ ≤ n * bl := Nat.mul_le_mul_right bl i.isLt
+
 @[inline] instance [FinEncodable α] [FinEncodable β] [Inhabited β] : FinmapLike α β (BitVecAsFinmap α β) where
   get mp a :=
-    -- this special check is kind of annoying, but there seems no better way?
     let ida := FinEncodable.equiv a
-    -- bit range: `[ida * (bitLength β), (ida + 1) * (bitLength β))`
     let bl := Nat.bitLength (FinEncodable.card β)
-    let res := mp.bits.extractLsb' (ida * bl) bl
+    let res := mp.bits.extractFieldInline (ida * bl) bl (fin_mul_add_le ida)
     FinEncodable.equiv.invFun <| Fin.minCast (FinEncodable.card β) FinEncodable.card_ne_0_if_Inhabited res.toFin
   insert a b mp :=
     let ida := FinEncodable.equiv a
     let bl := Nat.bitLength (FinEncodable.card β)
     let offset := ida * bl
-    let oldval := mp.bits.extractLsb' offset bl
     let idb := FinEncodable.equiv b
     let newval := BitVec.ofFin <| idb.castLE Nat.bitLength_range
-    ⟨mp.bits ^^^ ((newval ^^^ oldval |>.zeroExtend _) <<< offset)⟩
+    ⟨mp.bits.setFieldInline offset newval (fin_mul_add_le ida)⟩
 
 @[inline] instance [inst : FinEncodable α] : FinmapLike α β (ArrayAsFinmap α β) where
-  get mp a := mp.val[(inst.equiv a).val]'(mp.property ▸ (inst.equiv a).isLt)
-  insert a b mp := ⟨mp.val.set (inst.equiv a) b (mp.property ▸ (inst.equiv a).isLt),
-    (Eq.symm (Array.size_set (xs := mp.val) (i := inst.equiv a) (v := b) (mp.property ▸ (inst.equiv a |>.isLt)))) ▸ mp.property⟩
+  get mp a := mp.val.get (inst.equiv a).val (inst.equiv a).isLt
+  insert a b mp := ⟨mp.val.set (inst.equiv a).val b (inst.equiv a).isLt, trivial⟩
 
 -- NOTE: This has the same content as above, but since now `ArrayAsFinset` and
 -- `ArrayAsFinmap` are two different structures, this might be necessary?
 -- Same for the `LawfulFinmapLike (ArrayAsFinset α)` below
 @[inline] instance [inst : FinEncodable α] : FinmapLike α Bool (ArrayAsFinset α) where
-  get mp a := mp.val[(inst.equiv a).val]'(mp.property ▸ (inst.equiv a).isLt)
-  insert a b mp := ⟨mp.val.set (inst.equiv a) b (mp.property ▸ (inst.equiv a).isLt),
-    (Eq.symm (Array.size_set (xs := mp.val) (i := inst.equiv a) (v := b) (mp.property ▸ (inst.equiv a |>.isLt)))) ▸ mp.property⟩
+  get mp a := mp.val.bits.getBitInline (inst.equiv a)
+  insert a b mp := ⟨⟨if b then mp.val.bits.setBitInline (inst.equiv a) else mp.val.bits.clearBitInline (inst.equiv a)⟩, trivial⟩
 
 @[inline] instance [BEq α] [Hashable α] [Inhabited β] : FinmapLike α β (Std.HashMap α β) where
   get mp a := mp.getD a default
@@ -409,6 +416,8 @@ instance [FinEncodable α] [FinEncodable β] : FinEncodable (BitVecAsFinmap α �
 instance [FinEncodable α] [FinEncodable β] [Inhabited β] [DecidableEq α] : LawfulFinmapLike (BitVecAsFinmap α β) where
   insert_get a a' b mp := by
     dsimp only [FinmapLike.get, FinmapLike.insert]
+    rw [BitVec.extractFieldInline_eq_extractLsb', BitVec.extractFieldInline_eq_extractLsb',
+      BitVec.setFieldInline_eq]
     split_ifs with h2
     · subst a'
       have tmp1 : ↑(FinEncodable.equiv a) + 1 ≤ FinEncodable.card α := by grind
@@ -455,12 +464,26 @@ instance [FinEncodable α] [FinEncodable β] [Inhabited β] [DecidableEq α] : L
 instance [DecidableEq α] [inst : FinEncodable α] : LawfulFinmapLike (ArrayAsFinmap α β) where
   insert_get a a' b mp := by
     dsimp [FinmapLike.get, FinmapLike.insert]
-    simp [Array.getElem_set, Fin.val_inj]
+    rw [SmallArray.get_set]
+    have hinj := inst.equiv.injective
+    split_ifs with h1 h2 h2
+    · rfl
+    · exact absurd (hinj (Fin.ext h1)) h2
+    · subst h2; exact absurd rfl h1
+    · rfl
 
 instance [DecidableEq α] [inst : FinEncodable α] : LawfulFinmapLike (ArrayAsFinset α) where
   insert_get a a' b mp := by
-    dsimp [FinmapLike.get, FinmapLike.insert]
-    simp [Array.getElem_set, Fin.val_inj]
+    simp only [FinmapLike.get, FinmapLike.insert, BitVec.getBitInline_eq_getLsbD]
+    have hinj := inst.equiv.injective
+    cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, BitVec.getLsbD_setBitInline,
+      BitVec.getLsbD_clearBitInline] <;> split_ifs with h
+    · subst h; simp
+    · have hne : (inst.equiv a).val ≠ (inst.equiv a').val := fun hv => h (hinj (Fin.ext hv))
+      simp [hne]
+    · subst h; simp
+    · have hne : (inst.equiv a).val ≠ (inst.equiv a').val := fun hv => h (hinj (Fin.ext hv))
+      simp [hne]
 
 instance [DecidableEq α] [Hashable α] [Inhabited β] [LawfulHashable α] : LawfulFinmapLike (Std.HashMap α β) where
   insert_get a a' b mp := by

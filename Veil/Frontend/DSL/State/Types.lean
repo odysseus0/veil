@@ -1092,14 +1092,18 @@ private def injectionEncodingConfig : FinEncodingDerivingConfig :=
     let restEnc ← mkLocalEncodeSyntax config rest
     `(($(mkIdent config.encodeName) ($f)).val * $tailCard + $restEnc)
 
-/-- Generate the full encoding with right-nested offset structure, matching
-    the right-nested Sum encoding that `veil_proxy_equiv%` generates.
-    Produces: `card₀ + (card₁ + (... + (cardₙ₋₁ + localEncode)))` -/
-@[no_expose] private def mkFullEncodeSyntax : List Term → Term → TermElabM Term
-  | [], localEncode => pure localEncode
-  | card :: rest, localEncode => do
-    let inner ← mkFullEncodeSyntax rest localEncode
-    `($card + $inner)
+/-- Generate the full encoding with a left-associated prefix sum of preceding
+    constructor cardinalities: `(((card₀ + card₁) + ...) + cardₙ₋₁) + localEncode`.
+    When specialized to concrete finite types, the entire prefix sum constant-folds
+    at compile time to a single constant `Nat`, leaving at most one `Nat.add` per
+    action label instead of `n` right-nested `lean_nat_add` calls. -/
+@[no_expose] private def mkFullEncodeSyntax (prevCards : List Term) (localEncode : Term) :
+    TermElabM Term := do
+  match prevCards with
+  | [] => pure localEncode
+  | first :: rest =>
+    let prefixSum ← rest.foldlM (init := first) fun acc c => `($acc + $c)
+    `($prefixSum + $localEncode)
 
 scoped syntax (name := finEncodableInjOnlyTerm) "veil_fin_encodable_inj_only% " term : term
 
@@ -1179,7 +1183,7 @@ def evalKernelRfl : Tactic := fun _ => do
   let matchExpr ← `(match $[$discrs],* with $alts:matchAlt*)
   let encFn ← `(fun $xIdent => $matchExpr)
   let result ← elabTerm (← `($(mkIdent config.ofEquivWithEncName) $equiv $encFn
-    (by intro x; cases x <;> veil_kernel_rfl))) none
+    (by intro x; cases x <;> ((try simp only [Nat.add_assoc]); veil_kernel_rfl)))) none
   -- Resolve the proof's synthetic metavariables before `remove_unused_args%`
   -- checks which instance binders are actually needed (including phantom types).
   synthesizeSyntheticMVarsNoPostponing
