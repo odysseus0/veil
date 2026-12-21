@@ -261,7 +261,7 @@ def addVeilDefinitionAsync (n : Name) (e : Expr) (compile := true)
   let fullName ← if addNamespace then pure $ (← getCurrNamespace).append n else pure n
   -- Extraction and proofs in importing modules unfold generated definitions.
   let decl := Declaration.defnDecl <|
-    mkDefinitionValEx fullName levels type e red (DefinitionSafety.safe) []
+    mkDefinitionValEx fullName levels type e red (DefinitionSafety.safe) [fullName]
   addDecl decl (forceExpose := true)
   if compile then compileDecl decl
   trace[veil.desugar] "{← stxForVeilDefinition red attr n type e}"

@@ -507,7 +507,7 @@ def mkBEqInstCmd : CommandElabM Bool := mkInstCmdTemplate declName fun info indV
   let beqTerms ← fieldNames.zipWithM (bs := localInsts) fun field inst => `(term| $(mkIdent inst).$(mkIdent `beq) $s1.$(mkIdent field) $s2.$(mkIdent field))
   let beqBody ← repeatedOp ``Bool.and beqTerms (default := ← `(term| true))
   `(command|
-  scoped instance $[(priority := $priority?:prio)]? $[$target?:ident]? $header.binders:bracketedBinder* $(binders'.map TSyntax.mk):bracketedBinder* :
+  @[inline] scoped instance $[(priority := $priority?:prio)]? $[$target?:ident]? $header.binders:bracketedBinder* $(binders'.map TSyntax.mk):bracketedBinder* :
     $(mkIdent ``BEq) $(header.targetType) where
     $(mkIdent `beq):ident $(targetTypeArgBinders.map TSyntax.mk):bracketedBinder* := $beqBody)
 
@@ -520,7 +520,7 @@ def mkDecidableEqInstCmd : CommandElabM Bool := mkInstCmdTemplate declName fun i
   let eqTerms ← fieldNames.mapM fun field => `(term| $s1.$(mkIdent field) = $s2.$(mkIdent field))
   let eqBody ← repeatedAnd eqTerms
   `(command|
-  scoped instance $[(priority := $priority?:prio)]? $[$target?:ident]? $header.binders:bracketedBinder* $(binders'.map TSyntax.mk):bracketedBinder* :
+  @[inline] scoped instance $[(priority := $priority?:prio)]? $[$target?:ident]? $header.binders:bracketedBinder* $(binders'.map TSyntax.mk):bracketedBinder* :
     $(mkIdent ``DecidableEq) $(header.targetType) :=
     fun $(targetTypeArgBinders.map TSyntax.mk)* =>
     $(mkIdent ``decidable_of_iff) $eqBody (by cases $s1:ident; cases $s2:ident; grind))
@@ -661,11 +661,11 @@ elab_rules : command
     -- Reuse some Lean's deriving tactics for the equality laws below.
     -- Use ordinary instances so callers do not need to open the wrapper namespace.
     let cmds := #[
-      ← `(command| instance $bs:bracketedBinder* [BEq $storage] : BEq $t where
+      ← `(command| @[inline] instance $bs:bracketedBinder* [BEq $storage] : BEq $t where
         beq a b := a.$f == b.$f),
       ← `(command| @[inline] instance $bs:bracketedBinder* [Hashable $storage] : Hashable $t where
         hash a := hash a.$f),
-      ← `(command| instance $bs:bracketedBinder* [DecidableEq $storage] : DecidableEq $t :=
+      ← `(command| @[inline] instance $bs:bracketedBinder* [DecidableEq $storage] : DecidableEq $t :=
         fun a b => decidable_of_iff (a.$f = b.$f) (by
           constructor
           · intro h; cases a; cases b; cases h; rfl
@@ -685,7 +685,7 @@ elab_rules : command
       ← `(command| instance $bs:bracketedBinder* [BEq $storage] [Hashable $storage]
           [LawfulHashable $storage] : LawfulHashable $t where
         hash_eq a b := LawfulHashable.hash_eq a.$f b.$f),
-      ← `(command| instance $bs:bracketedBinder* [Ord $storage] : Ord $t where
+      ← `(command| @[inline] instance $bs:bracketedBinder* [Ord $storage] : Ord $t where
         compare a b := compare a.$f b.$f),
       ← `(command| instance $bs:bracketedBinder* [Ord $storage] [Std.ReflOrd $storage] : Std.ReflOrd $t where
         compare_self {a} := Std.ReflOrd.compare_self (a := a.$f)),

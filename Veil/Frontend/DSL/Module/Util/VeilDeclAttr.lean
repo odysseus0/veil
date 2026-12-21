@@ -52,13 +52,16 @@ initialize registerBuiltinAttribute {
           withScope (fun scope => { scope with currNamespace := ns }) do
             let before := (← getEnv).constants.map₂
             elabVeilCommand <| ← `(command| deriving instance $classIdent:ident for $nameIdent:ident)
-            if !isRec && className == ``Hashable then
+            if !isRec && (className == ``Hashable || className == ``Ord) then
               let env ← getEnv
               let mut env' := env
+              let recName := declName ++ `rec
               for (cName, cInfo) in env.constants.map₂ do
                 if !before.contains cName then
-                  if let .defnInfo _ := cInfo then
-                    if let .ok e := Lean.Compiler.setInlineAttribute env' cName .macroInline then
+                  if let .defnInfo dv := cInfo then
+                    let hasRec := Option.isSome <| dv.value.find? (·.isConstOf recName)
+                    let inlineKind := if hasRec then .inline else .macroInline
+                    if let .ok e := Lean.Compiler.setInlineAttribute env' cName inlineKind then
                       env' := e
               setEnv env'
       catch ex =>
