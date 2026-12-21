@@ -104,38 +104,66 @@ abbrev IteratedProd' (ts : List Type) : Type :=
   | [t] => t
   | t :: ts' => t × IteratedProd' ts'
 
+def IteratedProd.toIteratedProd'Rec {ts : List Type}
+  (a : IteratedProd ts) : IteratedProd' ts :=
+  match ts, a with
+  | [], _ => ()
+  | [_], (x, _) => x
+  | _ :: _ :: _, (x, xs) => (x, IteratedProd.toIteratedProd'Rec xs)
+
 @[inline] def IteratedProd.toIteratedProd' {ts : List Type}
   (a : IteratedProd ts) : IteratedProd' ts :=
   match ts, a with
   | [], _ => ()
   | [_], (x, _) => x
-  | _ :: _ :: _, (x, xs) => (x, IteratedProd.toIteratedProd' xs)
+  | [_, _], (x, y, _) => (x, y)
+  | [_, _, _], (x, y, z, _) => (x, y, z)
+  | _ :: _ :: _ :: _ :: _, (x, xs) => (x, IteratedProd.toIteratedProd'Rec xs)
+
+def IteratedProd.ofIteratedProd'Rec {ts : List Type}
+  (a : IteratedProd' ts) : IteratedProd ts :=
+  match ts, a with
+  | [], _ => ()
+  | [_], x => (x, ())
+  | _ :: _ :: _, (x, xs) => (x, IteratedProd.ofIteratedProd'Rec xs)
 
 @[inline] def IteratedProd.ofIteratedProd' {ts : List Type}
   (a : IteratedProd' ts) : IteratedProd ts :=
   match ts, a with
   | [], _ => ()
   | [_], x => (x, ())
-  | _ :: _ :: _, (x, xs) => (x, IteratedProd.ofIteratedProd' xs)
+  | [_, _], (x, y) => (x, y, ())
+  | [_, _, _], (x, y, z) => (x, y, z, ())
+  | _ :: _ :: _ :: _ :: _, (x, xs) => (x, IteratedProd.ofIteratedProd'Rec xs)
+
+private theorem IteratedProd.toIteratedProd'_eq_rec {ts : List Type} (a : IteratedProd ts) :
+    IteratedProd.toIteratedProd' a = IteratedProd.toIteratedProd'Rec a := by
+  rcases ts with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | _⟩⟩⟩ <;> rfl
+
+private theorem IteratedProd.ofIteratedProd'_eq_rec {ts : List Type} (a : IteratedProd' ts) :
+    IteratedProd.ofIteratedProd' a = IteratedProd.ofIteratedProd'Rec a := by
+  rcases ts with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | _⟩⟩⟩ <;> rfl
 
 @[inline] def IteratedProd'.equiv {ts : List Type} : IteratedProd ts ≃ IteratedProd' ts where
   toFun := IteratedProd.toIteratedProd'
   invFun := IteratedProd.ofIteratedProd'
   left_inv := by
-    simp [Function.LeftInverse]
+    intro a
+    rw [IteratedProd.toIteratedProd'_eq_rec, IteratedProd.ofIteratedProd'_eq_rec]
     induction ts with
-    | nil => intros ; rfl
+    | nil => rfl
     | cons t ts ih =>
-      rintro ⟨x, xs⟩ ; rcases ts with _ | ⟨_, _⟩ <;> try rfl
-      simp [IteratedProd.toIteratedProd', IteratedProd.ofIteratedProd'] ; exact congrArg (Prod.mk x) (ih xs)
+      rcases a with ⟨x, xs⟩ ; rcases ts with _ | ⟨_, _⟩ <;> try rfl
+      simp [IteratedProd.toIteratedProd'Rec, IteratedProd.ofIteratedProd'Rec] ; exact congrArg (Prod.mk x) (ih xs)
   right_inv := by
-    simp [Function.RightInverse, Function.LeftInverse]
+    intro a
+    rw [IteratedProd.ofIteratedProd'_eq_rec, IteratedProd.toIteratedProd'_eq_rec]
     induction ts with
-    | nil => intros ; rfl
+    | nil => rfl
     | cons t ts ih =>
-      intro a ; rcases ts with _ | ⟨_, _⟩ <;> try rfl
+      rcases ts with _ | ⟨_, _⟩ <;> try rfl
       rcases a with ⟨x, xs⟩
-      simp [IteratedProd.toIteratedProd', IteratedProd.ofIteratedProd'] ; apply ih
+      simp [IteratedProd.toIteratedProd'Rec, IteratedProd.ofIteratedProd'Rec] ; apply ih
 
 end EfficientIteratedProd
 

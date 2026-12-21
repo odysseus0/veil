@@ -25,3 +25,17 @@ CHECK: LEAN_EXPORT lean_object* lp_veil_fQueue_enqueue___redArg(
 CHECK: lean_array_push
 CHECK-NOT: lean_alloc_ctor(1, 2, 0)
 """
+
+[witnesses.no_iterated_prod_wrapper]
+claim = "Non-recursive IteratedProd.toIteratedProd' + arity 0..3 FinmapLike.setSingle' eliminates tuple allocation and toIteratedProd' calls from generated field representation accessors"
+section = "Trial 5"
+command = ["cat", ".lake/build/ir/Examples/TLA/TwoPhaseCommit.c"]
+sources = ["Veil/Frontend/DSL/State/Types.lean", "Veil/Frontend/DSL/State/Concrete.lean"]
+select = ["^LEAN_EXPORT lean_object\\* lp_veil_TwoPhaseCommit_instFieldRepresentation___redArg___lam__0\\(.*\\)\\{$"]
+end = "^}"
+check = """
+CHECK: LEAN_EXPORT lean_object* lp_veil_TwoPhaseCommit_instFieldRepresentation___redArg___lam__0(
+CHECK-NOT: IteratedProd_toIteratedProd_x27
+CHECK-NOT: lean_alloc_ctor
+CHECK: lean_array_fget_borrowed
+"""

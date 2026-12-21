@@ -167,15 +167,43 @@ def FieldRepresentation.FinmapLike.setSingle'Core
   IteratedProd.foldMap fc (IteratedArrow.curry fun arg fc' =>
     inst.insert (equiv arg) (vv arg) fc') footprint
 
-def FieldRepresentation.FinmapLike.setSingle'
+@[inline] def FieldRepresentation.FinmapLike.setSingle'
   (fa : FieldUpdatePat FieldDomain)
-  (v : CanonicalField FieldDomain FieldCodomain) (fc : γ) :=
-  delta% FieldRepresentation.FinmapLike.setSingle'Core equiv v fc (fa.footprintRaw instfin)
+  (v : CanonicalField FieldDomain FieldCodomain) (fc : γ) : γ :=
+  match FieldDomain, equiv, instfin, fa, v with
+  | [], equiv, _, (), v =>
+    inst.insert (equiv ()) v fc
+  | [_], equiv, _, (some x, ()), v =>
+    inst.insert (equiv (x, ())) (v x) fc
+  | [_], equiv, (fin, ()), (none, ()), v =>
+    fin.allValues.foldl (fun fc' x => inst.insert (equiv (x, ())) (v x) fc') fc
+  | [_, _], equiv, _, (some x, some y, ()), v =>
+    inst.insert (equiv (x, y, ())) (v x y) fc
+  | [_, _, _], equiv, _, (some x, some y, some z, ()), v =>
+    inst.insert (equiv (x, y, z, ())) (v x y z) fc
+  | _, equiv, instfin, fa, v =>
+    delta% FieldRepresentation.FinmapLike.setSingle'Core equiv v fc (fa.footprintRaw instfin)
+
+omit instd instl in
+private theorem FieldRepresentation.FinmapLike.setSingle'_eq_core
+    (fa : FieldUpdatePat FieldDomain)
+    (v : CanonicalField FieldDomain FieldCodomain) (fc : γ) :
+    FieldRepresentation.FinmapLike.setSingle' equiv instfin fa v fc =
+      FieldRepresentation.FinmapLike.setSingle'Core equiv v fc (fa.footprintRaw instfin) := by
+  rcases FieldDomain with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | _⟩⟩⟩
+  · rfl
+  · rcases instfin with ⟨fin, ⟨⟩⟩
+    rcases fa with ⟨x | x, ⟨⟩⟩ <;> rfl
+  · rcases instfin with ⟨fin1, fin2, ⟨⟩⟩
+    rcases fa with ⟨x | x, y | y, ⟨⟩⟩ <;> rfl
+  · rcases instfin with ⟨fin1, fin2, fin3, ⟨⟩⟩
+    rcases fa with ⟨x | x, y | y, z | z, ⟨⟩⟩ <;> rfl
+  · rfl
 
 @[inline, instance_reducible]
 def instFinmapLikeAsFieldRep : FieldRepresentation FieldDomain FieldCodomain γ where
   get := delta% FieldRepresentation.FinmapLike.get equiv
-  setSingle := FieldRepresentation.FinmapLike.setSingle' equiv instfin
+  setSingle := delta% FieldRepresentation.FinmapLike.setSingle' equiv instfin
 
 theorem FieldRepresentation.FinmapLike.get_set_for_validFootprint
   (dec : IteratedProd (List.map DecidableEq FieldDomain)) (fc : γ)
@@ -203,6 +231,9 @@ instance instFinmapLikeLawfulFieldRep : LawfulFieldRepresentation FieldDomain Fi
     (instFinmapLikeAsFieldRep equiv instfin) where
   get_setSingle := by
     introv
+    show FieldRepresentation.FinmapLike.get equiv
+        (FieldRepresentation.FinmapLike.setSingle' equiv instfin fa v fc) = _
+    rw [FieldRepresentation.FinmapLike.setSingle'_eq_core]
     apply FieldRepresentation.FinmapLike.get_set_for_validFootprint
     apply FieldUpdatePat.footprintRaw_valid
 
