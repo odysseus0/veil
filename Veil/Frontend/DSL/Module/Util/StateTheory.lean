@@ -311,7 +311,7 @@ where
     -- Field representation instance
     let fieldRepTy ← `(term|$(mkIdent ``FieldRepresentation) $toDomainTerm $toCodomainTerm $fieldTypeApplied)
     let fieldRepBinders := (← mod.uninterpretedParamBinders) ++ fieldRepAssumed ++ #[fieldLabel]
-    let fieldRepStx ← `(scoped instance $instName:ident $fieldRepBinders* : $fieldRepTy := by $(← mkTactic sorts fieldLabelIdent):tactic)
+    let fieldRepStx ← `(@[inline] scoped instance $instName:ident $fieldRepBinders* : $fieldRepTy := by $(← mkTactic sorts fieldLabelIdent):tactic)
     -- Lawful field representation instance
     let lawfulFieldRepTy ← `(term|$(mkIdent ``LawfulFieldRepresentation) $toDomainTerm $toCodomainTerm $fieldTypeApplied ($instName $sorts* $fieldLabelIdent))
     let lawfulFieldRepBinders := (← mod.uninterpretedParamBinders) ++ lawfulAssumed ++ #[fieldLabel]

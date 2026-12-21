@@ -1,0 +1,14 @@
+[witnesses.direct_field_read]
+claim = "FieldRepresentation.FinmapLike.get specialization + @[inline] instFieldRepresentation eliminates closure dispatch from Veil_anyLT_go invariant field reads"
+section = "Trial 2"
+command = ["cat", ".lake/build/ir/Benchmarks/PerfBench.c"]
+sources = ["Veil/Frontend/DSL/State/Concrete.lean", "Veil/Frontend/DSL/Module/Util/StateTheory.lean"]
+select = ["^LEAN_EXPORT uint8_t lp_veil_Veil_anyLT_go___at___00main_spec__4___redArg\\("]
+end = "^}"
+check = """
+CHECK: LEAN_EXPORT uint8_t lp_veil_Veil_anyLT_go___at___00main_spec__4___redArg(
+CHECK-NOT: lean_apply_
+CHECK-NOT: IteratedArrow_curry
+CHECK-NOT: Function_comp
+CHECK: instFieldRepresentation
+"""

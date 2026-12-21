@@ -104,21 +104,21 @@ abbrev IteratedProd' (ts : List Type) : Type :=
   | [t] => t
   | t :: ts' => t × IteratedProd' ts'
 
-def IteratedProd.toIteratedProd' {ts : List Type}
+@[inline] def IteratedProd.toIteratedProd' {ts : List Type}
   (a : IteratedProd ts) : IteratedProd' ts :=
   match ts, a with
   | [], _ => ()
   | [_], (x, _) => x
   | _ :: _ :: _, (x, xs) => (x, IteratedProd.toIteratedProd' xs)
 
-def IteratedProd.ofIteratedProd' {ts : List Type}
+@[inline] def IteratedProd.ofIteratedProd' {ts : List Type}
   (a : IteratedProd' ts) : IteratedProd ts :=
   match ts, a with
   | [], _ => ()
   | [_], x => (x, ())
   | _ :: _ :: _, (x, xs) => (x, IteratedProd.ofIteratedProd' xs)
 
-def IteratedProd'.equiv {ts : List Type} : IteratedProd ts ≃ IteratedProd' ts where
+@[inline] def IteratedProd'.equiv {ts : List Type} : IteratedProd ts ≃ IteratedProd' ts where
   toFun := IteratedProd.toIteratedProd'
   invFun := IteratedProd.ofIteratedProd'
   left_inv := by
@@ -148,14 +148,14 @@ low-transparency elaboration can expose its arrow structure without unfolding
   | [] => codomain
   | t :: ts => t → IteratedArrow codomain ts
 
-def IteratedArrow.curry {codomain : Type} {ts : List Type}
+@[inline] def IteratedArrow.curry {codomain : Type} {ts : List Type}
   (k : (IteratedProd ts) → codomain) : IteratedArrow codomain ts :=
   match ts with
   | [] => k ()
   | t :: _ =>
     fun (x : t) => IteratedArrow.curry (fun xs => k (x, xs))
 
-def IteratedArrow.uncurry {codomain : Type} {ts : List Type}
+@[inline] def IteratedArrow.uncurry {codomain : Type} {ts : List Type}
   (f : IteratedArrow codomain ts) (args : IteratedProd ts) : codomain :=
   match ts, f, args with
   | [], f, () => f

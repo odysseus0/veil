@@ -144,10 +144,21 @@ variable {FieldDomain : List Type} {FieldCodomain : Type}
   [inst : FinmapLike α FieldCodomain γ]
   [instl : LawfulFinmapLike γ]
   (equiv : IteratedProd FieldDomain ≃ α)
-  (instfin : IteratedProd (FieldDomain.map Enumeration))
 
-def FieldRepresentation.FinmapLike.get (fc : γ) : CanonicalField FieldDomain FieldCodomain :=
-  IteratedArrow.curry (inst.get fc ∘ equiv)
+@[inline] def FieldRepresentation.FinmapLike.get (fc : γ) : CanonicalField FieldDomain FieldCodomain :=
+  match FieldDomain, equiv with
+  | [], equiv => inst.get fc (equiv ())
+  | [_], equiv => fun x => inst.get fc (equiv (x, ()))
+  | [_, _], equiv => fun x y => inst.get fc (equiv (x, y, ()))
+  | [_, _, _], equiv => fun x y z => inst.get fc (equiv (x, y, z, ()))
+  | _, equiv => IteratedArrow.curry (inst.get fc ∘ equiv)
+
+omit instd instl in
+private theorem FieldRepresentation.FinmapLike.get_eq_curry (fc : γ) :
+    FieldRepresentation.FinmapLike.get equiv fc = IteratedArrow.curry (inst.get fc ∘ equiv) := by
+  rcases FieldDomain with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | _⟩⟩⟩ <;> rfl
+
+variable (instfin : IteratedProd (FieldDomain.map Enumeration))
 
 def FieldRepresentation.FinmapLike.setSingle'Core
   (v : CanonicalField FieldDomain FieldCodomain) (fc : γ)
@@ -161,7 +172,7 @@ def FieldRepresentation.FinmapLike.setSingle'
   (v : CanonicalField FieldDomain FieldCodomain) (fc : γ) :=
   delta% FieldRepresentation.FinmapLike.setSingle'Core equiv v fc (fa.footprintRaw instfin)
 
-@[instance_reducible]
+@[inline, instance_reducible]
 def instFinmapLikeAsFieldRep : FieldRepresentation FieldDomain FieldCodomain γ where
   get := delta% FieldRepresentation.FinmapLike.get equiv
   setSingle := FieldRepresentation.FinmapLike.setSingle' equiv instfin
@@ -172,7 +183,8 @@ theorem FieldRepresentation.FinmapLike.get_set_for_validFootprint
   (footprint : _) (h : fa.validFootprint footprint) :
   get equiv (setSingle'Core equiv v fc footprint) =
     CanonicalField.set dec (get equiv fc) fa v := by classical
-  simp +unfoldPartialApp [get, setSingle'Core, CanonicalField.set,
+  simp only [get_eq_curry]
+  simp +unfoldPartialApp [setSingle'Core, CanonicalField.set,
     IteratedProd.foldMap_eq_cartesianProduct, IteratedArrow.uncurry_curry,
     Function.comp]
   simp [← (FieldUpdatePat.footprint_match_iff_when_valid dec h)]
@@ -226,7 +238,7 @@ def HybridFinmapLike.setSingle
     | some footprint => .concrete <|
       FieldRepresentation.FinmapLike.setSingle'Core equiv v fc' footprint
 
-@[instance_reducible]
+@[inline, instance_reducible]
 def instHybridFinmapLikeAsFieldRep : FieldRepresentation FieldDomain FieldCodomain
   (HybridFinmapLike γ FieldDomain FieldCodomain) where
   get := HybridFinmapLike.get equiv
@@ -256,19 +268,19 @@ end ConcreteUpdates
 section ConcreteInstances
 
 -- `BitVecAsFinset` itself is defined in `BitVecAsFinset.lean`.
-instance [FinEncodable α] : FinmapLike α Bool (BitVecAsFinset α) where
+@[inline] instance [FinEncodable α] : FinmapLike α Bool (BitVecAsFinset α) where
   get mp a := mp.bits.getLsbInline (FinEncodable.equiv a).val  -- not `mp.bits[_]`, see `getLsbInline`
   insert a b mp := if b then mp.insert a else mp.erase a
 
-instance [BEq α] [Hashable α] : FinmapLike α Bool (Std.HashSet α) where
+@[inline] instance [BEq α] [Hashable α] : FinmapLike α Bool (Std.HashSet α) where
   get mp a := mp.contains a
   insert a b mp := if b then mp.insert a else mp.erase a
 
-instance {cmp : α → α → Ordering} : FinmapLike α Bool (Std.TreeSet α cmp) where
+@[inline] instance {cmp : α → α → Ordering} : FinmapLike α Bool (Std.TreeSet α cmp) where
   get mp a := mp.contains a
   insert a b mp := if b then mp.insert a else mp.erase a
 
-instance {cmp : α → α → Ordering} [Std.TransCmp cmp] : FinmapLike α Bool (Std.ExtTreeSet α cmp) where
+@[inline] instance {cmp : α → α → Ordering} [Std.TransCmp cmp] : FinmapLike α Bool (Std.ExtTreeSet α cmp) where
   get mp a := mp.contains a
   insert a b mp := if b then mp.insert a else mp.erase a
 
@@ -321,7 +333,7 @@ instance [FinEncodable α] [FinEncodable β] : FinEncodable (BitVecAsFinmap α �
     left_inv := fun _ => rfl
     right_inv := fun _ => rfl }
 
-instance [FinEncodable α] [FinEncodable β] [Inhabited β] : FinmapLike α β (BitVecAsFinmap α β) where
+@[inline] instance [FinEncodable α] [FinEncodable β] [Inhabited β] : FinmapLike α β (BitVecAsFinmap α β) where
   get mp a :=
     -- this special check is kind of annoying, but there seems no better way?
     let ida := FinEncodable.equiv a
@@ -338,7 +350,7 @@ instance [FinEncodable α] [FinEncodable β] [Inhabited β] : FinmapLike α β (
     let newval := BitVec.ofFin <| idb.castLE Nat.bitLength_range
     ⟨mp.bits ^^^ ((newval ^^^ oldval |>.zeroExtend _) <<< offset)⟩
 
-instance [inst : FinEncodable α] : FinmapLike α β (ArrayAsFinmap α β) where
+@[inline] instance [inst : FinEncodable α] : FinmapLike α β (ArrayAsFinmap α β) where
   get mp a := mp.val[(inst.equiv a).val]'(mp.property ▸ (inst.equiv a).isLt)
   insert a b mp := ⟨mp.val.set (inst.equiv a) b (mp.property ▸ (inst.equiv a).isLt),
     (Eq.symm (Array.size_set (xs := mp.val) (i := inst.equiv a) (v := b) (mp.property ▸ (inst.equiv a |>.isLt)))) ▸ mp.property⟩
@@ -346,20 +358,20 @@ instance [inst : FinEncodable α] : FinmapLike α β (ArrayAsFinmap α β) where
 -- NOTE: This has the same content as above, but since now `ArrayAsFinset` and
 -- `ArrayAsFinmap` are two different structures, this might be necessary?
 -- Same for the `LawfulFinmapLike (ArrayAsFinset α)` below
-instance [inst : FinEncodable α] : FinmapLike α Bool (ArrayAsFinset α) where
+@[inline] instance [inst : FinEncodable α] : FinmapLike α Bool (ArrayAsFinset α) where
   get mp a := mp.val[(inst.equiv a).val]'(mp.property ▸ (inst.equiv a).isLt)
   insert a b mp := ⟨mp.val.set (inst.equiv a) b (mp.property ▸ (inst.equiv a).isLt),
     (Eq.symm (Array.size_set (xs := mp.val) (i := inst.equiv a) (v := b) (mp.property ▸ (inst.equiv a |>.isLt)))) ▸ mp.property⟩
 
-instance [BEq α] [Hashable α] [Inhabited β] : FinmapLike α β (Std.HashMap α β) where
+@[inline] instance [BEq α] [Hashable α] [Inhabited β] : FinmapLike α β (Std.HashMap α β) where
   get mp a := mp.getD a default
   insert a b mp := mp.insert a b
 
-instance {cmp : α → α → Ordering} [Inhabited β] : FinmapLike α β (Std.TreeMap α β cmp) where
+@[inline] instance {cmp : α → α → Ordering} [Inhabited β] : FinmapLike α β (Std.TreeMap α β cmp) where
   get mp a := mp.getD a default
   insert a b mp := mp.insert a b
 
-instance {cmp : α → α → Ordering} [Std.TransCmp cmp] [Inhabited β] : FinmapLike α β (Std.ExtTreeMap α β cmp) where
+@[inline] instance {cmp : α → α → Ordering} [Std.TransCmp cmp] [Inhabited β] : FinmapLike α β (Std.ExtTreeMap α β cmp) where
   get mp a := mp.getD a default
   insert a b mp := mp.insert a b
 

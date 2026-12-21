@@ -221,7 +221,7 @@ instance canonicalFieldRepresentationLawful
   -- set_get_idempotent := by
   --   introv ; simp +unfoldPartialApp [CanonicalField.set, FieldRepresentation.setSingle, FieldRepresentation.get, IteratedArrow.curry_uncurry]
 
-instance (priority := high + 1) instFieldRepresentationIndividual
+@[inline] instance (priority := high + 1) instFieldRepresentationIndividual
   : FieldRepresentation [] FieldCodomain FieldCodomain where
   get := id
   -- The pattern of an individual field matches its only entry.
