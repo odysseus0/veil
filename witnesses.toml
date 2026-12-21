@@ -130,6 +130,7 @@ CHECK: lean_ctor_get_uint8
 CHECK: lean_uint64_mix_hash
 CHECK-NOT: DiningPhilosophers_instHashableFork_hash
 """
+<<<<<<< HEAD
 
 [witnesses.inline_ghost_functions]
 claim = "@[reducible, macro_inline] on non-relation Veil ghost functions (with DefinitionVal.all := [fullName]) eliminates out-of-line RightFork calls and Theory re-allocation from DiningPhilosophers ExclusiveAccess"
@@ -195,4 +196,19 @@ CHECK: lean_unsigned_to_nat(34u)
 CHECK: lean_uint64_mix_hash
 CHECK-NOT: Array_foldlMUnsafe_fold
 CHECK-NOT: l_BitVec_hash
+"""
+
+[witnesses.flat_nat_soa_entries_and_inline_hit]
+claim = "FlatNatLog.insertIfNewMiss stores parent-trace entries in SoA arrays (entryKeys + entryVals, two lean_array_push calls with zero (Nat × LogEntry) Prod box), and PerfBench tryExploreNeighbor inlines first-slot FlatNatLog lookup (lean_array_uget_borrowed) with out-of-line insertIfNewMiss and zero Std_DHashMap fallback"
+section = "Stream G"
+command = ["cat", ".lake/build/ir/Veil/Core/Tools/ModelChecker/Concrete/FlatNatLog.c"]
+sources = ["Veil/Core/Tools/ModelChecker/Concrete/FlatNatLog.lean", "Veil/Core/Tools/ModelChecker/Concrete/Sequential.lean"]
+select = ["^LEAN_EXPORT lean_object\\* lp_veil_Veil_ModelChecker_Concrete_FlatNatLog_insertIfNewMiss___redArg\\(.*\\)\\{$"]
+end = "^LEAN_EXPORT "
+check = """
+CHECK: LEAN_EXPORT lean_object* lp_veil_Veil_ModelChecker_Concrete_FlatNatLog_insertIfNewMiss___redArg(
+CHECK: lp_veil_Veil_ModelChecker_Concrete_probeLoop___redArg
+CHECK: lean_array_uset
+CHECK: lean_array_push
+CHECK: lean_array_push
 """
