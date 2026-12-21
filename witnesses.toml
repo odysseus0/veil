@@ -62,7 +62,7 @@ claim = "OrdArray TSet.contains compiles to O(log n) 3-way binary search (ordArr
 section = "Stream B / Trial 1"
 command = ["cat", ".lake/build/ir/Veil/Frontend/Std.c"]
 sources = ["Veil/Util/SortedArray.lean", "Veil/Frontend/Std.lean"]
-select = ["^LEAN_EXPORT uint8_t lp_veil_Veil_instTSetOrdArray___redArg___lam__1\\("]
+select = ["^LEAN_EXPORT uint8_t lp_veil_Veil_instTSetOrdArray___redArg___lam__1\\(.*\\)\\{$"]
 end = "^}"
 check = """
 CHECK: LEAN_EXPORT uint8_t lp_veil_Veil_instTSetOrdArray___redArg___lam__1(
@@ -76,11 +76,25 @@ claim = "OrdArray TSet.insert uses 3-way binary search (ordArrayInsertPosAux) wi
 section = "Stream B / Trial 2"
 command = ["cat", ".lake/build/ir/Veil/Frontend/Std.c"]
 sources = ["Veil/Util/SortedArray.lean", "Veil/Frontend/Std.lean"]
-select = ["^LEAN_EXPORT lean_object\\* lp_veil_Veil_instTSetOrdArray___redArg___lam__3\\("]
+select = ["^LEAN_EXPORT lean_object\\* lp_veil_Veil_instTSetOrdArray___redArg___lam__3\\(.*\\)\\{$"]
 end = "^}"
 check = """
 CHECK: LEAN_EXPORT lean_object* lp_veil_Veil_instTSetOrdArray___redArg___lam__3(
 CHECK: lp_veil_OrdArray_ordArrayInsertPosAux___redArg
 CHECK-NOT: binInsert
 CHECK-NOT: Array_modify
+"""
+
+[witnesses.inline_derived_hashable]
+claim = "@[macro_inline] on non-recursive @[veil_decl] Hashable instances inlines Fork/Msg hashing directly into Std.DTreeMap.foldlM and List.foldl with zero out-of-line hash calls"
+section = "Stream B / Trial 3"
+command = ["cat", ".lake/build/ir/Benchmarks/PerfBench.c"]
+sources = ["Veil/Frontend/DSL/Module/Util/VeilDeclAttr.lean", "Veil/Util/Deriving.lean", "Veil/Frontend/DSL/State/Instances.lean"]
+select = ["^LEAN_EXPORT uint64_t lp_veil_Std_DTreeMap_Internal_Impl_foldlM___at___00Std_DTreeMap_Internal_Impl_foldl___at___00Veil_ModelChecker_Concrete_SequentialSearchContext_initial___at___00Veil_ModelChecker_Concrete_findReachable___at___00Benchmarks_PerfBench_runOracle_spec__52_spec__115_spec__180_spec__278\\(.*\\)\\{$"]
+end = "^}"
+check = """
+CHECK: LEAN_EXPORT uint64_t lp_veil_Std_DTreeMap_Internal_Impl_foldlM
+CHECK: lean_ctor_get_uint8
+CHECK: lean_uint64_mix_hash
+CHECK-NOT: DiningPhilosophers_instHashableFork_hash
 """
