@@ -279,6 +279,7 @@ def parseArgs (args : List String) : String × Nat × Nat × Nat × String :=
 
 end Benchmarks.PerfBench
 
+set_option maxHeartbeats 800000 in
 open Benchmarks.PerfBench in
 def main (args : List String) : IO Unit := do
   let (model, maxStates, runs, threads, shard) := parseArgs args
