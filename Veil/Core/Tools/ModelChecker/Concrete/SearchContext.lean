@@ -4,6 +4,7 @@ public import Veil.Core.Tools.ModelChecker.Concrete.Core
 public import Veil.Core.Tools.ModelChecker.Concrete.Subtypes
 public import Veil.Core.Tools.ModelChecker.Concrete.Containers
 public import Veil.Core.Tools.ModelChecker.Concrete.TraceRecovery
+public import Veil.Core.Tools.ModelChecker.Concrete.FlatNatLog
 public import Veil.Util.ShardedMapUInt
 
 public section
@@ -13,7 +14,8 @@ namespace Veil.ModelChecker.Concrete
 section Sequential
 
 /-- The state of a sequential search. Its log doubles as its seen set. -/
-structure SequentialSearchContext (σ κ σₕ : Type) (T : Type → Type) [fp : StateFingerprint σ σₕ] [LabelTable κ T] where
+structure SequentialSearchContext (σ κ σₕ : Type) (T : Type → Type)
+    [fp : StateFingerprint σ σₕ] [LabelTable κ T] [sl : SequentialLog σₕ] where
   base : BaseSearchContext σ κ σₕ
   /-- The `statesGenerated` counter of each label (unboxed scalar `Nat`s). -/
   statesGenerated : T Nat
@@ -21,19 +23,20 @@ structure SequentialSearchContext (σ κ σₕ : Type) (T : Type → Type) [fp :
   distinctStates : T Nat
   /-- The seen set, with how each seen state was first reached; `recoverTrace` rebuilds a
   counterexample trace from it. -/
-  log : Std.HashMap σₕ (LogEntry σₕ κ)
+  log : sl.Table κ
   queue : fQueue (QueueItem σₕ σ)
 
 /-- Combined per-label statistics, materialized on demand for progress reporting and tests. -/
 @[inline]
 def SequentialSearchContext.actionStats {σ κ σₕ : Type} {T : Type → Type}
-    [StateFingerprint σ σₕ] [LabelTable κ T]
+    [StateFingerprint σ σₕ] [LabelTable κ T] [SequentialLog σₕ]
     (sctx : SequentialSearchContext σ κ σₕ T) : T ActionStat :=
   LabelTable.zipWith (κ := κ) ActionStat.mk sctx.statesGenerated sctx.distinctStates
 
 variable {ρ σ κ σₕ : Type} {T : Type → Type}
   [fp : StateFingerprint σ σₕ]
   [LabelTable κ T]
+  [sl : SequentialLog σₕ]
   {th : ρ}
   (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th)
   (params : SearchParameters ρ σ)
@@ -58,6 +61,7 @@ structure SequentialSearchContextInvariants
   (sctx : SequentialSearchContext σ κ σₕ T)
 extends @SearchContextInvariants ρ σ κ σₕ fp th sys params (fun (x : σₕ) (st : σ) => ∃ d, ⟨x, st, d⟩ ∈ sctx.queue) (· ∈ sctx.log)
 where
+  log_wf : sl.WF sctx.log
   -- NOTE: should be strengthened to talk about depth, with this
   -- being a special case
   init_states_included : ∀ s ∈ sys.initStates, (fp.view s) ∈ sctx.log
@@ -70,7 +74,8 @@ the search has queued and the violations it has recorded. Kept apart from
 structure SequentialSearchContext.LogSound (sctx : SequentialSearchContext σ κ σₕ T)
     (rep : σₕ → Option σ) (dep : σₕ → Nat) : Prop
     extends BaseSearchContext.ViolationTerminationSound sys params sctx.base rep where
-  log_invs : LogInvariants sys (logLookup sctx.log) rep dep
+  log_wf : sl.WF sctx.log
+  log_invs : LogInvariants sys (sl.lookup sctx.log) rep dep
   queue_rep : ∀ item ∈ sctx.queue, rep item.fingerprint = some item.state
 
 abbrev LawfulSequentialSearchContext (stateInTransit : Option σ := .none) : Type :=

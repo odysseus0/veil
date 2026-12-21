@@ -9,7 +9,7 @@ public section
 namespace Veil.ModelChecker.Concrete
 open Veil fQueue
 
-variable {ρ σ κ σₕ : Type} {T : Type → Type} [fp : StateFingerprint σ σₕ] [LabelTable κ T]
+variable {ρ σ κ σₕ : Type} {T : Type → Type} [fp : StateFingerprint σ σₕ] [LabelTable κ T] [sl : SequentialLog σₕ]
   (params : SearchParameters ρ σ) (th : ρ)
 
 -- CHECK inline this later? seems a good target to inline
@@ -27,11 +27,12 @@ def SequentialSearchContext.tryExploreNeighbor
   : SequentialSearchContext σ κ σₕ T :=
   let ⟨ctx, sg, ds, log, sq⟩ := sctx
   let fingerprint := fp.view succ
-  if log.contains fingerprint then
-    ⟨ctx, LabelTable.inc label sg, ds, log, sq⟩
-  else
+  let (isNew, log') := sl.insertIfNew log fingerprint (fun () => .step fpSt label idx)
+  if isNew then
     ⟨ctx, LabelTable.inc label sg, LabelTable.inc label ds,
-      log.insert fingerprint (.step fpSt label idx), sq.enqueue ⟨fingerprint, succ, nextDepth⟩⟩
+      log', sq.enqueue ⟨fingerprint, succ, nextDepth⟩⟩
+  else
+    ⟨ctx, LabelTable.inc label sg, ds, log', sq⟩
 
 -- CHECK inline this later? seems a good target to inline
 -- @[inline, specialize]
@@ -95,7 +96,7 @@ def SequentialSearchContext.bfsStep
       ⟨ctx, sg, ds, log, q_tail⟩ newFrontierDepth
 
 /-- Monomorphic streaming fold function specialized for sequential BFS contexts. -/
-abbrev SequentialFoldTr (ρ σ κ σₕ : Type) (T : Type → Type) [StateFingerprint σ σₕ] [LabelTable κ T] :=
+abbrev SequentialFoldTr (ρ σ κ σₕ : Type) (T : Type → Type) [StateFingerprint σ σₕ] [LabelTable κ T] [SequentialLog σₕ] :=
   ρ → σ → SequentialSearchContext σ κ σₕ T →
   (Nat → SequentialSearchContext σ κ σₕ T → κ → σ → SequentialSearchContext σ κ σₕ T) →
   List (FailedTransition κ Int σ) →
@@ -195,21 +196,65 @@ theorem SequentialSearchContext.processSuccessors_preserves_invs
   | nil => simp ; assumption
   | cons x succs ih =>
     rcases x with ⟨⟨label, postState⟩, h⟩ ; dsimp [List.foldlIdx] ; apply ih
-    · fun_cases tryExploreNeighbor <;> dsimp at h_not_finished <;> simp [h_not_finished]
+    · rcases sctx with ⟨ctx, sg, ds, log, sq⟩
+      dsimp only [tryExploreNeighbor] at *
+      split <;> exact h_not_finished
     · clear ih
-      fun_cases tryExploreNeighbor
-      on_goal 1=> cases sctx_invs ; constructor <;> assumption
-      -- enqueue case
-      rename_i ctx sg ds log sq fingerprint h_not_seen ; subst fingerprint
-      simp at h_not_seen h_not_finished
-      rcases sctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_init_incl, h_q_emp, h_closed⟩ ; simp at h_q_sound
-      have h_post_reachable : sys.reachable postState :=
-        .step curr postState h_reachable ⟨label, h⟩
-      constructor ; on_goal 1=> constructor
-      all_goals dsimp only at * ; grind
+      rcases sctx with ⟨ctx, sg, ds, log, sq⟩
+      rcases sctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_wf, h_init_incl, h_q_emp, h_closed⟩
+      dsimp only [tryExploreNeighbor] at *
+      have hwf' := sl.insertIfNew_wf h_wf (fp.view postState) (fun () => .step fpSt label start)
+      cases hres : (sl.insertIfNew log (fp.view postState) (fun () => .step fpSt label start)).1 with
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        obtain ⟨-, hmem_eq, -⟩ := sl.insertIfNew_existing h_wf (fp.view postState) _ hres
+        constructor
+        · constructor
+          · intro x st hq
+            obtain ⟨hr, hm, hf⟩ := h_q_sound x st hq
+            exact ⟨hr, (hmem_eq x).mpr hm, hf⟩
+          · intro x hx
+            exact h_vis_sound x ((hmem_eq x).mp hx)
+        · exact hwf'
+        · intro s hs; exact (hmem_eq _).mpr (h_init_incl s hs)
+        · exact h_q_emp
+        · intro hinj hfin u hu hne hlog hnotq l v htr
+          exact (hmem_eq _).mpr (h_closed hinj hfin u hu hne ((hmem_eq _).mp hlog) hnotq l v htr)
+      | true =>
+        simp only [↓reduceIte]
+        obtain ⟨-, hmem_new, -⟩ := sl.insertIfNew_new h_wf (fp.view postState) _ hres
+        have h_post_reachable : sys.reachable postState :=
+          .step curr postState h_reachable ⟨label, h⟩
+        constructor
+        · constructor
+          · intro x st ⟨d, hd⟩
+            rw [fQueue.mem_enqueue_iff] at hd
+            rcases hd with hd | heq
+            · obtain ⟨hr, hm, hf⟩ := h_q_sound x st ⟨d, hd⟩
+              exact ⟨hr, (hmem_new x).mpr (Or.inl hm), hf⟩
+            · cases heq
+              exact ⟨h_post_reachable, (hmem_new _).mpr (Or.inr rfl), rfl⟩
+          · intro x hx
+            rcases (hmem_new x).mp hx with hm | rfl
+            · exact h_vis_sound x hm
+            · exact ⟨postState, h_post_reachable, rfl⟩
+        · exact hwf'
+        · intro s hs; exact (hmem_new _).mpr (Or.inl (h_init_incl s hs))
+        · intro hfin; simp [h_not_finished] at hfin
+        · intro hinj hfin u hu hne hlog hnotq l v htr
+          rcases (hmem_new _).mp hlog with hm | heq
+          · apply (hmem_new _).mpr; left
+            apply h_closed hinj hfin u hu hne hm _ l v htr
+            intro d hd
+            exact hnotq d ((fQueue.mem_enqueue_iff ..).mpr (Or.inl hd))
+          · exfalso
+            have hu_eq : u = postState := hinj hu h_post_reachable heq
+            subst hu_eq
+            exact hnotq (depth + 1) ((fQueue.mem_enqueue_iff ..).mpr (Or.inr rfl))
 
 theorem SequentialSearchContext.processSuccessors_add_to_seen
   {sctx : SequentialSearchContext σ κ σₕ T}
+  (hwf : sl.WF sctx.log)
   {fpSt depth start succs} :
   letI res := sctx.processSuccessors fpSt depth start succs
   ∀ l v, (l, v) ∈ succs ∨ fp.view v ∈ sctx.log → (fp.view v) ∈ res.log := by
@@ -218,10 +263,29 @@ theorem SequentialSearchContext.processSuccessors_add_to_seen
   | nil => simp
   | cons x succs ih =>
     rcases x with ⟨label, postState⟩
-    dsimp [processSuccessors, List.foldlIdx]
+    rcases sctx with ⟨ctx, sg, ds, log, sq⟩
+    dsimp [processSuccessors, List.foldlIdx, tryExploreNeighbor]
+    have hwf' := sl.insertIfNew_wf hwf (fp.view postState) (fun () => .step fpSt label start)
     intro l v hv
-    apply ih l v
-    fun_cases tryExploreNeighbor <;> dsimp only at * <;> grind
+    cases hres : (sl.insertIfNew log (fp.view postState) (fun () => .step fpSt label start)).1 with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨hmem_p, hmem_eq, -⟩ := sl.insertIfNew_existing hwf (fp.view postState) _ hres
+      apply ih hwf' l v
+      rcases hv with hmem | hlog
+      · rcases List.mem_cons.mp hmem with heq | htl
+        · cases heq; exact Or.inr ((hmem_eq _).mpr hmem_p)
+        · exact Or.inl htl
+      · exact Or.inr ((hmem_eq _).mpr hlog)
+    | true =>
+      simp only [↓reduceIte]
+      obtain ⟨-, hmem_new, -⟩ := sl.insertIfNew_new hwf (fp.view postState) _ hres
+      apply ih hwf' l v
+      rcases hv with hmem | hlog
+      · rcases List.mem_cons.mp hmem with heq | htl
+        · cases heq; exact Or.inr ((hmem_new _).mpr (Or.inr rfl))
+        · exact Or.inl htl
+      · exact Or.inr ((hmem_new _).mpr (Or.inl hlog))
 
 theorem SequentialSearchContext.bfsStep_preserves_invs
   {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
@@ -229,7 +293,7 @@ theorem SequentialSearchContext.bfsStep_preserves_invs
   (h_not_finished : sctx.base.hasFinished = false)
   (sctx_invs : SequentialSearchContextInvariants sys params .none sctx) :
   SequentialSearchContextInvariants sys params .none (sctx.bfsStep params th sys.tr) := by
-  rcases sctx with ⟨ctx, sg, ds, log, sq⟩ ; rcases sctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_init_incl, h_q_emp, h_closed⟩ ; dsimp only at * ; simp at h_q_sound
+  rcases sctx with ⟨ctx, sg, ds, log, sq⟩ ; rcases sctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_wf, h_init_incl, h_q_emp, h_closed⟩ ; dsimp only at * ; simp at h_q_sound
   simp [BaseSearchContext.hasFinished] at h_not_finished
   unfold SequentialSearchContext.bfsStep ; dsimp only
   rcases h_deq : sq.dequeue? with _ | ⟨⟨fpSt, curr, depth⟩, q_tail⟩ <;> dsimp only
@@ -267,8 +331,8 @@ theorem SequentialSearchContext.bfsStep_preserves_invs
     · grind
     · introv ; exact Transitions.mem_success_iff.symm
     · constructor ; on_goal 1=> constructor
-      all_goals dsimp only [isStableClosed] at * ; grind
-  · introv ; intro h1 ; apply SequentialSearchContext.processSuccessors_add_to_seen l v
+      all_goals dsimp only [isStableClosed] at * ; try solve | assumption | grind
+  · introv ; intro h1 ; apply SequentialSearchContext.processSuccessors_add_to_seen h_wf l v
     simp ; grind [Transitions.mem_success_iff]
 
 /-! ### The log: what it says about the queued states and the recorded violations -/
@@ -292,26 +356,49 @@ theorem SequentialSearchContext.processSuccessors_log_sound_mono
   | nil => exact ⟨rep, dep, fun _ _ h => h, hls⟩
   | cons x succs ih =>
     rcases x with ⟨⟨⟨label, succ⟩, idx⟩, hmem⟩
-    dsimp [List.foldl]
-    fun_cases tryExploreNeighbor
-    · apply ih <;> try assumption
-      rcases hls with ⟨⟨hv, hf⟩, hlog, hq⟩ ; exact ⟨⟨hv, hf⟩, hlog, hq⟩    -- `hls` is not affected by the changed fields
-    · rename_i ctx sg ds log sq fingerprint hnotseen ; subst fingerprint
-      rcases hls with ⟨⟨hv, hf⟩, hlog, hq⟩
-      dsimp only at *
-      simp at hnotseen
+    rcases sctx with ⟨ctx, sg, ds, log, sq⟩
+    rcases hls with ⟨⟨hv, hf⟩, hwf, hlog, hq⟩
+    dsimp only [List.foldl, tryExploreNeighbor] at *
+    have hwf' := sl.insertIfNew_wf hwf (fp.view succ) (fun () => .step fpSt label idx)
+    cases hres : (sl.insertIfNew log (fp.view succ) (fun () => .step fpSt label idx)).1 with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨-, -, hlook_eq⟩ := sl.insertIfNew_existing hwf (fp.view succ) _ hres
+      exact ih ⟨⟨hv, hf⟩, hwf', hlook_eq ▸ hlog, hq⟩ hrep
+    | true =>
+      simp only [↓reduceIte]
+      obtain ⟨hnotseen, -, hlook_new⟩ := sl.insertIfNew_new hwf (fp.view succ) _ hres
+      have hlook_none : sl.lookup log (fp.view succ) = none := by
+        cases hl : sl.lookup log (fp.view succ) with
+        | none => rfl
+        | some e => exact absurd ((sl.mem_iff_isSome_lookup hwf _).mpr (by rw [hl]; rfl)) hnotseen
+      have hrep_none : rep (fp.view succ) = none := by
+        cases hr : rep (fp.view succ) with
+        | none => rfl
+        | some s =>
+          have his := hlog.rep_mem (x := fp.view succ) (by rw [hr]; rfl)
+          rw [hlook_none] at his; cases his
       have hle : ∀ x s, rep x = some s → repUpdate rep (fp.view succ) succ x = some s := by
-        unfold repUpdate ; grind [LogInvariants.mem_of_rep_isSome]
+        intro x s hxs; unfold repUpdate
+        by_cases hxe : x = fp.view succ
+        · subst hxe; rw [hrep_none] at hxs; cases hxs
+        · have hkb : (x == fp.view succ) = false := beq_false_of_ne hxe
+          simp [hkb, hxs]
       have hls1 : SequentialSearchContext.LogSound sys params
           ⟨ctx, LabelTable.inc label sg, LabelTable.inc label ds,
-            log.insert (fp.view succ) (.step fpSt label idx), sq.enqueue ⟨fp.view succ, succ, depth + 1⟩⟩
+            (sl.insertIfNew log (fp.view succ) (fun () => .step fpSt label idx)).2,
+            sq.enqueue ⟨fp.view succ, succ, depth + 1⟩⟩
           (repUpdate rep (fp.view succ) succ) (depUpdate dep (fp.view succ) (dep fpSt + 1)) :=
         ⟨⟨fun v hv' => (hv v hv').mono sys hle, hf.mono sys hle⟩,
-         by rw [logLookup_insert] ; apply hlog.update_step <;> try trivial
+         hwf',
+         by rw [hlook_new] ; apply hlog.update_step <;> try trivial
             all_goals grind [List.mem_zipIdx_iff_getElem?],
-         fun item hi => by rw [fQueue.mem_enqueue_iff] at hi ; unfold repUpdate ; grind [LogInvariants.mem_of_rep_isSome]⟩
-      obtain ⟨rep', dep', hmono, hls'⟩ := ih hls1
-        (by unfold repUpdate ; grind [LogInvariants.mem_of_rep_isSome])
+         fun item hi => by
+           rw [fQueue.mem_enqueue_iff] at hi
+           rcases hi with hi | rfl
+           · exact hle _ _ (hq item hi)
+           · simp [repUpdate]⟩
+      obtain ⟨rep', dep', hmono, hls'⟩ := ih hls1 (hle fpSt curr hrep)
       exact ⟨rep', dep', fun x s hs => hmono x s (hle x s hs), hls'⟩
 
 theorem SequentialSearchContext.processSuccessors_log_sound
@@ -333,7 +420,7 @@ theorem SequentialSearchContext.processState_log_sound
   ∃ rep' dep', SequentialSearchContext.LogSound sys params
     (sctx.processState params th fpSt depth curr (sys.tr th curr) newFrontierDepth) rep' dep' := by
   rcases sctx with ⟨ctx, sg, ds, log, sq⟩
-  rcases hls with ⟨⟨hv, hf⟩, hlog, hq⟩ ; dsimp only at *
+  rcases hls with ⟨⟨hv, hf⟩, hwf, hlog, hq⟩ ; dsimp only at *
   have hsound := BaseSearchContext.processState_sound sys params (fpSt := fpSt) (curr := curr) ctx hrep hv hf
   have hsnd := BaseSearchContext.processState_snd params th fpSt curr (sys.tr th curr) ctx
   unfold SequentialSearchContext.processState ; dsimp only
@@ -342,9 +429,9 @@ theorem SequentialSearchContext.processState_log_sound
   dsimp only at *
   obtain ⟨hv', hf'⟩ := hsound
   rcases outcomesOpt with _ | succs
-  · exact ⟨rep, dep, ⟨hv', hf'⟩, hlog, hq⟩
+  · exact ⟨rep, dep, ⟨hv', hf'⟩, hwf, hlog, hq⟩
   · obtain rfl := hsnd _ rfl
-    exact processSuccessors_log_sound params th ⟨⟨hv', hf'⟩, hlog, hq⟩ hrep
+    exact processSuccessors_log_sound params th ⟨⟨hv', hf'⟩, hwf, hlog, hq⟩ hrep
 
 theorem SequentialSearchContext.bfsStep_log_sound
   {sctx : SequentialSearchContext σ κ σₕ T}
@@ -354,12 +441,12 @@ theorem SequentialSearchContext.bfsStep_log_sound
   rcases sctx with ⟨ctx, sg, ds, log, sq⟩
   unfold bfsStep ; dsimp only
   rcases hdeq : sq.dequeue? with _ | ⟨⟨fpSt, curr, depth⟩, q_tail⟩ <;> dsimp only
-  · rcases hls with ⟨⟨hv, _⟩, hlog, hq⟩ ; dsimp only at *
-    exact ⟨rep, dep, ⟨hv, by simp [TerminationSound]⟩, hlog, hq⟩
+  · rcases hls with ⟨⟨hv, _⟩, hwf, hlog, hq⟩ ; dsimp only at *
+    exact ⟨rep, dep, ⟨hv, by simp [TerminationSound]⟩, hwf, hlog, hq⟩
   · have hmem : (⟨fpSt, curr, depth⟩ : QueueItem σₕ σ) ∈ sq := fQueue.mem_of_dequeue _ _ _ hdeq
     have hrep := hls.queue_rep _ hmem
     have hls' : SequentialSearchContext.LogSound sys params ⟨ctx, sg, ds, log, q_tail⟩ rep dep :=
-      ⟨hls.toViolationTerminationSound, hls.log_invs,
+      ⟨hls.toViolationTerminationSound, hls.log_wf, hls.log_invs,
         fun item hitem => hls.queue_rep item (fQueue.mem_of_mem_dequeue_tail _ _ _ _ hdeq hitem)⟩
     exact processState_log_sound params th hls' hrep
 
@@ -389,7 +476,7 @@ private theorem processSuccessors_base_eq
 private theorem processSuccessors_with_base
     (fpSt : σₕ) (depth start : Nat) (succs : List (κ × σ))
     (ctx₁ ctx₂ : BaseSearchContext σ κ σₕ) (sg ds : T Nat)
-    (log : Std.HashMap σₕ (LogEntry σₕ κ)) (sq : fQueue (QueueItem σₕ σ)) :
+    (log : sl.Table κ) (sq : fQueue (QueueItem σₕ σ)) :
     let res := (SequentialSearchContext.mk ctx₁ sg ds log sq).processSuccessors fpSt depth start succs
     (SequentialSearchContext.mk ctx₂ sg ds log sq).processSuccessors fpSt depth start succs =
       ⟨ctx₂, res.statesGenerated, res.distinctStates, res.log, res.queue⟩ := by
@@ -495,8 +582,8 @@ theorem SequentialSearchContext.bfsStepStreaming_preserves_invs
           simpa [hcomm] using hstep
         · dsimp only
           simp [BaseSearchContext.hasFinished] at h_not_finished
-          rcases sctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_init_incl, h_q_emp, h_closed⟩
-          simp only at h_q_sound h_vis_sound h_init_incl h_q_emp h_closed
+          rcases sctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_wf, h_init_incl, h_q_emp, h_closed⟩
+          simp only at h_q_sound h_vis_sound h_wf h_init_incl h_q_emp h_closed
           have h_curr_mem : (⟨fpSt, curr, depth⟩ : QueueItem σₕ σ) ∈ sq := fQueue.mem_of_dequeue _ _ _ h_deq
           have h_curr_reach : sys.reachable curr := (h_q_sound fpSt curr ⟨depth, h_curr_mem⟩).1
           have h_qtail_invs : SequentialSearchContextInvariants sys params (.some curr) ⟨ctx, sg, ds, log, q_tail⟩ := by
@@ -505,6 +592,7 @@ theorem SequentialSearchContext.bfsStepStreaming_preserves_invs
               · intro x st ⟨d, hd⟩
                 exact h_q_sound x st ⟨d, fQueue.mem_of_mem_dequeue_tail _ _ _ _ h_deq hd⟩
               · exact h_vis_sound
+            · exact h_wf
             · exact h_init_incl
             · intro hfin; simp [h_not_finished] at hfin
             · intro hinj hfin u hu hne hlog hnotq l v htr
@@ -517,9 +605,10 @@ theorem SequentialSearchContext.bfsStepStreaming_preserves_invs
             (fpSt := fpSt) (depth := depth)
             h_not_finished 0 curr h_curr_reach (fun _ _ => Transitions.mem_success_iff.symm) h_qtail_invs
           rw [hres] at h_succ_invs
-          rcases h_succ_invs with ⟨⟨hqs', hvs'⟩, hinit', -, -⟩
+          rcases h_succ_invs with ⟨⟨hqs', hvs'⟩, hwf', hinit', -, -⟩
           constructor
           · exact ⟨hqs', hvs'⟩
+          · exact hwf'
           · exact hinit'
           · intro h; simp at h
           · intro _ h; simp at h
@@ -620,7 +709,7 @@ theorem SequentialSearchContext.bfsStepStreaming_log_sound
           have hmem : (⟨fpSt, curr, depth⟩ : QueueItem σₕ σ) ∈ sq := fQueue.mem_of_dequeue _ _ _ h_deq
           have hrep : rep fpSt = some curr := hls.queue_rep _ hmem
           have hls_tail : SequentialSearchContext.LogSound sys params ⟨ctx, sg, ds, log, q_tail⟩ rep dep :=
-            ⟨hls.toViolationTerminationSound, hls.log_invs,
+            ⟨hls.toViolationTerminationSound, hls.log_wf, hls.log_invs,
               fun item hitem => hls.queue_rep item (fQueue.mem_of_mem_dequeue_tail _ _ _ _ h_deq hitem)⟩
           obtain ⟨rep', dep', hmono, hls'⟩ :=
             SequentialSearchContext.processSuccessors_log_sound_mono params th hls_tail hrep
@@ -629,7 +718,7 @@ theorem SequentialSearchContext.bfsStepStreaming_log_sound
           have hchk_sound := checkViolationsAndMaybeTerminate_sound sys params (fpSt := fpSt) (curr := curr) ctx.completedDepth hrep'
           rw [hchk] at hchk_sound
           obtain ⟨hvio_new, hterm_new⟩ := hchk_sound
-          refine ⟨rep', dep', ⟨?_, ?_⟩, hls'.log_invs, hls'.queue_rep⟩
+          refine ⟨rep', dep', ⟨?_, ?_⟩, hls'.log_wf, hls'.log_invs, hls'.queue_rep⟩
           · intro v hv
             rcases List.mem_append.mp hv with hv | hv
             · exact hvio_new v hv
@@ -706,15 +795,15 @@ def breadthFirstSearchSequential.loop {m : Type → Type}
       if ctx'.finished.isSome then
         trySetViolationFound progressInstanceId ctx'
       if ctx'.currentFrontierDepth > oldFrontierDepth then
-        updateProgressDuringBFS progressInstanceId ctx' (LabelTable.zipWith (κ := κ) ActionStat.mk sg' ds') sq'.size log'.size
+        updateProgressDuringBFS progressInstanceId ctx' (LabelTable.zipWith (κ := κ) ActionStat.mk sg' ds') sq'.size (sl.size log')
       let sctx : LawfulSequentialSearchContext (fp := fp) sys params := Subtype.mk ⟨ctx', sg', ds', log', sq'⟩ (heq.symm ▸ h_sctx')
-      if maxStates > 0 && log'.size >= maxStates && !ctx'.finished.isSome then
-        return sctx.setReachedStateBound params log'.size
+      if maxStates > 0 && sl.size log' >= maxStates && !ctx'.finished.isSome then
+        return sctx.setReachedStateBound params (sl.size log')
       let nextSteps := stepsSinceCheck + 1
       if nextSteps < 4096 then
         breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx lastUpdateTime nextSteps
       else
-        let newtime? ← checkCancellationWithPeriodicUpdate progressInstanceId lastUpdateTime updateTimeInterval cancelToken ctx' (LabelTable.zipWith (κ := κ) ActionStat.mk sg' ds') sq'.size log'.size
+        let newtime? ← checkCancellationWithPeriodicUpdate progressInstanceId lastUpdateTime updateTimeInterval cancelToken ctx' (LabelTable.zipWith (κ := κ) ActionStat.mk sg' ds') sq'.size (sl.size log')
         match newtime? with
         | .updateTime t => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx t 0
         | .searchCancelled => return sctx.setCancelled params
@@ -743,7 +832,7 @@ def breadthFirstSearchSequential {m : Type → Type}
     updateTimeInterval progressInstanceId cancelToken maxStates
     (Subtype.mk (SequentialSearchContext.initial sys) (SequentialSearchContext.initial_invs sys params)) 0 0
   let ⟨⟨⟨ctx, sg, ds, log, sq⟩, _⟩, _⟩ := res
-  updateProgressDuringBFS progressInstanceId ctx (LabelTable.zipWith (κ := κ) ActionStat.mk sg ds) sq.size log.size
+  updateProgressDuringBFS progressInstanceId ctx (LabelTable.zipWith (κ := κ) ActionStat.mk sg ds) sq.size (sl.size log)
   return res
 
 end Veil.ModelChecker.Concrete

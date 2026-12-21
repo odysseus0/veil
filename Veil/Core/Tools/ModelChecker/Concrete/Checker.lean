@@ -93,7 +93,7 @@ variable {ρ σ κ σₕ α : Type} {m : Type → Type}
   -- the search runs without: the picks of a counterexample trace come from it. It is a thunk, so
   -- that it is built only when there is a trace.
   (pickSource : Unit → PickSource σ κ)
-  [fp : StateFingerprint σ σₕ] {ShardOf : Type → Type} [Membership σₕ (ShardOf (LogEntry σₕ κ))]
+  [fp : StateFingerprint σ σₕ] [sl : SequentialLog σₕ] {ShardOf : Type → Type} [Membership σₕ (ShardOf (LogEntry σₕ κ))]
   [MapShard σₕ (LogEntry σₕ κ) (ShardOf (LogEntry σₕ κ))] [Repr σₕ] [Inhabited σₕ]
   (params : SearchParameters ρ σ)
   (parallelCfg : Option ParallelConfig)
@@ -114,7 +114,7 @@ private def runFindReachableThen {ρ σ κ σₕ α : Type} {m : Type → Type}
   {th : ρ}
   (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th)
   (pickSource : Unit → PickSource σ κ)
-  [fp : StateFingerprint σ σₕ] {ShardOf : Type → Type} [Membership σₕ (ShardOf (LogEntry σₕ κ))]
+  [fp : StateFingerprint σ σₕ] [sl : SequentialLog σₕ] {ShardOf : Type → Type} [Membership σₕ (ShardOf (LogEntry σₕ κ))]
   [MapShard σₕ (LogEntry σₕ κ) (ShardOf (LogEntry σₕ κ))] [Repr σₕ] [Inhabited σₕ]
   (params : SearchParameters ρ σ)
   (parallelCfg : Option ParallelConfig)
@@ -131,7 +131,7 @@ private def runFindReachableThen {ρ σ κ σₕ α : Type} {m : Type → Type}
     return (← keepingThen mctx (finish result)).1
   | none => do
     let ⟨sctx, h_fin⟩ ← breadthFirstSearchSequential (σₕ := σₕ) params sys 60000 progressInstanceId cancelToken folder
-    let result := searchResult sys pickSource params sctx.val.base (logLookup sctx.val.log) sctx.val.log.size
+    let result := searchResult sys pickSource params sctx.val.base (sl.lookup sctx.val.log) (sl.size sctx.val.log)
       (sctx.property.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.log_invs, h.toViolationTerminationSound⟩) h_fin
     return (← keepingThen sctx (finish result)).1
 
