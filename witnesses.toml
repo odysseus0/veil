@@ -161,6 +161,7 @@ CHECK: switch(lean_obj_tag(
 CHECK-NOT: Paxos_instOrdMsg_ord
 CHECK-NOT: lean_nat_shiftr
 """
+<<<<<<< HEAD
 
 # ==============================================================================
 # Stream E: Packed State Ops (UInt64 BitVecAsFinset/ArrayAsFinset/BitVecAsFinmap,
@@ -211,4 +212,20 @@ CHECK: lp_veil_Veil_ModelChecker_Concrete_probeLoop___redArg
 CHECK: lean_array_uset
 CHECK: lean_array_push
 CHECK: lean_array_push
+"""
+
+[witnesses.streaming_pick_fold]
+claim = "Streaming foldMultiExec pushes transition folds through MonadFlatMap'.opMap picks, eliminates pick logging, and compiles veil_let to plain let bindings: Paxos.Phase2a.ext.fold calls List.foldl directly with zero List_flatMapTR_go, zero Array_appendList, zero List_unattach, and zero foldMultiExecLoop"
+section = "Stream H / Trial 1"
+command = ["cat", ".lake/build/ir/Benchmarks/PerfBench.c"]
+sources = ["Veil/Frontend/DSL/Action/Extract.lean"]
+select = ["^LEAN_EXPORT lean_object\\* lp_veil_Paxos_Phase2a_ext_fold___at___00Benchmarks_PerfBench_benchPaxos2_spec__32___redArg\\(.*\\)\\{$"]
+end = "^LEAN_EXPORT "
+check = """
+CHECK: LEAN_EXPORT lean_object* lp_veil_Paxos_Phase2a_ext_fold___at___00Benchmarks_PerfBench_benchPaxos2_spec__32___redArg(
+CHECK: lp_veil_List_foldl___at___00Paxos_Phase2a_ext_fold___at___00Benchmarks_PerfBench_benchPaxos2_spec__32_spec__61___redArg
+CHECK-NOT: List_flatMapTR_go
+CHECK-NOT: Array_appendList
+CHECK-NOT: List_unattach
+CHECK-NOT: foldMultiExecLoop
 """
