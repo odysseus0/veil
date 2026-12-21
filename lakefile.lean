@@ -152,6 +152,11 @@ lean_exe packed_german {
   buildType := .relWithDebInfo
 }
 
+lean_exe state_access_tpc {
+  root := `Benchmarks.StateAccessTpc
+  buildType := .relWithDebInfo
+}
+
 /-- Compile C emitted by Veil's execution commands using this workspace's native dependencies. -/
 script veilModelCheckBuild args do
   let [sourceFile, buildDir] := args

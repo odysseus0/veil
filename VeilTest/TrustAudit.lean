@@ -1,6 +1,7 @@
 module
 
 import Veil
+import Veil.Frontend.DSL.State.StateAccess
 import Veil.Core.Tools.ModelChecker.Packed.Simulation
 import VeilTest.TrustAuditControl
 
@@ -102,7 +103,8 @@ def run : CoreM Unit := do
     mustBeClean "packed2P  Packed.runPacked2Par               " [``Veil.ModelChecker.Packed.runPacked2Par],
     mustBeClean "packedSim Packed.Packed1/2Refinement.safety  " [
       ``Veil.ModelChecker.Packed.Packed1Refinement.safety_of_packed,
-      ``Veil.ModelChecker.Packed.Packed2Refinement.safety_of_packed
+      ``Veil.ModelChecker.Packed.Packed2Refinement.safety_of_packed,
+      ``Veil.StateAccess.setField_preserves_rel
     ],
     mustBeDirty "CONTROL   VeilTest.TrustAudit.checkFairTraced" [``VeilTest.TrustAudit.checkFairTraced]
   ].foldlM (fun acc m => do return acc.push (← m)) (#[] : Array Bool)

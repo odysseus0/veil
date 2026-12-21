@@ -1,0 +1,34 @@
+witness: no_iterated_prod_wrapper
+claim: Non-recursive IteratedProd.toIteratedProd' + arity 0..3 FinmapLike.setSingle' + @[macro_inline] instFieldRepresentation eliminates all toIteratedProd' wrapper calls from generated TwoPhaseCommit transitions
+toolchain: cat: illegal option -- -
+source: Veil/Frontend/DSL/State/Types.lean sha256 72e4fd7e814827d6c07124e30931c46481ecbfc2fd985a5f2862694029c926f1
+source: Veil/Frontend/DSL/State/Concrete.lean sha256 f62ff19d56183d2f54290f35a8436d3062602750a2af6d01a193f5f6a1d020bb
+command: cat .lake/build/ir/Examples/TLA/TwoPhaseCommit.c
+selected: ^LEAN_EXPORT lean_object\* lp_veil_TwoPhaseCommit_RMPrepare_ext_fold___redArg\(.*\)\{$
+LEAN_EXPORT lean_object* lp_veil_TwoPhaseCommit_RMPrepare_ext_fold___redArg(lean_object* v_RMStateType__dec__eq_7263_, lean_object* v_RMStateType__Enum_7264_, lean_object* v_inst_7265_, lean_object* v_00_u03c3__sub_7266_, lean_object* v_rm_7267_, lean_object* v_____veil__st_7268_, lean_object* v_____veil__l_7269_, lean_object* v_____veil__acc_7270_, lean_object* v_____veil__onS_7271_){
+_start:
+{
+lean_object* v_setIn_7272_; lean_object* v_getFrom_7273_; lean_object* v___x_7274_; lean_object* v_equiv_7275_; lean_object* v_rmState_7276_; lean_object* v_tmState_7277_; lean_object* v_tmPrepared_7278_; lean_object* v_msgPrepared_7279_; lean_object* v_msgCommit_7280_; lean_object* v_msgAbort_7281_; lean_object* v___x_7283_; uint8_t v_isShared_7284_; uint8_t v_isSharedCheck_7326_; 
+v_setIn_7272_ = lean_ctor_get(v_00_u03c3__sub_7266_, 0);
+lean_inc(v_setIn_7272_);
+v_getFrom_7273_ = lean_ctor_get(v_00_u03c3__sub_7266_, 1);
+lean_inc_n(v_getFrom_7273_, 2);
+lean_dec_ref(v_00_u03c3__sub_7266_);
+lean_inc(v_____veil__st_7268_);
+v___x_7274_ = lean_apply_1(v_getFrom_7273_, v_____veil__st_7268_);
+v_equiv_7275_ = lean_ctor_get(v_inst_7265_, 1);
+lean_inc_ref(v_equiv_7275_);
+lean_dec_ref(v_inst_7265_);
+v_rmState_7276_ = lean_ctor_get(v___x_7274_, 0);
+v_tmState_7277_ = lean_ctor_get(v___x_7274_, 1);
+v_tmPrepared_7278_ = lean_ctor_get(v___x_7274_, 2);
+v_msgPrepared_7279_ = lean_ctor_get(v___x_7274_, 3);
+v_msgCommit_7280_ = lean_ctor_get(v___x_7274_, 4);
+v_msgAbort_7281_ = lean_ctor_get(v___x_7274_, 5);
+v_isSharedCheck_7326_ = !lean_is_exclusive(v___x_7274_);
+if (v_isSharedCheck_7326_ == 0)
+{
+v___x_7283_ = v___x_7274_;
+v_isShared_7284_ = v_isSharedCheck_7326_;
+goto v_resetjp_7282_;
+}

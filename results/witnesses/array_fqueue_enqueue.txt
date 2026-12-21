@@ -1,0 +1,48 @@
+witness: array_fqueue_enqueue
+claim: fQueue.enqueue pushes onto a flat Array (lean_array_push) with zero List.cons allocation
+toolchain: cat: illegal option -- -
+source: Veil/Core/Tools/ModelChecker/Concrete/Containers.lean sha256 7710ee9ad63bf18c392dd3e5ea58cf2cec7231af4dc0e606d4f43622f6c08d5b
+command: cat .lake/build/ir/Veil/Core/Tools/ModelChecker/Concrete/Containers.c
+selected: ^LEAN_EXPORT lean_object\* lp_veil_fQueue_enqueue___redArg\(
+LEAN_EXPORT lean_object* lp_veil_fQueue_enqueue___redArg(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_enqueue(lean_object*, lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_dequeue_x3f___redArg(lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_dequeue_x3f(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_dequeueD___redArg(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_dequeueD(lean_object*, lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_instRepr___redArg___lam__0(lean_object*, lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_instRepr___redArg___lam__0___boxed(lean_object*, lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_instRepr___redArg(lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_instRepr(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_instToJson___redArg___lam__0(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_instToJson___redArg(lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_instToJson(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_instDisplay___redArg___lam__0(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_instDisplay___redArg___lam__1(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_instDisplay___redArg(lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_instDisplay(lean_object*, lean_object*);
+LEAN_EXPORT uint8_t lp_veil_fQueue_isEmpty___redArg(lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_isEmpty___redArg___boxed(lean_object*);
+LEAN_EXPORT uint8_t lp_veil_fQueue_isEmpty(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_isEmpty___boxed(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_size___redArg(lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_size___redArg___boxed(lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_size(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_size___boxed(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_toArray___redArg(lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_toArray(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_ofList___redArg(lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_ofList(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_ofListWithKnownLength___redArg(lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_ofListWithKnownLength(lean_object*, lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil_fQueue_ofListWithKnownLength___boxed(lean_object*, lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil___private_Veil_Core_Tools_ModelChecker_Concrete_Containers_0__fQueue_dequeue_x3f__spec_match__1_splitter___redArg(lean_object*, lean_object*, lean_object*);
+LEAN_EXPORT lean_object* lp_veil___private_Veil_Core_Tools_ModelChecker_Concrete_Containers_0__fQueue_dequeue_x3f__spec_match__1_splitter(lean_object*, lean_object*, lean_object*, lean_object*, lean_object*);
+static lean_object* _init_lp_veil_fQueue_h__head___autoParam___closed__12(void){
+_start:
+{
+lean_object* v___x_27_; lean_object* v___x_28_; 
+v___x_27_ = ((lean_object*)(lp_veil_fQueue_h__head___autoParam___closed__10));
+v___x_28_ = l_Lean_mkAtom(v___x_27_);
+return v___x_28_;
+}
