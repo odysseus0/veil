@@ -8,24 +8,29 @@ meta import Veil.Util.Tactics
 @[expose] public section
 
 
-/-- Functional Queue, from https://vfoley.xyz/functional-queues. -/
+/-- Flat `Array`-backed FIFO queue with amortized O(1) enqueue/dequeue, zero per-item `List.cons`
+allocations, and iterative (non-recursive) destruction so million-element frontiers never overflow
+the C stack. -/
 structure fQueue (α : Type) where
-  front : List α
-  back : List α
-  sz : Nat := 0
-  h_sz : sz = front.length + back.length := by decide
+  data : Array α
+  head : Nat := 0
+  h_head : head ≤ data.size := by omega
 
 namespace fQueue
 
-instance : Membership α (fQueue α) where
-  mem q x := x ∈ q.front ∨ x ∈ q.back
+@[grind]
+def toList {α} (q : fQueue α) : List α :=
+  q.data.toList.drop q.head
 
-def empty {α} : fQueue α := ⟨[], [], 0, rfl⟩
+instance : Membership α (fQueue α) where
+  mem q x := x ∈ q.toList
+
+def empty {α} : fQueue α := ⟨#[], 0, Nat.le_refl 0⟩
 
 instance {α} : Inhabited (fQueue α) := ⟨empty⟩
 
 instance [BEq α] : BEq (fQueue α) where
-  beq q1 q2 := q1.front == q2.front && q1.back == q2.back
+  beq q1 q2 := q1.data.toList == q2.data.toList && q1.head == q2.head
 
 private instance [BEq α] [PartialEquivBEq α] : PartialEquivBEq (List α) where
   symm {l1 l2} h := by
@@ -67,86 +72,60 @@ private instance [BEq α] [ReflBEq α] : ReflBEq (List α) where
 
 instance [BEq α] [EquivBEq α] : EquivBEq (fQueue α) where
   symm {a b} h := by
-    change (b.front == a.front && b.back == a.back) = true
-    have h : (a.front == b.front && a.back == b.back) = true := h
+    change (b.data.toList == a.data.toList && b.head == a.head) = true
+    have h : (a.data.toList == b.data.toList && a.head == b.head) = true := h
     simp only [Bool.and_eq_true] at h ⊢
-    exact ⟨(BEq.comm (α := List α) ▸ h.1 :), (BEq.comm (α := List α) ▸ h.2 :)⟩
+    exact ⟨(BEq.comm (α := List α) ▸ h.1 :), BEq.symm h.2⟩
   trans {a b c} h1 h2 := by
-    change (a.front == c.front && a.back == c.back) = true
-    have h1 : (a.front == b.front && a.back == b.back) = true := h1
-    have h2 : (b.front == c.front && b.back == c.back) = true := h2
+    change (a.data.toList == c.data.toList && a.head == c.head) = true
+    have h1 : (a.data.toList == b.data.toList && a.head == b.head) = true := h1
+    have h2 : (b.data.toList == c.data.toList && b.head == c.head) = true := h2
     simp only [Bool.and_eq_true] at h1 h2 ⊢
-    exact ⟨BEq.trans (α := List α) h1.1 h2.1, BEq.trans (α := List α) h1.2 h2.2⟩
+    exact ⟨BEq.trans (α := List α) h1.1 h2.1, BEq.trans h1.2 h2.2⟩
   rfl {a} := by
-    change (a.front == a.front && a.back == a.back) = true
+    change (a.data.toList == a.data.toList && a.head == a.head) = true
     simp
 
 instance [BEq α] [LawfulBEq α] : LawfulBEq (fQueue α) where
   eq_of_beq {q1 q2} h := by
-    rcases q1 with ⟨f1, b1, s1, hs1⟩
-    rcases q2 with ⟨f2, b2, s2, hs2⟩
-    change (f1 == f2 && b1 == b2) = true at h
+    rcases q1 with ⟨d1, h1, hp1⟩
+    rcases q2 with ⟨d2, h2, hp2⟩
+    change (d1.toList == d2.toList && h1 == h2) = true at h
     rw [Bool.and_eq_true] at h
-    have hf := eq_of_beq h.1; have hb := eq_of_beq h.2
-    subst hf; subst hb
-    have : s1 = s2 := by omega
-    subst this; rfl
+    have hd : d1 = d2 := Array.ext' (eq_of_beq h.1)
+    have hh := eq_of_beq h.2
+    subst hd; subst hh; rfl
 
 instance [Hashable α] : Hashable (fQueue α) where
-  hash q :=
-    -- Step 1: hash front left-to-right
-    let h1 := q.front.foldl (init := 0) fun acc x => mixHash acc (hash x)
-    -- Step 2: continue hashing rear right-to-left (= rear.reverse order)
-    q.back.foldr (init := h1) fun x acc => mixHash acc (hash x)
+  hash q := mixHash (hash q.data) (hash q.head)
 
 instance [BEq α] [Hashable α] [LawfulBEq α] [LawfulHashable α] : LawfulHashable (fQueue α) where
   hash_eq {q1 q2} h := by
-    rcases q1 with ⟨f1, b1, s1, hs1⟩
-    rcases q2 with ⟨f2, b2, s2, hs2⟩
-    change (f1 == f2 && b1 == b2) = true at h
-    rw [Bool.and_eq_true] at h
-    have hf := eq_of_beq h.1; have hb := eq_of_beq h.2
-    subst hf; subst hb; rfl
+    have := eq_of_beq h
+    subst this; rfl
 
-@[grind]
-def norm {α} (q : fQueue α) : fQueue α :=
-  match hf : q.front with
-  | []    => ⟨q.back.reverse, [], q.sz, by simp [q.h_sz, hf, List.length_reverse]⟩
-  | _::_  => q
-
-@[simp]
-theorem norm_sz {α} (q : fQueue α) : (norm q).sz = q.sz := by
-  unfold norm
-  split <;> rfl
-
-@[grind]
+@[inline, grind]
 def enqueue {α} (q : fQueue α) (x : α) : fQueue α :=
-  ⟨q.front, x :: q.back, q.sz + 1, by simp [q.h_sz, List.length_cons]; omega⟩ -- O(1)
+  ⟨q.data.push x, q.head, by have := q.h_head; simp [Array.size_push]; omega⟩
 
-@[grind]
+@[inline, grind]
 def dequeue? {α} (q : fQueue α) : Option (α × fQueue α) :=
-  let nq := norm q
-  match hf : nq.front with
-  | []        => none
-  | x :: xs   => some (x, ⟨xs, nq.back, q.sz - 1, by
-      have h1 := nq.h_sz
-      have h2 : nq.sz = q.sz := norm_sz q
-      simp only [hf, List.length_cons] at h1
-      omega⟩)
+  if h : q.head < q.data.size then
+    let x := q.data[q.head]
+    let head' := q.head + 1
+    let q' : fQueue α :=
+      if head' ≥ 1024 && head' * 2 ≥ q.data.size then
+        ⟨q.data.extract head' q.data.size, 0, Nat.zero_le _⟩
+      else
+        ⟨q.data, head', by omega⟩
+    some (x, q')
+  else
+    none
 
 def dequeueD {α} [Inhabited α] (q : fQueue α) : α × fQueue α :=
-  let nq := norm q
-  match hf : nq.front with
-  | []        => (default, nq)
-  | x :: xs   => (x, ⟨xs, nq.back, q.sz - 1, by
-      have h1 := nq.h_sz
-      have h2 : nq.sz = q.sz := norm_sz q
-      simp only [hf, List.length_cons] at h1
-      omega⟩)
-
-@[grind]
-def toList {α} (q : fQueue α) : List α :=
-  q.front ++ q.back.reverse
+  match q.dequeue? with
+  | some p => p
+  | none => (default, q)
 
 instance [Repr α] : Repr (fQueue α) where
   reprPrec q p := reprPrec q.toList p
@@ -158,78 +137,27 @@ instance [Lean.ToJson α] : Lean.ToJson (fQueue α) where
 instance [Veil.Display α] : Veil.Display (fQueue α) where
   display q := Veil.Display.display q.toList
 
-@[grind]
-def isEmpty {α} (q : fQueue α) : Bool := q.sz = 0
+@[inline, grind]
+def isEmpty {α} (q : fQueue α) : Bool := q.head == q.data.size
 
--- FIXME: Why not just name `sz` as `size` in the structure definition?
-@[grind]
-def size {α} (q : fQueue α) : Nat := q.sz
+@[inline, grind]
+def size {α} (q : fQueue α) : Nat := q.data.size - q.head
 
 @[grind]
 def toArray {α} (q : fQueue α) : Array α :=
-  -- CHECK Is there an implementation with better complexity
-  q.front.toArray ++ q.back.toArray.reverse
+  q.data.extract q.head q.data.size
 
 @[grind]
 def ofList {α} (xs : List α) : fQueue α :=
-  ⟨xs, [], xs.length, rfl⟩
+  ⟨xs.toArray, 0, Nat.zero_le _⟩
 
-def ofListWithKnownLength {α} (xs : List α) (len : { n : Nat // n = xs.length }) : fQueue α :=
-  ⟨xs, [], len.val, len.property⟩
+def ofListWithKnownLength {α} (xs : List α) (_len : { n : Nat // n = xs.length }) : fQueue α :=
+  ofList xs
 
 @[simp] theorem ofListWithKnownLength_eq_ofList {α} (xs : List α)
-    (len : { n : Nat // n = xs.length }) : ofListWithKnownLength xs len = ofList xs := by
-  rcases len with ⟨n, rfl⟩ ; rfl
+    (len : { n : Nat // n = xs.length }) : ofListWithKnownLength xs len = ofList xs := rfl
 
-/-- Enqueue multiple elements, maintaining FIFO order. O(|items|). -/
-def enqueueBatch {α} (q : fQueue α) (items : List α) : fQueue α :=
-  ⟨q.front, items.reverseAux q.back, q.sz + items.length, by
-    simp [List.reverseAux_eq, List.length_append, List.length_reverse, q.h_sz]
-    omega⟩
-
-/-- Dequeue up to `n` elements. Returns dequeued elements (in FIFO order)
-    and the remaining queue. O(min(n, sz)) amortized. -/
-def dequeueBatch {α} (q : fQueue α) (n : Nat) : List α × fQueue α :=
-  if h : q.sz ≤ n then
-    -- Not enough elements — return everything
-    (q.toList, ⟨[], [], 0, rfl⟩)
-  else
-    -- q.sz > n: will dequeue exactly n elements
-    let res := q.front.splitAt n
-    match h' : res with
-    | (fromFront, frontRest) =>
-      let nFront := fromFront.length
-      if h'' : nFront ≥ n then
-        -- Got all n from front
-        (fromFront, ⟨frontRest, q.back, q.sz - n, by
-          rcases q with ⟨f, b, sz, h_sz⟩
-          subst res nFront ; dsimp only at *
-          grind
-          ⟩)
-      else
-        -- front had < n, need (n - nFront) more from back.
-        -- Since q.sz > n, back has enough → result size = q.sz - n.
-        let res' := q.back.reverse.splitAt (n - nFront)
-        match h''' : res' with
-        | (fromBack, backRest) =>
-          (fromFront ++ fromBack, ⟨backRest, [], q.sz - n, by
-            rcases q with ⟨f, b, sz, h_sz⟩
-            subst res nFront ; dsimp only at *
-            grind⟩)
-
--- ## Functional correctness of the functional queue
-
-@[simp, grind =]
-theorem norm_toList {α} (q : fQueue α) :
-    fQueue.toList (fQueue.norm q) = fQueue.toList q := by
-  cases q with | mk f b _ => cases f <;> simp [norm, toList]
-
-@[simp, grind =]
-theorem norm_idem {α} (q : fQueue α) :
-    fQueue.norm (fQueue.norm q) = fQueue.norm q := by grind
-
-theorem norm_eq_self_of_front_ne_nil {α} {q : fQueue α} (h : q.front ≠ []) :
-    fQueue.norm q = q := by grind
+-- ## Functional correctness of the array-backed FIFO queue
 
 @[simp, grind =]
 theorem toList_empty {α : Type} : fQueue.toList (fQueue.empty : fQueue α) = ([] : List α) := by
@@ -237,43 +165,61 @@ theorem toList_empty {α : Type} : fQueue.toList (fQueue.empty : fQueue α) = ([
 
 @[simp, grind =]
 theorem dequeue?_empty {α : Type} : fQueue.dequeue? (fQueue.empty : fQueue α) = none := by
-  simp [fQueue.empty, fQueue.dequeue?, fQueue.norm]
-
+  simp [fQueue.empty, fQueue.dequeue?]
 
 @[simp, grind =]
 theorem toList_enqueue {α : Type} (q : fQueue α) (x : α) :
     fQueue.toList (fQueue.enqueue q x) = fQueue.toList q ++ [x] := by
-  simp only [toList, enqueue, List.reverse_cons, List.append_assoc]
-
-
-@[grind .]
-theorem front_imples_in_queue {α : Type} {q : fQueue α} {x : α}
-    (h_front : x ∈ q.front) :
-    x ∈ fQueue.toList q := by
-  simp only [toList, List.mem_append, List.mem_reverse]; left; exact h_front
-
-@[grind .]
-theorem back_imples_in_queue {α : Type} {q : fQueue α} {x : α}
-    (h_back : x ∈ q.back) :
-    x ∈ fQueue.toList q := by
-  simp only [toList, List.mem_append, List.mem_reverse]; right; exact h_back
-
+  rcases q with ⟨d, h, hp⟩
+  simp only [toList, enqueue, Array.toList_push, List.drop_append]
+  have hsub : h - d.size = 0 := Nat.sub_eq_zero_of_le hp
+  simp [hsub]
 
 @[simp, grind! .]
 theorem dequeue?_spec {α : Type} (q : fQueue α) :
     match fQueue.dequeue? q with
     | none => fQueue.toList q = []
-    | some (x, q') => fQueue.toList q = x :: fQueue.toList q' := by grind
+    | some (x, q') => fQueue.toList q = x :: fQueue.toList q' := by
+  rcases q with ⟨d, h, hp⟩
+  unfold dequeue? toList
+  by_cases hlt : h < d.size
+  · simp only [hlt, ↓reduceDIte]
+    have hcons : d.toList.drop h = d[h] :: d.toList.drop (h + 1) := by
+      have hlt' : h < d.toList.length := by simpa using hlt
+      rw [List.drop_eq_getElem_cons hlt']
+      rfl
+    by_cases hcmp : (decide (h + 1 ≥ 1024) && decide ((h + 1) * 2 ≥ d.size)) = true
+    · simp only [hcmp, ↓reduceIte, Array.toList_extract, List.drop_zero, List.extract_eq_take_drop]
+      have htake : (d.toList.drop (h + 1)).take (d.size - (h + 1)) = d.toList.drop (h + 1) := by
+        apply List.take_of_length_le; simp
+      rw [htake]
+      exact hcons
+    · simp only [hcmp, Bool.false_eq_true, ↓reduceIte]
+      exact hcons
+  · simp only [hlt, ↓reduceDIte]
+    apply List.drop_eq_nil_of_le
+    simp only [Array.length_toList]
+    omega
 
 @[simp, grind =]
 theorem dequeue?_eq_none_iff_toList_nil {α} (q : fQueue α) :
-    fQueue.dequeue? q = none ↔ fQueue.toList q = [] := by grind
+    fQueue.dequeue? q = none ↔ fQueue.toList q = [] := by
+  have hspec := dequeue?_spec q
+  cases h : q.dequeue? with
+  | none => simp [h] at hspec ⊢; exact hspec
+  | some p => simp [h] at hspec ⊢; rw [hspec]; simp
 
-/-- if `toList q = x :: xs`，then `dequeue? q = some (x, q')` and `toList q' = xs`。 -/
 theorem dequeue?_cons_view {α : Type} {q : fQueue α} {x : α} {xs : List α}
     (h : fQueue.toList q = x :: xs) :
-    ∃ q', fQueue.dequeue? q = some (x, q') ∧ fQueue.toList q' = xs := by grind
-
+    ∃ q', fQueue.dequeue? q = some (x, q') ∧ fQueue.toList q' = xs := by
+  have hspec := dequeue?_spec q
+  cases hd : q.dequeue? with
+  | none => simp [hd] at hspec; rw [hspec] at h; cases h
+  | some p =>
+    simp [hd] at hspec
+    rw [h] at hspec
+    cases hspec
+    exact ⟨p.2, rfl, rfl⟩
 
 theorem fQueue_dequeue_mem {α : Type} [Inhabited α]
     (sq : fQueue α) (st : α) (sq' : fQueue α)
@@ -283,19 +229,16 @@ theorem fQueue_dequeue_mem {α : Type} [Inhabited α]
   simp only [h_dequeue] at spec
   simp [spec]
 
-
 @[simp, grind =]
 theorem foldl_enqueue_toList {α : Type} (L : List α) (q : fQueue α) :
     (L.foldl fQueue.enqueue q).toList = q.toList ++ L := by
   induction L generalizing q with
   | nil => simp
   | cons x xs ih =>
-    rw [List.foldl_cons]
-    rw [ih (q.enqueue x)]
-    grind
+    rw [List.foldl_cons, ih (q.enqueue x), toList_enqueue]
+    simp
 
-
-/-- If dequeue? returns some, the element is in the original queue -/
+/-- If dequeue? returns some, any element of the tail was in the original queue. -/
 @[grind →]
 theorem mem_of_mem_dequeue_tail {α : Type} (q q' : fQueue α) (x y : α)
     (h_dequeue : fQueue.dequeue? q = some (x, q'))
@@ -303,30 +246,12 @@ theorem mem_of_mem_dequeue_tail {α : Type} (q q' : fQueue α) (x y : α)
     y ∈ q := by
   have spec := dequeue?_spec q
   rw [h_dequeue] at spec
-  -- spec: toList q = x :: toList q'
-  unfold Membership.mem instMembership at h_mem ⊢
-  cases h_mem with
-  | inl h_front =>
-    -- y ∈ q'.front
-    -- Need to show: y ∈ q.front ∨ y ∈ q.back
-    unfold toList at spec
-    have : y ∈ q.front ++ q.back.reverse := by
-      rw [spec]
-      simp [h_front]
-    simp [List.mem_append, List.mem_reverse] at this
-    exact this
-  | inr h_back =>
-    -- y ∈ q'.back
-    unfold toList at spec
-    have : y ∈ q.front ++ q.back.reverse := by
-      rw [spec]
-      simp [List.mem_append, List.mem_reverse, h_back]
-    simp [List.mem_append, List.mem_reverse] at this
-    exact this
+  change y ∈ q'.toList at h_mem
+  change y ∈ q.toList
+  rw [spec]
+  exact List.mem_cons_of_mem x h_mem
 
-
-
-/-- An element is in the queue after enqueuing it -/
+/-- An element is in the queue after enqueuing it. -/
 theorem mem_enqueue {α : Type} (q : fQueue α) (x : α) :
     x ∈ fQueue.toList (fQueue.enqueue q x) := by
   rw [toList_enqueue]
@@ -338,85 +263,63 @@ theorem mem_of_dequeue {α : Type} (q q' : fQueue α) (x : α)
     x ∈ q := by
   have spec := dequeue?_spec q
   rw [h_dequeue] at spec
-  unfold Membership.mem instMembership
-  unfold toList at spec
-  have h_mem : x ∈ q.front ++ q.back.reverse := by
-    grind
-  unfold Membership.mem
-  grind
+  change x ∈ q.toList
+  rw [spec]
+  exact List.mem_cons_self
 
-/-- isEmpty returns true iff both front and back are empty -/
-@[grind =]
-theorem isEmpty_iff_empty_lists {α : Type} (q : fQueue α) :
-    q.isEmpty = true ↔ q.front = [] ∧ q.back = [] := by cases q ; simp [isEmpty] ; aesop
-
-/-- isEmpty returns true iff both front and back are empty -/
 @[grind =]
 theorem not_mem_iff_isEmpty {α : Type} (q : fQueue α) :
     q.isEmpty = true ↔ ∀ a : α, a ∉ q := by
-  simp +instances [isEmpty_iff_empty_lists, fQueue.instMembership, List.eq_nil_iff_forall_not_mem]
-  grind
+  rcases q with ⟨d, h, hp⟩
+  simp only [isEmpty, beq_iff_eq]
+  constructor
+  · intro heq a ha
+    change a ∈ d.toList.drop h at ha
+    have hnil : d.toList.drop h = [] := List.drop_eq_nil_of_le (by simp [heq])
+    rw [hnil] at ha
+    cases ha
+  · intro hnot
+    have hnil : d.toList.drop h = [] := List.eq_nil_iff_forall_not_mem.mpr hnot
+    have hle : d.toList.length ≤ h := List.drop_eq_nil_iff.mp hnil
+    simp only [Array.length_toList] at hle
+    omega
 
-/-- If isEmpty is true, then dequeue? returns none -/
 @[grind =]
 theorem dequeue?_none_of_isEmpty {α : Type} (q : fQueue α)
     (h : q.isEmpty = true) :
     q.dequeue? = none := by
-  have ⟨h_front, h_back⟩ := isEmpty_iff_empty_lists q |>.mp h
-  unfold dequeue? norm
-  grind
-
-
+  rcases q with ⟨d, hd, hp⟩
+  simp only [isEmpty, beq_iff_eq] at h
+  simp [dequeue?, h]
 
 @[grind =]
 theorem isEmpty_of_dequeue?_none {α : Type} (q : fQueue α) (h : q.dequeue? = none) :
-    q.isEmpty = true := by cases q ; simp [isEmpty, fQueue.toList] at * ; grind
+    q.isEmpty = true := by
+  have hnil := (dequeue?_eq_none_iff_toList_nil q).mp h
+  exact (not_mem_iff_isEmpty q).mpr fun a ha => by
+    change a ∈ q.toList at ha
+    rw [hnil] at ha
+    cases ha
 
-/-- Enqueue preserves the head element: if dequeue? returns some (head, tail),
-    then after enqueuing a new element, dequeue? still returns the same head -/
-theorem dequeue?_enqueue {α : Type} (q : fQueue α) (x : α) (head : α) (tail : fQueue α)
-  (h_dequeue : q.dequeue? = some (head, tail))
-  : ∃ tail', (q.enqueue x).dequeue? = some (head, tail') := by
-  have h_spec := dequeue?_spec q
-  rw [h_dequeue] at h_spec
-  simp only at h_spec
-  have h_enqueue_toList : (q.enqueue x).toList = q.toList ++ [x] := toList_enqueue q x
-  rw [h_spec] at h_enqueue_toList
-  simp only [List.cons_append] at h_enqueue_toList
-  have ⟨tail', h_dequeue', h_toList'⟩ := dequeue?_cons_view h_enqueue_toList
-  exact ⟨tail', h_dequeue'⟩
-
-
-/-- Corollary: If a queue is non-empty, enqueue preserves the head element.
-    More precisely, if q.dequeue? = some (head, tail), then
-    (q.enqueue x).dequeue? = some (head, tail') for some tail' -/
-theorem enqueue_preserves_head {α : Type} (q : fQueue α) (x : α) (head : α)
-  (h_nonempty : ∃ tail, q.dequeue? = some (head, tail))
-  : ∃ tail', (q.enqueue x).dequeue? = some (head, tail') := by
-  obtain ⟨tail, h⟩ := h_nonempty
-  exact dequeue?_enqueue q x head tail h
-
-
-/-- If an element is in a list, it is in the queue constructed from that list -/
 theorem mem_ofList {α : Type} (L : List α) (x : α) :
   x ∈ L ↔ x ∈ fQueue.ofList L := by
-  unfold fQueue.ofList ; simp +instances [fQueue.instMembership] at *
+  change x ∈ L ↔ x ∈ (L.toArray.toList.drop 0)
+  simp
 
 theorem mem_toList {α : Type} (L : fQueue α) (x : α) :
-  x ∈ L ↔ x ∈ fQueue.toList L := by
-  unfold fQueue.toList ; simp +instances [fQueue.instMembership] at *
+  x ∈ L ↔ x ∈ fQueue.toList L := Iff.rfl
 
 @[grind =]
 theorem mem_enqueue_iff {α : Type} (q : fQueue α) (x y : α) :
   x ∈ q.enqueue y ↔ x ∈ q ∨ x = y := by
-  rw [mem_toList, mem_toList, toList_enqueue] ; simp
+  rw [mem_toList, mem_toList, toList_enqueue]; simp
 
 @[grind .]
 theorem mem_dequeue_iff {α : Type} (q q' : fQueue α) (x y : α)
   (h : q.dequeue? = some (y, q')) :
   x ∈ q ↔ x ∈ q' ∨ x = y := by
-  have tmp := dequeue?_spec q ; simp [h] at tmp
-  rw [mem_toList, mem_toList, tmp] ; grind
+  have tmp := dequeue?_spec q; simp [h] at tmp
+  rw [mem_toList, mem_toList, tmp]; grind
 
 end fQueue
 

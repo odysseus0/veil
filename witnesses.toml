@@ -12,3 +12,16 @@ CHECK-NOT: IteratedArrow_curry
 CHECK-NOT: Function_comp
 CHECK: instFieldRepresentation
 """
+
+[witnesses.array_fqueue_enqueue]
+claim = "fQueue.enqueue pushes onto a flat Array (lean_array_push) with zero List.cons allocation"
+section = "Trial 3"
+command = ["cat", ".lake/build/ir/Veil/Core/Tools/ModelChecker/Concrete/Containers.c"]
+sources = ["Veil/Core/Tools/ModelChecker/Concrete/Containers.lean"]
+select = ["^LEAN_EXPORT lean_object\\* lp_veil_fQueue_enqueue___redArg\\("]
+end = "^}"
+check = """
+CHECK: LEAN_EXPORT lean_object* lp_veil_fQueue_enqueue___redArg(
+CHECK: lean_array_push
+CHECK-NOT: lean_alloc_ctor(1, 2, 0)
+"""

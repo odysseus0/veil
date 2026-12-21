@@ -684,7 +684,8 @@ def breadthFirstSearchSequential.loop {m : Type → Type}
   (cancelToken : IO.CancelToken)
   (maxStates : Nat)
   (sctx : LawfulSequentialSearchContext (fp := fp) sys params)
-  (lastUpdateTime : Nat) :
+  (lastUpdateTime : Nat)
+  (stepsSinceCheck : UInt32) :
   m { sctx : LawfulSequentialSearchContext (fp := fp) sys params // sctx.val.base.finished.isSome } := do
   if h_finished : sctx.val.base.finished.isSome then
     return ⟨sctx, h_finished⟩
@@ -704,14 +705,18 @@ def breadthFirstSearchSequential.loop {m : Type → Type}
       -- If we found a violation, mark it so handoff is prevented
       trySetViolationFound progressInstanceId ctx'
       tryUpdateProgressWithNewFrontierDepth progressInstanceId oldFrontierDepth ctx' stats' sq'.size log'.size
-      let newtime? ← checkCancellationWithPeriodicUpdate progressInstanceId lastUpdateTime updateTimeInterval cancelToken ctx' stats' sq'.size log'.size
       let sctx : LawfulSequentialSearchContext (fp := fp) sys params := Subtype.mk ⟨ctx', stats', log', sq'⟩ (heq.symm ▸ h_sctx')
       if maxStates > 0 && log'.size >= maxStates && !ctx'.finished.isSome then
         return sctx.setReachedStateBound params log'.size
-      match newtime? with
-      | .updateTime t => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx t
-      | .searchCancelled => return sctx.setCancelled params
-      | .noUpdate => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx lastUpdateTime
+      let nextSteps := stepsSinceCheck + 1
+      if nextSteps < 4096 then
+        breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx lastUpdateTime nextSteps
+      else
+        let newtime? ← checkCancellationWithPeriodicUpdate progressInstanceId lastUpdateTime updateTimeInterval cancelToken ctx' stats' sq'.size log'.size
+        match newtime? with
+        | .updateTime t => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx t 0
+        | .searchCancelled => return sctx.setCancelled params
+        | .noUpdate => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx lastUpdateTime 0
 partial_fixpoint
 
 omit th in
@@ -734,7 +739,7 @@ def breadthFirstSearchSequential {m : Type → Type}
     (fun th' st initS onS initF onF => folder.foldTr th' st initS onS initF onF)
     (fun th' st initS onS initF onF => folder.foldTr_eq th' st initS onS initF onF)
     updateTimeInterval progressInstanceId cancelToken maxStates
-    (Subtype.mk (SequentialSearchContext.initial sys) (SequentialSearchContext.initial_invs sys params)) 0
+    (Subtype.mk (SequentialSearchContext.initial sys) (SequentialSearchContext.initial_invs sys params)) 0 0
   let ⟨⟨⟨ctx, stats, log, sq⟩, _⟩, _⟩ := res
   updateProgressDuringBFS progressInstanceId ctx stats sq.size log.size
   return res
