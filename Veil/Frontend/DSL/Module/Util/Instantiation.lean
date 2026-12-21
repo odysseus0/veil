@@ -36,9 +36,9 @@ def Module.instantiationTemplate (mod : Module) : TermElabM (Expr × Array (Inst
 /-- The default instances of Veil's containers, which fill the holes of an instantiation (see
 `elabInstantiationAgainst`), e.g. `procSet := _` with `OrdList _` for a `TSet` constraint. -/
 def containerDefaultInstances : Array DefaultInstanceEntry := #[
-  { className := ``TSet, instanceName := ``instTSetOrdList, priority := eval_prio high },
+  { className := ``TSet, instanceName := ``instTSetOrdArray, priority := eval_prio high },
   { className := ``TSet, instanceName := ``instTSetExtTreeSet, priority := eval_prio default },
-  { className := ``TSet, instanceName := ``instTSetOrdArray, priority := eval_prio low },
+  { className := ``TSet, instanceName := ``instTSetOrdList, priority := eval_prio low },
   { className := ``TMultiset, instanceName := ``instTMultiSetWithExtTreeMap, priority := eval_prio default },
   { className := ``TMap, instanceName := ``instTMapExtTreeMap, priority := eval_prio default }]
 

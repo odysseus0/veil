@@ -70,3 +70,17 @@ CHECK: lp_veil_OrdArray_ordArrayContainsAux___redArg
 CHECK-NOT: lean_array_to_list
 CHECK-NOT: sortedContains
 """
+
+[witnesses.ordarray_zero_copy_insert]
+claim = "OrdArray TSet.insert uses 3-way binary search (ordArrayInsertPosAux) with zero-copy return on duplicate hit (no binInsert / Array.modify)"
+section = "Stream B / Trial 2"
+command = ["cat", ".lake/build/ir/Veil/Frontend/Std.c"]
+sources = ["Veil/Util/SortedArray.lean", "Veil/Frontend/Std.lean"]
+select = ["^LEAN_EXPORT lean_object\\* lp_veil_Veil_instTSetOrdArray___redArg___lam__3\\("]
+end = "^}"
+check = """
+CHECK: LEAN_EXPORT lean_object* lp_veil_Veil_instTSetOrdArray___redArg___lam__3(
+CHECK: lp_veil_OrdArray_ordArrayInsertPosAux___redArg
+CHECK-NOT: binInsert
+CHECK-NOT: Array_modify
+"""
