@@ -15,12 +15,21 @@ section Sequential
 /-- The state of a sequential search. Its log doubles as its seen set. -/
 structure SequentialSearchContext (σ κ σₕ : Type) (T : Type → Type) [fp : StateFingerprint σ σₕ] [LabelTable κ T] where
   base : BaseSearchContext σ κ σₕ
-  /-- The statistics of each label. -/
-  actionStats : T ActionStat
+  /-- The `statesGenerated` counter of each label (unboxed scalar `Nat`s). -/
+  statesGenerated : T Nat
+  /-- The `distinctStates` counter of each label (unboxed scalar `Nat`s). -/
+  distinctStates : T Nat
   /-- The seen set, with how each seen state was first reached; `recoverTrace` rebuilds a
   counterexample trace from it. -/
   log : Std.HashMap σₕ (LogEntry σₕ κ)
   queue : fQueue (QueueItem σₕ σ)
+
+/-- Combined per-label statistics, materialized on demand for progress reporting and tests. -/
+@[inline]
+def SequentialSearchContext.actionStats {σ κ σₕ : Type} {T : Type → Type}
+    [StateFingerprint σ σₕ] [LabelTable κ T]
+    (sctx : SequentialSearchContext σ κ σₕ T) : T ActionStat :=
+  LabelTable.zipWith (κ := κ) ActionStat.mk sctx.statesGenerated sctx.distinctStates
 
 variable {ρ σ κ σₕ : Type} {T : Type → Type}
   [fp : StateFingerprint σ σₕ]

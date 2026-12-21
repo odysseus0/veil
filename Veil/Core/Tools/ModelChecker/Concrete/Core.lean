@@ -117,6 +117,8 @@ class LabelTable (κ : Type u) (T : outParam (Type → Type)) where
   replicate : α → T α
   /-- Apply `f` to the value of `label`. -/
   modify (label : κ) (f : α → α) : T α → T α
+  /-- Increment the `Nat` counter for `label` by 1. -/
+  inc (label : κ) : T Nat → T Nat := modify label (· + 1)
   /-- Combine two tables label by label. -/
   zipWith (f : α → β → γ) : T α → T β → T γ
   /-- The labels with their values. A table may leave out the labels that still have the value it
@@ -133,6 +135,10 @@ instance [instf : FinEncodableInjOnly κ] [inste : Enumeration κ] : LabelTable 
   modify label f vec :=
     let idx := instf.encode label
     vec.modify idx.val f idx.isLt
+  inc label vec :=
+    let idx := instf.encode label
+    let v := vec.get idx
+    vec.set idx.val (v + 1) idx.isLt
   zipWith f vec1 vec2 := vec1.zipWith f vec2
   toList vec := inste.allValues.map fun label => (label, vec[instf.encode label])
 
