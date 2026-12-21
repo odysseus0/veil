@@ -651,6 +651,18 @@ def LawfulSequentialSearchContext.setCancelled {th : ρ}
     rfl⟩
 
 omit th in
+/-- `sctx` marked as having reached the configured state bound, which finishes it. -/
+def LawfulSequentialSearchContext.setReachedStateBound {th : ρ}
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (sctx : LawfulSequentialSearchContext (fp := fp) sys params) (states : Nat) :
+  { sctx : LawfulSequentialSearchContext (fp := fp) sys params // sctx.val.base.finished.isSome } :=
+  let ⟨⟨ctx, stats, log, sq⟩, h_sctx⟩ := sctx
+  ⟨⟨⟨{ ctx with finished := some (.earlyTermination (.reachedStateBound states)) }, stats, log, sq⟩,
+    ⟨SequentialSearchContextInvariants.setReachedStateBound sys params h_sctx.1,
+      h_sctx.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, SequentialSearchContext.LogSound.setReachedStateBound sys params h⟩⟩⟩,
+    rfl⟩
+
+omit th in
 /-- The search loop of `breadthFirstSearchSequential`, from `sctx`. It returns only once the search
 has finished, so the context it returns records why. Marked `@[specialize]` so the monomorphic
 streaming `foldTr` function specializes directly into the BFS loop and eliminates closure/indirect-call
@@ -670,6 +682,7 @@ def breadthFirstSearchSequential.loop {m : Type → Type}
   (updateTimeInterval : Nat)
   (progressInstanceId : Nat)
   (cancelToken : IO.CancelToken)
+  (maxStates : Nat)
   (sctx : LawfulSequentialSearchContext (fp := fp) sys params)
   (lastUpdateTime : Nat) :
   m { sctx : LawfulSequentialSearchContext (fp := fp) sys params // sctx.val.base.finished.isSome } := do
@@ -693,10 +706,12 @@ def breadthFirstSearchSequential.loop {m : Type → Type}
       tryUpdateProgressWithNewFrontierDepth progressInstanceId oldFrontierDepth ctx' stats' sq'.size log'.size
       let newtime? ← checkCancellationWithPeriodicUpdate progressInstanceId lastUpdateTime updateTimeInterval cancelToken ctx' stats' sq'.size log'.size
       let sctx : LawfulSequentialSearchContext (fp := fp) sys params := Subtype.mk ⟨ctx', stats', log', sq'⟩ (heq.symm ▸ h_sctx')
+      if maxStates > 0 && log'.size >= maxStates && !ctx'.finished.isSome then
+        return sctx.setReachedStateBound params log'.size
       match newtime? with
-      | .updateTime t => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken sctx t
+      | .updateTime t => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx t
       | .searchCancelled => return sctx.setCancelled params
-      | .noUpdate => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken sctx lastUpdateTime
+      | .noUpdate => breadthFirstSearchSequential.loop sys foldTr hfold updateTimeInterval progressInstanceId cancelToken maxStates sctx lastUpdateTime
 partial_fixpoint
 
 omit th in
@@ -711,10 +726,14 @@ def breadthFirstSearchSequential {m : Type → Type}
   (cancelToken : IO.CancelToken)
   (folder : TransitionFolder sys := .ofTr sys) :
   m { sctx : LawfulSequentialSearchContext (fp := fp) sys params // sctx.val.base.finished.isSome } := do
+  let maxStates := params.earlyTerminationConditions.foldl (init := 0) fun acc c =>
+    match c with
+    | .reachedStateBound n => if acc == 0 then n else min acc n
+    | _ => acc
   let res ← breadthFirstSearchSequential.loop (fp := fp) params sys
     (fun th' st initS onS initF onF => folder.foldTr th' st initS onS initF onF)
     (fun th' st initS onS initF onF => folder.foldTr_eq th' st initS onS initF onF)
-    updateTimeInterval progressInstanceId cancelToken
+    updateTimeInterval progressInstanceId cancelToken maxStates
     (Subtype.mk (SequentialSearchContext.initial sys) (SequentialSearchContext.initial_invs sys params)) 0
   let ⟨⟨⟨ctx, stats, log, sq⟩, _⟩, _⟩ := res
   updateProgressDuringBFS progressInstanceId ctx stats sq.size log.size

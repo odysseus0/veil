@@ -105,6 +105,23 @@ theorem SequentialSearchContext.LogSound.setCancelled
   SequentialSearchContext.LogSound sys params ⟨{ ctx with finished := some (.earlyTermination .cancelled) }, stats, log, sq⟩ rep dep := by
   rcases h with ⟨⟨hv, _⟩, hlog, hq⟩ ; exact ⟨⟨hv, by simp [TerminationSound]⟩, hlog, hq⟩
 
+theorem SequentialSearchContextInvariants.setReachedStateBound
+  {ctx : BaseSearchContext σ κ σₕ} {stats : T ActionStat} {log : Std.HashMap σₕ (LogEntry σₕ κ)}
+  {sq : fQueue (QueueItem σₕ σ)} {states : Nat}
+  (h : SequentialSearchContextInvariants sys params .none ⟨ctx, stats, log, sq⟩) :
+  SequentialSearchContextInvariants sys params .none ⟨{ ctx with finished := some (.earlyTermination (.reachedStateBound states)) }, stats, log, sq⟩ := by
+  rcases h with ⟨⟨h_q_sound, h_vis_sound⟩, h_init_incl, h_q_emp, h_closed⟩
+  constructor ; on_goal 1 => constructor
+  all_goals dsimp only at * ; try solve | assumption | grind
+
+theorem SequentialSearchContext.LogSound.setReachedStateBound
+  {ctx : BaseSearchContext σ κ σₕ} {stats : T ActionStat} {log : Std.HashMap σₕ (LogEntry σₕ κ)}
+  {sq : fQueue (QueueItem σₕ σ)} {states : Nat}
+  {rep : σₕ → Option σ} {dep : σₕ → Nat}
+  (h : SequentialSearchContext.LogSound sys params ⟨ctx, stats, log, sq⟩ rep dep) :
+  SequentialSearchContext.LogSound sys params ⟨{ ctx with finished := some (.earlyTermination (.reachedStateBound states)) }, stats, log, sq⟩ rep dep := by
+  rcases h with ⟨⟨hv, _⟩, hlog, hq⟩ ; exact ⟨⟨hv, by simp [TerminationSound]⟩, hlog, hq⟩
+
 /-- When finishing processing a state, we move from having that state `curr`
 in transit to having no state in transit, provided that all successfully
 reachable neighbors of `curr` in transit have been seen. -/

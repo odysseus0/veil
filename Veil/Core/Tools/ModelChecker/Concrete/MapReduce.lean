@@ -1431,6 +1431,17 @@ def LawfulMapReduceSearchContextMain.setCancelled {params : SearchParameters ρ 
     ⟨mctx.property.1.setCancelled, mctx.property.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.setCancelled⟩⟩⟩,
     rfl⟩
 
+/-- `mctx` marked as having reached the configured state bound, which finishes it. -/
+def LawfulMapReduceSearchContextMain.setReachedStateBound {params : SearchParameters ρ σ} {th : ρ}
+  {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+  (mctx : LawfulMapReduceSearchContextMain (fp := fp) (Shard := Shard) (numShards := numShards) sys params)
+  (states : Nat) :
+  { mctx : LawfulMapReduceSearchContextMain (fp := fp) (Shard := Shard) (numShards := numShards) sys params //
+    mctx.val.base.finished.isSome } :=
+  ⟨⟨{ mctx.val with base := { mctx.val.base with finished := some (.earlyTermination (.reachedStateBound states)) } },
+    ⟨mctx.property.1.setReachedStateBound, mctx.property.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.setReachedStateBound⟩⟩⟩,
+    rfl⟩
+
 /-- The search loop of `breadthFirstSearchParallel`, from `mctx`. It returns only once the search
 has finished, so the context it returns records why. Marked `@[specialize]` so the monomorphic
 streaming `foldTr` function specializes directly into the parallel worker loop. -/
@@ -1450,6 +1461,7 @@ def breadthFirstSearchParallel.loop {m : Type → Type}
   (parallelCfg : ParallelConfig)
   (progressInstanceId : Nat)
   (cancelToken : IO.CancelToken)
+  (maxStates : Nat)
   (mctx : LawfulMapReduceSearchContextMain (fp := fp) (Shard := Shard) (numShards := parallelCfg.numShards) sys params)
   (lastUpdateTime : Nat) :
   m { mctx : LawfulMapReduceSearchContextMain (fp := fp) (Shard := Shard) (numShards := parallelCfg.numShards)
@@ -1524,12 +1536,14 @@ def breadthFirstSearchParallel.loop {m : Type → Type}
         -- Prove invariants are preserved using local invariants from `lawfulResults`
         let mctx : LawfulMapReduceSearchContextMain (fp := fp) (Shard := Shard) (numShards := parallelCfg.numShards)
             sys params := Subtype.mk ⟨base', statesGenerated', distinctStates', tovisitLen', tovisit', globalSeen'⟩ (heq.symm ▸ h_mctx')
+        if maxStates > 0 && globalSeen'.size >= maxStates && !base'.finished.isSome then
+          return mctx.setReachedStateBound globalSeen'.size
         -- Check for cancellation/handoff at most once per second
         let newtime? ← checkCancellationWithoutPeriodicUpdate progressInstanceId lastUpdateTime 1000 cancelToken
         match newtime? with
-        | .updateTime t => breadthFirstSearchParallel.loop params sys foldTr hfold parallelCfg progressInstanceId cancelToken mctx t
+        | .updateTime t => breadthFirstSearchParallel.loop params sys foldTr hfold parallelCfg progressInstanceId cancelToken maxStates mctx t
         | .searchCancelled => return mctx.setCancelled
-        | .noUpdate => breadthFirstSearchParallel.loop params sys foldTr hfold parallelCfg progressInstanceId cancelToken mctx lastUpdateTime
+        | .noUpdate => breadthFirstSearchParallel.loop params sys foldTr hfold parallelCfg progressInstanceId cancelToken maxStates mctx lastUpdateTime
 partial_fixpoint
 
 @[inline]
@@ -1545,10 +1559,14 @@ def breadthFirstSearchParallel {m : Type → Type}
   (folder : TransitionFolder sys := .ofTr sys) :
   m { mctx : LawfulMapReduceSearchContextMain (fp := fp) (Shard := Shard) (numShards := parallelCfg.numShards)
         sys params // mctx.val.base.finished.isSome } := do
+  let maxStates := params.earlyTerminationConditions.foldl (init := 0) fun acc c =>
+    match c with
+    | .reachedStateBound n => if acc == 0 then n else min acc n
+    | _ => acc
   let res ← breadthFirstSearchParallel.loop (fp := fp) params sys
     (fun th' st initS onS initF onF => folder.foldTr th' st initS onS initF onF)
     (fun th' st initS onS initF onF => folder.foldTr_eq th' st initS onS initF onF)
-    parallelCfg progressInstanceId cancelToken
+    parallelCfg progressInstanceId cancelToken maxStates
     (Subtype.mk (MapReduceSearchContextMain.initial sys.initStates)
       ⟨MapReduceSearchContextMainInvariants.initial sys params, MapReduceSearchContextMain.LogSound.initial sys params⟩) 0
   -- Final update to ensure stats reflect finished state, with the depth of the last frontier

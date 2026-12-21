@@ -132,6 +132,11 @@ lean_lib Examples {
   globs := #[.submodules `Examples]
 }
 
+lean_exe bench_mc {
+  root := `Benchmarks.PerfBench
+  buildType := .relWithDebInfo
+}
+
 /-- Compile C emitted by Veil's execution commands using this workspace's native dependencies. -/
 script veilModelCheckBuild args do
   let [sourceFile, buildDir] := args

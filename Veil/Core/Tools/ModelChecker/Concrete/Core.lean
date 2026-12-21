@@ -234,6 +234,7 @@ def checkViolationsAndMaybeTerminate
   let earlyTermination := params.earlyTerminationConditions.findSome? fun
     | .foundViolatingState => if safetyViolation then some (.foundViolatingState fpSt safetyViolations) else none
     | .reachedDepthBound bound => if completedDepth >= bound then some (.reachedDepthBound bound) else none
+    | .reachedStateBound _ => none  -- State bound is checked in the search loop against distinct states
     | .deadlockOccurred => if deadlock then some (.deadlockOccurred fpSt) else none
     | .assertionFailed => assertionFailures.head?.map fun f => .assertionFailed fpSt f.error
     | .cancelled => none  -- Cancellation is handled externally via cancel token, not through early termination conditions
@@ -259,6 +260,7 @@ theorem checkViolationsAndMaybeTerminate_no_violation
   | deadlockOccurred => rfl
   | assertionFailed => rfl
   | cancelled => rfl
+  | reachedStateBound _ => rfl
   | reachedDepthBound bound =>
     have hnot : ¬ (completedDepth ≥ bound) := by
       have h' := List.any_eq_false.mp h_depth (.reachedDepthBound bound) hc
@@ -281,6 +283,7 @@ def BaseSearchContext.processState
       match x with
       | .foundViolatingState fp violations => {ctx with finished := some (.earlyTermination (.foundViolatingState fp violations))}
       | .reachedDepthBound bound => {ctx with finished := some (.earlyTermination (.reachedDepthBound bound))}
+      | .reachedStateBound states => {ctx with finished := some (.earlyTermination (.reachedStateBound states))}
       | .deadlockOccurred fp => {ctx with finished := some (.earlyTermination (.deadlockOccurred fp))}
       | .assertionFailed fp exId => {ctx with finished := some (.earlyTermination (.assertionFailed fp exId))}
       | .cancelled => {ctx with finished := some (.earlyTermination .cancelled)}

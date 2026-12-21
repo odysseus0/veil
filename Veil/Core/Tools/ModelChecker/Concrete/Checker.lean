@@ -41,6 +41,9 @@ def searchResult {ρ σ κ σₕ : Type} {th : ρ}
   | some (.earlyTermination (.reachedDepthBound _)) =>
     -- No violation found within depth bound; report number of states explored
     .noViolationFound distinctCount (.earlyTermination (.reachedDepthBound ctx.completedDepth))
+  | some (.earlyTermination (.reachedStateBound _)) =>
+    -- No violation found within state bound; report number of states explored
+    .noViolationFound distinctCount (.earlyTermination (.reachedStateBound distinctCount))
   | some (.earlyTermination .cancelled) =>
     -- Search was cancelled by the user
     .cancelled
