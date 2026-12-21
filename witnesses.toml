@@ -56,3 +56,17 @@ CHECK-NOT: FieldRepresentation_FinmapLike_setSingle
 CHECK-NOT: IteratedProd_foldMap
 CHECK-NOT: instFieldRepresentation
 """
+
+[witnesses.ordarray_binary_search]
+claim = "OrdArray TSet.contains compiles to O(log n) 3-way binary search (ordArrayContainsAux) with zero Array.toList allocation or sortedContains linear scan"
+section = "Stream B / Trial 1"
+command = ["cat", ".lake/build/ir/Veil/Frontend/Std.c"]
+sources = ["Veil/Util/SortedArray.lean", "Veil/Frontend/Std.lean"]
+select = ["^LEAN_EXPORT uint8_t lp_veil_Veil_instTSetOrdArray___redArg___lam__1\\("]
+end = "^}"
+check = """
+CHECK: LEAN_EXPORT uint8_t lp_veil_Veil_instTSetOrdArray___redArg___lam__1(
+CHECK: lp_veil_OrdArray_ordArrayContainsAux___redArg
+CHECK-NOT: lean_array_to_list
+CHECK-NOT: sortedContains
+"""

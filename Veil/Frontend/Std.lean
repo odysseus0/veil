@@ -482,7 +482,7 @@ theorem extTreeSet_fold_insert
 
 
 -- https://github.com/leanprover-community/mathlib4/blob/v4.19.0/Mathlib/Tactic/Linarith/Oracle/FourierMotzkin.lean#L41
-instance instTSetExtTreeSet [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq α]
+@[inline] instance instTSetExtTreeSet [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq α]
   : TSet α (ExtTreeSet α) where
   count := ExtTreeSet.size
   contains := fun a s => s.contains a
@@ -529,7 +529,7 @@ instance instTSetExtTreeSet [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq
     · intro h ; exists s2.toList.filter (fun a => s1.contains a) ; simp at h ⊢ ; grind
 
 open OrdList in
-instance instTSetOrdList [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq α]
+@[inline] instance instTSetOrdList [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq α]
   : TSet α (OrdList α) where
   count := fun s => s.val.length
   contains := fun a s => sortedContains a s.val
@@ -582,10 +582,10 @@ instance instTSetOrdList [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq α
     · exact OrdList.mem_contains_then_is_sublist _ _ s1.property s2.property
 
 open OrdList OrdArray in
-instance instTSetOrdArray [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq α]
+@[inline] instance instTSetOrdArray [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq α]
   : TSet α (OrdArray α) where
   count := fun s => s.val.size
-  contains := fun a s => sortedContains a s.val.toList
+  contains := fun a s => ordArrayContains a s.val
   empty := OrdArray.empty
   isEmpty := fun s => s.val.isEmpty
   insert := fun a s => ⟨ordArrayInsert a s.val,
@@ -607,12 +607,15 @@ instance instTSetOrdArray [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq �
   empty_contains := by intro ; rfl
   isEmpty_iff_count_zero := by simp [Array.isEmpty]
   contains_insert_self := fun a s => by
-    show sortedContains a (ordArrayInsert a s.val).toList = true
-    rw [ordArrayInsert_toList a s.val s.property]
+    show ordArrayContains a (ordArrayInsert a s.val) = true
+    rw [ordArrayContains_eq_sortedContains a _ (ordArrayInsert_sorted a s.val s.property),
+        ordArrayInsert_toList a s.val s.property]
     exact sortedInsertNoDup_contains_self a s.val.toList s.property
   contains_insert_other := fun a₁ a₂ s h => by
-    show sortedContains a₁ (ordArrayInsert a₂ s.val).toList = sortedContains a₁ s.val.toList
-    rw [ordArrayInsert_toList a₂ s.val s.property]
+    show ordArrayContains a₁ (ordArrayInsert a₂ s.val) = ordArrayContains a₁ s.val
+    rw [ordArrayContains_eq_sortedContains a₁ _ (ordArrayInsert_sorted a₂ s.val s.property),
+        ordArrayContains_eq_sortedContains a₁ s.val s.property,
+        ordArrayInsert_toList a₂ s.val s.property]
     exact sortedInsertNoDup_contains_other a₁ a₂ s.val.toList h s.property
   insert_idempotent := fun a s => by
     show (ordArrayInsert a (ordArrayInsert a s.val)).toList =
@@ -623,36 +626,55 @@ instance instTSetOrdArray [Ord α] [TransOrd α] [LawfulEqOrd α] [DecidableEq �
     exact sortedInsertNoDup_idempotent a s.val.toList s.property
   count_insert := fun a s => by
     show (ordArrayInsert a s.val).size =
-      if sortedContains a s.val.toList then s.val.size else s.val.size + 1
-    rw [Array.size_eq_length_toList, ordArrayInsert_toList a s.val s.property]
+      if ordArrayContains a s.val then s.val.size else s.val.size + 1
+    rw [ordArrayContains_eq_sortedContains a s.val s.property,
+        Array.size_eq_length_toList, ordArrayInsert_toList a s.val s.property]
     simp [sortedInsertNoDup_length a s.val.toList s.property]
   contains_remove_self := fun a s => by
-    show sortedContains a (ordArrayRemove a s.val).toList = false
-    rw [ordArrayRemove_toList a s.val s.property]
+    show ordArrayContains a (ordArrayRemove a s.val) = false
+    rw [ordArrayContains_eq_sortedContains a _ (ordArrayRemove_sorted a s.val s.property),
+        ordArrayRemove_toList a s.val s.property]
     exact sortedRemove_contains_self a s.val.toList s.property
   contains_remove_other := fun a₁ a₂ s h => by
-    show sortedContains a₁ (ordArrayRemove a₂ s.val).toList = sortedContains a₁ s.val.toList
-    rw [ordArrayRemove_toList a₂ s.val s.property]
+    show ordArrayContains a₁ (ordArrayRemove a₂ s.val) = ordArrayContains a₁ s.val
+    rw [ordArrayContains_eq_sortedContains a₁ _ (ordArrayRemove_sorted a₂ s.val s.property),
+        ordArrayContains_eq_sortedContains a₁ s.val s.property,
+        ordArrayRemove_toList a₂ s.val s.property]
     exact sortedRemove_contains_other a₁ a₂ s.val.toList h s.property
   count_remove := fun a s => by
     show (ordArrayRemove a s.val).size =
-      if sortedContains a s.val.toList then s.val.size - 1 else s.val.size
-    rw [Array.size_eq_length_toList, ordArrayRemove_toList a s.val s.property]
+      if ordArrayContains a s.val then s.val.size - 1 else s.val.size
+    rw [ordArrayContains_eq_sortedContains a s.val s.property,
+        Array.size_eq_length_toList, ordArrayRemove_toList a s.val s.property]
     simp [sortedRemove_length a s.val.toList s.property]
   contains_union := fun a s1 s2 => by
-    show sortedContains a (Array.mergeDedup s1.val s2.val).toList =
-      (sortedContains a s1.val.toList || sortedContains a s2.val.toList)
-    rw [mergeDedup_toList s1.val s2.val s1.property s2.property]
+    show ordArrayContains a (Array.mergeDedup s1.val s2.val) =
+      (ordArrayContains a s1.val || ordArrayContains a s2.val)
+    rw [ordArrayContains_eq_sortedContains a _ (mergeDedup_sorted s1.val s2.val s1.property s2.property),
+        ordArrayContains_eq_sortedContains a s1.val s1.property,
+        ordArrayContains_eq_sortedContains a s2.val s2.property,
+        mergeDedup_toList s1.val s2.val s1.property s2.property]
     exact sortedMergeNoDup_contains a s1.val.toList s2.val.toList s1.property s2.property
   contains_diff := fun a s1 s2 => by
-    show sortedContains a (ordArrayDiff s1.val s2.val).toList =
-      (sortedContains a s1.val.toList && !sortedContains a s2.val.toList)
-    rw [ordArrayDiff_toList s1.val s2.val]
+    show ordArrayContains a (ordArrayDiff s1.val s2.val) =
+      (ordArrayContains a s1.val && !ordArrayContains a s2.val)
+    rw [ordArrayContains_eq_sortedContains a _ (ordArrayDiff_sorted s1.val s2.val s1.property s2.property),
+        ordArrayContains_eq_sortedContains a s1.val s1.property,
+        ordArrayContains_eq_sortedContains a s2.val s2.property,
+        ordArrayDiff_toList s1.val s2.val]
     exact sortedDiffNoDup_contains a s1.val.toList s2.val.toList s1.property s2.property
-  toList_contains_iff := fun a s => sortedContains_iff a s.val.toList s.property
+  toList_contains_iff := fun a s => by
+    show ordArrayContains a s.val = true ↔ a ∈ s.val.toList
+    rw [ordArrayContains_eq_sortedContains a s.val s.property]
+    exact sortedContains_iff a s.val.toList s.property
   subsets_iff := by
     intro s1 s2
-    simp [sortedContains_iff _ _ s1.property, sortedContains_iff _ _ s2.property, subarrays, OrdList.mem_sublists]
+    change s1 ∈ OrdArray.subarrays s2 ↔
+      ∀ elem, ordArrayContains elem s1.val = true → ordArrayContains elem s2.val = true
+    simp [ordArrayContains_eq_sortedContains _ _ s1.property,
+          ordArrayContains_eq_sortedContains _ _ s2.property,
+          sortedContains_iff _ _ s1.property, sortedContains_iff _ _ s2.property,
+          subarrays, OrdList.mem_sublists]
     constructor
     · rintro ⟨s, hs, rfl⟩ a ha
       simpa [toOrdList] using hs.subset (by simpa [ofOrdList] using ha)
