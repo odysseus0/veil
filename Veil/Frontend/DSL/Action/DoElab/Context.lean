@@ -175,10 +175,14 @@ def currentStateField (field : Name) : Ident :=
 /-- Elaborate the logical value of mutable `field` in the current state, by
 applying its `FieldRepresentation.get` operation to the concrete value.
 Returns the field's declared type and the value. -/
-private def elabStateFieldView (field : StateComponent) : DoElabM (Expr × Expr) := do
+private def elabStateFieldView (mod : Module) (field : StateComponent) : DoElabM (Expr × Expr) := do
   let declaredTy ← Term.elabType (← field.typeStx)
+  let sorts ← mod.uninterpretedParamIdents
+  let domStx ← `(($(fieldLabelToDomain stateName) $sorts*))
+  let codStx ← `(($(fieldLabelToCodomain stateName) $sorts*))
+  let fieldLabel := mkIdent (structureFieldLabelTypeName stateName ++ field.name)
   let viewStx ←
-    `(($fieldRepresentation _).$(mkIdent `get) $(currentStateField field.name))
+    `($(mkIdent ``Veil.StateAccess.getField) (Dom := $domStx) (Cod := $codStx) $fieldLabel $(mkIdent currentStateBindingName))
   let view ← Term.elabTermEnsuringType viewStx declaredTy
   return (declaredTy, view)
 
@@ -224,10 +228,10 @@ private def bindTheoryFields (shadowed : NameSet) (theoryName : Name)
 abstract all views of this opening at once. The views only read
 `__veil_state`, not each other, so they are all elaborated before any of them
 is bound. -/
-private def bindStateFields (shadowed : NameSet) (fields : Array StateComponent)
+private def bindStateFields (mod : Module) (shadowed : NameSet) (fields : Array StateComponent)
     (k : DoElabM Expr) : DoElabM Expr := do
   let views ← (fields.filter (!shadowed.contains ·.name)).mapM fun field => do
-    let (ty, value) ← elabStateFieldView field
+    let (ty, value) ← elabStateFieldView mod field
     return (field.name, ty, value)
   bindAll views 0 #[]
 where
@@ -341,7 +345,7 @@ def openStateAround (mod : Module) (k : DoElabM Expr) : DoElabM Expr := do
   let ref ← getRef
   let shadowed ← userLocalNames
   bindInternalResultAs ref currentStateBindingName (mkIdent ``get) <|
-    bindStateFields shadowed mod.mutableComponents k
+    bindStateFields mod shadowed mod.mutableComponents k
 
 /-- Inline generated field views, and ordinary local lets derived from them,
 when an expression's outer shape must be visible to a later consumer. -/

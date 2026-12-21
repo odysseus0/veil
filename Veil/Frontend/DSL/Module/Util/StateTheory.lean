@@ -2,6 +2,7 @@ module
 
 public meta import Veil.Frontend.DSL.Module.Util.Basic
 public meta import Veil.Frontend.DSL.State.ConcreteRegistry
+public meta import Veil.Frontend.DSL.State.StateAccess
 public meta import Veil.Frontend.DSL.Infra.Quantifiers
 
 public meta section
@@ -295,8 +296,43 @@ def Module.declareFieldsAbstractedStateStructure [Monad m] [MonadQuotation m] [M
   let extIffAttr ← `(command| attribute [$(mkIdent `smtSimp):ident] $(mkIdent $ stateName ++ `ext_iff):ident)
   let substate : Parameter := { kind := .moduleTypeclass .environmentState, name := environmentSubStateName, «type» := ← `($(mkIdent ``IsSubStateOf) $stateStx $environmentState), userSyntax := .missing }
   let compactThms := stateIteEtaFields.elim #[] (#[·])
-  return ({ mod with parameters := mod.parameters.push substate, _declarations := mod._declarations.insert environmentSubStateName .moduleParameter }, stateDefs ++ concreteFieldRepInsts ++ abstractFieldRepInsts ++ #[enumerationInst] ++ compactThms ++ smtAttr ++ #[extAttr, extIffAttr])
+  let stateAccessInst ← mkStateAccessInstanceForState mod
+  return ({ mod with parameters := mod.parameters.push substate, _declarations := mod._declarations.insert environmentSubStateName .moduleParameter }, stateDefs ++ concreteFieldRepInsts ++ abstractFieldRepInsts ++ stateAccessInst ++ #[enumerationInst] ++ compactThms ++ smtAttr ++ #[extAttr, extIffAttr])
 where
+  /-- Generate the default `StateAccess` instance for `State χ` (definitionally equal to
+      `FieldRepresentation.get` / `setSingle`, preserving all existing WP/VC proofs). -/
+  mkStateAccessInstanceForState (mod : Module) : m (Array Syntax) := do
+    let comps := mod.mutableComponents
+    if comps.isEmpty then return #[]
+    let sorts ← mod.uninterpretedParamIdents
+    let sortBinders ← mod.uninterpretedParamBinders
+    let fId := mkVeilImplementationDetailIdent `f
+    let stId := mkVeilImplementationDetailIdent `st
+    let faId := mkVeilImplementationDetailIdent `fa
+    let vId := mkVeilImplementationDetailIdent `v
+    let toDomainStx ← `(($(fieldLabelToDomain stateName) $sorts*))
+    let toCodomainStx ← `(($(fieldLabelToCodomain stateName) $sorts*))
+    let fieldRepBinder ← `(bracketedBinder| [$fieldRepresentation:ident : ∀ $fId, $(mkIdent ``FieldRepresentation) ($toDomainStx $fId) ($toCodomainStx $fId) ($fieldConcreteType $fId)])
+    let chiBinder ← `(bracketedBinder| {$fieldConcreteType:ident : $(structureFieldLabelType stateName) → Type})
+    let binders := sortBinders ++ #[chiBinder, fieldRepBinder]
+    let mut getAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+    let mut setAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+    for sc in comps do
+      let ctorId := mkIdent (structureFieldLabelTypeName stateName ++ sc.name)
+      let fProj := mkIdent sc.name
+      let gArm ← `(Lean.Parser.Term.matchAltExpr|
+        | $ctorId:ident => ($fieldRepresentation $ctorId).$(mkIdent `get) ($stId.$fProj))
+      let sArm ← `(Lean.Parser.Term.matchAltExpr|
+        | $ctorId:ident => { $stId with $fProj:ident := ($fieldRepresentation $ctorId).$(mkIdent `setSingle) $faId $vId ($stId.$fProj) })
+      getAlts := getAlts.push ⟨gArm.raw⟩
+      setAlts := setAlts.push ⟨sArm.raw⟩
+    let stateApp ← `($stateIdent $fieldConcreteType)
+    let instStx ← `(command|
+      @[inline, wpSimp, actSimp, nextSimp, invSimp] scoped instance $(mkIdent `instStateAccessState):ident $binders* :
+          $(mkIdent ``Veil.StateAccess) $toDomainStx $toCodomainStx $stateApp where
+        $(mkIdent `getField):ident $fId:ident $stId:ident := match $fId:ident with $getAlts:matchAlt*
+        $(mkIdent `setField):ident $fId:ident $faId:ident $vId:ident $stId:ident := match $fId:ident with $setAlts:matchAlt*)
+    return #[instStx]
   /-- Generate `FieldRepresentation` and `LawfulFieldRepresentation` instances for a given field type dispatcher. -/
   mkFieldRepresentationInstancesCore (mod : Module)
       (fieldTypeDispatcher : Ident) (instName lawfulInstName : Ident)

@@ -1,6 +1,7 @@
 module
 
 public import Veil.Frontend.DSL.State.Interface
+public meta import Veil.Frontend.DSL.Infra.Simp
 
 /-!
 # Whole-State Access Abstraction (`StateAccess` & `LawfulStateAccess`)
@@ -25,6 +26,8 @@ class StateAccess {Label : Type} (Dom : Label → List Type) (Cod : Label → Ty
   getField : (f : Label) → σ → CanonicalField (Dom f) (Cod f)
   /-- Update field `f` in state `s` at every entry matching `fa`. -/
   setField : (f : Label) → FieldUpdatePat (Dom f) → CanonicalField (Dom f) (Cod f) → σ → σ
+
+attribute [wpSimp, actSimp, nextSimp, invSimp] StateAccess.getField StateAccess.setField
 
 /-- Functional correctness laws for a whole-state representation `σ`, matching
     `LawfulFieldRepresentation.get_setSingle` verbatim. -/

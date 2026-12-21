@@ -3,8 +3,10 @@ import Veil.Frontend.DSL.State.StateAccess
 import Veil.Core.Tools.ModelChecker.Packed.Word
 import Veil.Core.Tools.ModelChecker.Packed.BitCodec
 import Veil.Core.Tools.ModelChecker.Packed.PackedStateAccess
+import Veil.Core.Tools.ModelChecker.Packed.DeriveStateAccess
 import Veil.Core.Tools.ModelChecker.Packed.Engine
 import Examples.TLA.TwoPhaseCommit
+import Examples.TLA.German
 
 /-!
 # End-to-End `StateAccess` Verification on `TwoPhaseCommit`
@@ -28,28 +30,41 @@ abbrev TMSt := TwoPhaseCommit.TMStateType_IndT
 @[inline] instance : BitCodec TMSt :=
   BitCodec.ofFinEncodable TMSt (by decide)
 
-/-- The exact 12-line `StateAccess ... UInt64` instance generated from `Layout.lean` for `tpcN` (`N ≤ 14`). -/
-@[inline] instance instTpcPacked1StateAccess (N : Nat) [NeZero N] :
-    StateAccess
-      (TwoPhaseCommit.State.Label.toDomain (Fin N) RMSt TMSt)
-      (TwoPhaseCommit.State.Label.toCodomain (Fin N) RMSt TMSt)
-      UInt64 where
-  getField f w :=
-    match f with
-    | .rmState     => packedGet1 (D := Fin N) (V := RMSt) 0 w
-    | .tmState     => packedGet0 (V := TMSt) (2 * N).toUInt64 w
-    | .tmPrepared  => packedGetRel1 (D := Fin N) (2 * N + 2).toUInt64 w
-    | .msgPrepared => packedGetRel1 (D := Fin N) (3 * N + 2).toUInt64 w
-    | .msgCommit   => packedGetBool0 (4 * N + 2).toUInt64 w
-    | .msgAbort    => packedGetBool0 (4 * N + 3).toUInt64 w
-  setField f fa v w :=
-    match f with
-    | .rmState     => packedSet1 (D := Fin N) (V := RMSt) 0 fa v w
-    | .tmState     => packedSet0 (V := TMSt) (2 * N).toUInt64 fa v w
-    | .tmPrepared  => packedSetRel1 (D := Fin N) (2 * N + 2).toUInt64 fa v w
-    | .msgPrepared => packedSetRel1 (D := Fin N) (3 * N + 2).toUInt64 fa v w
-    | .msgCommit   => packedSetBool0 (4 * N + 2).toUInt64 fa v w
-    | .msgAbort    => packedSetBool0 (4 * N + 3).toUInt64 fa v w
+-- Automatically derived `StateAccess` instances via `#veil_derive_packed_state_access`!
+#veil_derive_packed_state_access instTpc3Packed1
+  (TwoPhaseCommit.State.Label)
+  (TwoPhaseCommit.State.Label.toDomain (Fin 3) RMSt TMSt)
+  (TwoPhaseCommit.State.Label.toCodomain (Fin 3) RMSt TMSt)
+  (TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 3) RMSt TMSt))
+
+#veil_derive_packed_state_access instTpc5Packed1
+  (TwoPhaseCommit.State.Label)
+  (TwoPhaseCommit.State.Label.toDomain (Fin 5) RMSt TMSt)
+  (TwoPhaseCommit.State.Label.toCodomain (Fin 5) RMSt TMSt)
+  (TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 5) RMSt TMSt))
+
+#veil_derive_packed_state_access instTpc8Packed1
+  (TwoPhaseCommit.State.Label)
+  (TwoPhaseCommit.State.Label.toDomain (Fin 8) RMSt TMSt)
+  (TwoPhaseCommit.State.Label.toCodomain (Fin 8) RMSt TMSt)
+  (TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 8) RMSt TMSt))
+
+-- Also verify automatic Packed2 (73-bit) derivation on GermanCacheCoherence!
+abbrev GCache := GermanCacheCoherence.CacheState_IndT
+abbrev GMsg := GermanCacheCoherence.MsgCmd_IndT
+@[inline] instance : BitCodec GCache := BitCodec.ofFinEncodable GCache (by decide)
+@[inline] instance : BitCodec GMsg := BitCodec.ofFinEncodable GMsg (by decide)
+@[inline] instance : BitCodec (Fin 3) := BitCodec.ofFinEncodable (Fin 3) (by decide)
+@[inline] instance : BitCodec (GermanCacheCoherence.CacheEntry GCache (Fin 3)) :=
+  BitCodec.ofFinEncodable _ (by decide)
+@[inline] instance : BitCodec (GermanCacheCoherence.MsgEntry GMsg (Fin 3)) :=
+  BitCodec.ofFinEncodable _ (by decide)
+
+#veil_derive_packed_state_access instGerman33Packed2
+  (GermanCacheCoherence.State.Label)
+  (GermanCacheCoherence.State.Label.toDomain GCache GMsg (Fin 3) (Fin 3))
+  (GermanCacheCoherence.State.Label.toCodomain GCache GMsg (Fin 3) (Fin 3))
+  (GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GCache GMsg (Fin 3) (Fin 3)))
 
 /-- Polymorphic `TwoPhaseCommit` invariant written purely against `StateAccess.getField`! -/
 @[inline] def polyTCConsistency {σ : Type} (N : Nat)
@@ -132,10 +147,20 @@ abbrev TMSt := TwoPhaseCommit.TMStateType_IndT
 structure PolyTpcCtx (N : Nat) [NeZero N] where
   dummy : Unit := ()
 
-instance (N : Nat) [NeZero N] : Packed1Model (PolyTpcCtx N) where
+instance : Packed1Model (PolyTpcCtx 3) where
   initStates _ := #[0]
-  checkInv _ w := polyTCConsistency N w
-  expand emit _ w acc := polyExpandTpc N emit w acc
+  checkInv _ w := polyTCConsistency 3 w
+  expand emit _ w acc := polyExpandTpc 3 emit w acc
+
+instance : Packed1Model (PolyTpcCtx 5) where
+  initStates _ := #[0]
+  checkInv _ w := polyTCConsistency 5 w
+  expand emit _ w acc := polyExpandTpc 5 emit w acc
+
+instance : Packed1Model (PolyTpcCtx 8) where
+  initStates _ := #[0]
+  checkInv _ w := polyTCConsistency 8 w
+  expand emit _ w acc := polyExpandTpc 8 emit w acc
 
 @[noinline] def timeIO {α : Type} (act : Unit → IO α) : IO (α × Float) := do
   let t0 ← IO.monoNanosNow

@@ -386,20 +386,14 @@ private def elabPinnedStateAssignment (mod : Module) (component : StateComponent
     (target.args.drop domainSize) (caps.take domainSize) rhs
   let pattern ← mkAssignmentPattern mod component domainArgs (caps.take domainSize)
 
-  let concrete := currentStateField component.name
-  let setTerm ←
-    `(($fieldRepresentation _).$(mkIdent `setSingle) ($pattern) ($replacement) $concrete)
-  let setValue ← Term.elabTerm setTerm none
-  let setType ← inferType setValue
-  let bindName ← mkFreshUserName
-    (mkVeilImplementationDetailName <| Name.mkSimple s!"bind_{component.name}")
-  mapLetDecl bindName setType setValue (kind := .implDetail) fun _ => do
-    let st := mkIdent `st
-    let updateTerm ← withRef ref
-      `($(mkIdent ``modify) (fun $st:ident =>
-        {$st:ident with $(mkIdentFrom target.head component.name):ident := $(mkIdent bindName)}))
-    let updateElem ← `(doElem| $updateTerm:term)
-    Lean.Elab.Do.elabDoExpr updateElem (← dec.ensureUnitAt ref)
+  let sorts ← mod.uninterpretedParamIdents
+  let domStx ← `(($(fieldLabelToDomain stateName) $sorts*))
+  let codStx ← `(($(fieldLabelToCodomain stateName) $sorts*))
+  let fieldLabel := mkIdent (structureFieldLabelTypeName stateName ++ component.name)
+  let updateTerm ← withRef ref
+    `($(mkIdent ``modify) ($(mkIdent ``Veil.StateAccess.setField) (Dom := $domStx) (Cod := $codStx) $fieldLabel ($pattern) ($replacement)))
+  let updateElem ← `(doElem| $updateTerm:term)
+  Lean.Elab.Do.elabDoExpr updateElem (← dec.ensureUnitAt ref)
 
 /-- Compile a state assignment whose capital analysis (`caps`) has already
 run, pinning the fixed indices first. -/
