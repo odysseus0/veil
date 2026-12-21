@@ -28,11 +28,10 @@ def SequentialSearchContext.tryExploreNeighbor
   let ⟨ctx, sg, ds, log, sq⟩ := sctx
   let fingerprint := fp.view succ
   let (isNew, log') := sl.insertIfNew log fingerprint (fun () => .step fpSt label idx)
-  let sg' := LabelTable.inc label sg
   if isNew then
-    ⟨ctx, sg', LabelTable.inc label ds, log', sq.enqueue ⟨fingerprint, succ, nextDepth⟩⟩
+    ⟨ctx, LabelTable.inc label sg, LabelTable.inc label ds, log', sq.enqueue ⟨fingerprint, succ, nextDepth⟩⟩
   else
-    ⟨ctx, sg', ds, log', sq⟩
+    ⟨ctx, LabelTable.inc label sg, ds, log', sq⟩
 
 -- CHECK inline this later? seems a good target to inline
 -- @[inline, specialize]

@@ -615,51 +615,61 @@ private theorem rehashLoop_spec (oldSlots newSlots : Array Nat) (newMask : USize
     · omega
 termination_by oldSlots.size - idx
 
-/-- Cold reverse scan of `entries[0..i)` for key `k` (only called during counterexample trace recovery). -/
-def entriesFindRev {κ : Type} (entries : Array (Nat × LogEntry Nat κ)) (k : Nat) :
-    (i : Nat) → (i ≤ entries.size) → Option (LogEntry Nat κ)
+/-- Cold reverse scan of parallel `entryKeys[0..i)` / `entryVals[0..i)` for key `k`
+    (only called during counterexample trace recovery). -/
+def entriesFindRev {κ : Type} (entryKeys : Array Nat) (entryVals : Array (LogEntry Nat κ))
+    (hlen : entryVals.size = entryKeys.size) (k : Nat) :
+    (i : Nat) → (i ≤ entryKeys.size) → Option (LogEntry Nat κ)
   | 0, _ => none
   | i + 1, hi =>
-    let p := entries[i]'(by omega)
-    if p.1 == k then some p.2 else entriesFindRev entries k i (by omega)
+    if entryKeys[i]'(by omega) == k then
+      some (entryVals[i]'(by omega))
+    else
+      entriesFindRev entryKeys entryVals hlen k i (by omega)
 
-private theorem entriesFindRev_push_go {κ : Type} (entries : Array (Nat × LogEntry Nat κ))
-    (x : Nat × LogEntry Nat κ) (k : Nat) (i : Nat) (hi : i ≤ entries.size) :
-    entriesFindRev (entries.push x) k i (by rw [Array.size_push]; omega) =
-      entriesFindRev entries k i hi := by
+private theorem entriesFindRev_push_go {κ : Type} (entryKeys : Array Nat)
+    (entryVals : Array (LogEntry Nat κ)) (hlen : entryVals.size = entryKeys.size)
+    (k0 : Nat) (e : LogEntry Nat κ) (k : Nat) (i : Nat) (hi : i ≤ entryKeys.size) :
+    entriesFindRev (entryKeys.push k0) (entryVals.push e) (by simp [hlen]) k i (by rw [Array.size_push]; omega) =
+      entriesFindRev entryKeys entryVals hlen k i hi := by
   induction i with
   | zero => rfl
   | succ m ih =>
     unfold entriesFindRev
-    dsimp only
-    have hget : (entries.push x)[m]'(by rw [Array.size_push]; omega) = entries[m]'(by omega) :=
+    have hgetK : (entryKeys.push k0)[m]'(by rw [Array.size_push]; omega) = entryKeys[m]'(by omega) :=
       Array.getElem_push_lt (by omega)
-    rw [hget]
+    have hgetV : (entryVals.push e)[m]'(by rw [Array.size_push]; omega) = entryVals[m]'(by omega) :=
+      Array.getElem_push_lt (by omega)
+    rw [hgetK, hgetV]
     split
     · rfl
     · exact ih (by omega)
 
-private theorem entriesFindRev_push {κ : Type} (entries : Array (Nat × LogEntry Nat κ))
+private theorem entriesFindRev_push {κ : Type} (entryKeys : Array Nat)
+    (entryVals : Array (LogEntry Nat κ)) (hlen : entryVals.size = entryKeys.size)
     (k0 : Nat) (e : LogEntry Nat κ) (k : Nat) :
-    entriesFindRev (entries.push (k0, e)) k (entries.push (k0, e)).size (Nat.le_refl _) =
-      if k0 == k then some e else entriesFindRev entries k entries.size (Nat.le_refl _) := by
-  have hstep : ∀ (n : Nat) (hn : n = entries.size + 1) (hle : n ≤ (entries.push (k0, e)).size),
-      entriesFindRev (entries.push (k0, e)) k n hle =
-        if k0 == k then some e else entriesFindRev entries k entries.size (Nat.le_refl _) := by
+    entriesFindRev (entryKeys.push k0) (entryVals.push e) (by simp [hlen]) k
+        (entryKeys.push k0).size (Nat.le_refl _) =
+      if k0 == k then some e else entriesFindRev entryKeys entryVals hlen k entryKeys.size (Nat.le_refl _) := by
+  have hstep : ∀ (n : Nat) (hn : n = entryKeys.size + 1) (hle : n ≤ (entryKeys.push k0).size),
+      entriesFindRev (entryKeys.push k0) (entryVals.push e) (by simp [hlen]) k n hle =
+        if k0 == k then some e else entriesFindRev entryKeys entryVals hlen k entryKeys.size (Nat.le_refl _) := by
     intro n hn hle
     subst hn
     conv => lhs; unfold entriesFindRev
-    dsimp only
-    have hget : (entries.push (k0, e))[entries.size]'(by rw [Array.size_push]; omega) = (k0, e) := by
-      simp
-    rw [hget]
-    dsimp only
+    have hgetK : (entryKeys.push k0)[entryKeys.size]'(by rw [Array.size_push]; omega) = k0 := by simp
+    have hgetV : (entryVals.push e)[entryKeys.size]'(by rw [Array.size_push, hlen]; omega) = e := by
+      have hnot : ¬ entryKeys.size < entryVals.size := by omega
+      simp [Array.getElem_push, hnot]
+    rw [hgetK, hgetV]
     split
     · rfl
-    · exact entriesFindRev_push_go entries (k0, e) k entries.size (Nat.le_refl _)
+    · exact entriesFindRev_push_go entryKeys entryVals hlen k0 e k entryKeys.size (Nat.le_refl _)
   exact hstep _ (Array.size_push ..) (Nat.le_refl _)
 
-/-- Flat open-addressing visited set + cold append-only parent-trace log for `Nat` fingerprints. -/
+/-- Flat open-addressing visited set + cold SoA append-only parent-trace log for `Nat` fingerprints.
+    `entryKeys` and `entryVals` are stored as parallel arrays to avoid allocating a `Prod` box
+    per distinct state (~42 MB saved on 1.75M states). -/
 structure FlatNatLog (κ : Type) where
   slots : Array Nat
   mask : USize
@@ -667,7 +677,9 @@ structure FlatNatLog (κ : Type) where
   hsz : mask.toNat + 1 = slots.size
   hPow2 : ∃ b, mask.toNat + 1 = 2 ^ b
   hcap : mask.toNat + 1 ≤ maxFlatCap
-  entries : Array (Nat × LogEntry Nat κ)
+  entryKeys : Array Nat
+  entryVals : Array (LogEntry Nat κ)
+  hEntries : entryVals.size = entryKeys.size
   overflow : Std.HashMap Nat (LogEntry Nat κ)
 
 namespace FlatNatLog
@@ -682,7 +694,7 @@ instance {κ : Type} : Membership Nat (FlatNatLog κ) where
 /-- Cold parent-trace lookup (only called during `recoverTrace` on counterexamples). -/
 def lookup {κ : Type} (t : FlatNatLog κ) : LogLookup Nat κ := fun k =>
   if k != sentinelNat then
-    match entriesFindRev t.entries k t.entries.size (Nat.le_refl _) with
+    match entriesFindRev t.entryKeys t.entryVals t.hEntries k t.entryKeys.size (Nat.le_refl _) with
     | some e => some e
     | none => t.overflow[k]?
   else
@@ -690,18 +702,18 @@ def lookup {κ : Type} (t : FlatNatLog κ) : LogLookup Nat κ := fun k =>
 
 /-- Number of distinct fingerprints recorded in `t`. -/
 @[inline] def size {κ : Type} (t : FlatNatLog κ) : Nat :=
-  t.entries.size + t.overflow.size
+  t.entryKeys.size + t.overflow.size
 
 /-- Materialize all `(fingerprint, LogEntry)` pairs (for tests / diagnostics). -/
 def toList {κ : Type} (t : FlatNatLog κ) : List (Nat × LogEntry Nat κ) :=
-  t.entries.toList ++ t.overflow.toList
+  (t.entryKeys.toList.zip t.entryVals.toList) ++ t.overflow.toList
 
 /-- Well-formedness invariant of `FlatNatLog κ`. -/
 structure WF {κ : Type} (t : FlatNatLog κ) : Prop where
   probe_wf : ProbeWF t.slots t.mask
   entries_sync : ∀ k, k ≠ sentinelNat →
     ((∃ i, ∃ (hi : i < t.slots.size), t.slots[i] = k) ↔
-     (entriesFindRev t.entries k t.entries.size (Nat.le_refl _)).isSome)
+     (entriesFindRev t.entryKeys t.entryVals t.hEntries k t.entryKeys.size (Nat.le_refl _)).isSome)
   overflow_disjoint : ∀ k, k ≠ sentinelNat →
     (∃ i, ∃ (hi : i < t.slots.size), t.slots[i] = k) → k ∉ t.overflow
 
@@ -719,7 +731,9 @@ def empty {κ : Type} : FlatNatLog κ :=
     hsz := by rw [Array.size_replicate]; exact hm
     hPow2 := ⟨8, by rw [hm]⟩
     hcap := by rw [hm]; unfold initFlatCap maxFlatCap; omega
-    entries := #[]
+    entryKeys := #[]
+    entryVals := #[]
+    hEntries := rfl
     overflow := {} }
 
 theorem wf_empty {κ : Type} : WF (empty (κ := κ)) := by
@@ -760,7 +774,7 @@ theorem mem_iff_isSome_lookup {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : 
   · have hkb : (k != sentinelNat) = true := bne_iff_ne.mpr hk
     simp only [hkb, ↓reduceIte]
     rw [hwf.entries_sync k hk]
-    cases h : entriesFindRev t.entries k t.entries.size (Nat.le_refl _) with
+    cases h : entriesFindRev t.entryKeys t.entryVals t.hEntries k t.entryKeys.size (Nat.le_refl _) with
     | none =>
       simp only [Option.isSome_none, Bool.false_eq_true, and_false, false_or]
       exact Std.HashMap.mem_iff_isSome_getElem?
@@ -792,7 +806,9 @@ def grow {κ : Type} (t : FlatNatLog κ) : FlatNatLog κ :=
         obtain ⟨b, hb⟩ := t.hPow2
         exact ⟨b + 1, by rw [hm]; show oldCap * 2 = 2 ^ (b + 1); rw [Nat.pow_succ, ← hb, t.hsz]⟩
       hcap := by rw [hm]; exact hnewCap
-      entries := t.entries
+      entryKeys := t.entryKeys
+      entryVals := t.entryVals
+      hEntries := t.hEntries
       overflow := t.overflow }
   else
     t
@@ -879,13 +895,19 @@ def insertAtRes {κ : Type} (t : FlatNatLog κ) (k : Nat)
       (false, t)
     else
       have hres' : res.toNat < t.slots.size := usize_lt_cap_to_slot_lt t.hsz t.hcap hres
-      let count' := t.count + 1
+      let ⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩ := t
+      let count' := count + 1
       let t' : FlatNatLog κ := {
-        t with
-        slots := t.slots.uset res k hres'
+        slots := slots.uset res k hres'
+        mask
         count := count'
-        hsz := by rw [Array.size_uset]; exact t.hsz
-        entries := t.entries.push (k, mkEntry ())
+        hsz := by rw [Array.size_uset]; exact hsz
+        hPow2
+        hcap
+        entryKeys := entryKeys.push k
+        entryVals := entryVals.push (mkEntry ())
+        hEntries := by simp [hEntries]
+        overflow
       }
       if count' * 2 >= capU then
         (true, t'.grow)
@@ -959,9 +981,10 @@ private theorem placeEmpty_spec {κ : Type}
     (hsz : mask.toNat + 1 = slots.size)
     (hPow2 : ∃ b, mask.toNat + 1 = 2 ^ b)
     (hcap : mask.toNat + 1 ≤ maxFlatCap)
-    (entries : Array (Nat × LogEntry Nat κ))
+    (entryKeys : Array Nat) (entryVals : Array (LogEntry Nat κ))
+    (hEntries : entryVals.size = entryKeys.size)
     (overflow : Std.HashMap Nat (LogEntry Nat κ))
-    (hwf : WF ⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩)
+    (hwf : WF ⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩)
     (k : Nat) (hk : k ≠ sentinelNat) (hnotov : k ∉ overflow) (e : LogEntry Nat κ)
     (res : USize) (hres : res.toNat < slots.size)
     (dFinal : Nat) (hd_lt : dFinal < slots.size)
@@ -970,13 +993,13 @@ private theorem placeEmpty_spec {κ : Type}
     (hprev : ∀ d', d' < dFinal → ∀ (h' : ((mixSlot k mask).toNat + d') % slots.size < slots.size),
       slots[((mixSlot k mask).toNat + d') % slots.size] ≠ k ∧
       slots[((mixSlot k mask).toNat + d') % slots.size] ≠ sentinelNat) :
-    let t : FlatNatLog κ := ⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩
+    let t : FlatNatLog κ := ⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩
     let t' : FlatNatLog κ := ⟨slots.uset res k hres, mask, count + 1, by rw [Array.size_uset]; exact hsz,
-      hPow2, hcap, entries.push (k, e), overflow⟩
+      hPow2, hcap, entryKeys.push k, entryVals.push e, by simp [hEntries], overflow⟩
     k ∉ t ∧ WF t' ∧ (∀ y, y ∈ t' ↔ y ∈ t ∨ y = k) ∧ t'.lookup = lookUpdate t.lookup k e := by
   have hnot_slots := not_in_slots_of_empty_probe hsz hwf.probe_wf k hk dFinal
     (by omega) (by simp only [← hpos_eq]; exact hsent) hprev
-  have hnot_mem : k ∉ (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩ : FlatNatLog κ) := by
+  have hnot_mem : k ∉ (⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩ : FlatNatLog κ) := by
     show ¬ Mem _ k; unfold Mem
     rintro (⟨_, j, hj, hjk⟩ | hov)
     · exact hnot_slots j hj hjk
@@ -1008,15 +1031,15 @@ private theorem placeEmpty_spec {κ : Type}
         show (slots.set res.toNat k hres)[res.toNat]'(by omega) = k
         simp
   have hlookup' : (⟨slots.uset res k hres, mask, count + 1, by rw [Array.size_uset]; exact hsz,
-      hPow2, hcap, entries.push (k, e), overflow⟩ : FlatNatLog κ).lookup =
-      lookUpdate (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩ : FlatNatLog κ).lookup k e := by
+      hPow2, hcap, entryKeys.push k, entryVals.push e, by simp [hEntries], overflow⟩ : FlatNatLog κ).lookup =
+      lookUpdate (⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩ : FlatNatLog κ).lookup k e := by
     funext y
     unfold lookup lookUpdate
     dsimp only
     by_cases hy : y ≠ sentinelNat
     · have hyb : (y != sentinelNat) = true := bne_iff_ne.mpr hy
       simp only [hyb, ↓reduceIte]
-      rw [entriesFindRev_push]
+      rw [entriesFindRev_push entryKeys entryVals hEntries]
       by_cases hky : k = y
       · subst hky; simp
       · have hkb1 : (k == y) = false := beq_false_of_ne hky
@@ -1026,10 +1049,10 @@ private theorem placeEmpty_spec {κ : Type}
       have hkb : (k == y) = false := beq_false_of_ne (fun heq => hk (heq ▸ Classical.not_not.mp hy))
       simp only [hkb, Bool.false_eq_true, ↓reduceIte]
   have hwf' : WF (⟨slots.uset res k hres, mask, count + 1, by rw [Array.size_uset]; exact hsz,
-      hPow2, hcap, entries.push (k, e), overflow⟩ : FlatNatLog κ) := by
+      hPow2, hcap, entryKeys.push k, entryVals.push e, by simp [hEntries], overflow⟩ : FlatNatLog κ) := by
     refine ⟨probeWF_set_empty hsz hwf.probe_wf k hk res hres dFinal hd_lt hpos_eq hprev, ?_, ?_⟩
     · intro y hy
-      rw [hmem_slots' y hy, entriesFindRev_push]
+      rw [hmem_slots' y hy, entriesFindRev_push entryKeys entryVals hEntries]
       by_cases hky : k = y
       · subst hky; simp
       · have hkb : (k == y) = false := beq_false_of_ne hky
@@ -1040,8 +1063,8 @@ private theorem placeEmpty_spec {κ : Type}
       · exact hwf.overflow_disjoint y hy hys'
       · exact hnotov
   have hmem' : ∀ y, y ∈ (⟨slots.uset res k hres, mask, count + 1, by rw [Array.size_uset]; exact hsz,
-      hPow2, hcap, entries.push (k, e), overflow⟩ : FlatNatLog κ) ↔
-      y ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩ : FlatNatLog κ) ∨ y = k := by
+      hPow2, hcap, entryKeys.push k, entryVals.push e, by simp [hEntries], overflow⟩ : FlatNatLog κ) ↔
+      y ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩ : FlatNatLog κ) ∨ y = k := by
     intro y
     show Mem _ y ↔ Mem _ y ∨ y = k
     unfold Mem; dsimp only
@@ -1058,7 +1081,7 @@ theorem insertIfNew_spec {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : Nat)
     WF t' ∧
     (isNew = false → k ∈ t ∧ (∀ y, y ∈ t' ↔ y ∈ t) ∧ t'.lookup = t.lookup) ∧
     (isNew = true → k ∉ t ∧ (∀ y, y ∈ t' ↔ y ∈ t ∨ y = k) ∧ t'.lookup = lookUpdate t.lookup k (mkEntry ())) := by
-  rcases t with ⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩
+  rcases t with ⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩
   unfold insertIfNew insertOverflow insertIfNewMiss
   dsimp only
   by_cases hk : k = sentinelNat
@@ -1066,14 +1089,14 @@ theorem insertIfNew_spec {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : Nat)
     simp only [hnk, Bool.false_eq_true, ↓reduceIte]
     by_cases hov : overflow.contains k = true
     · simp only [hov, ↓reduceIte]
-      have hmemk : k ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩ : FlatNatLog κ) :=
+      have hmemk : k ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩ : FlatNatLog κ) :=
         Or.inr (Std.HashMap.contains_iff_mem.mp hov)
       exact ⟨hwf, fun _ => ⟨hmemk, fun _ => trivial, trivial⟩, fun h => by cases h⟩
     · simp only [hov, Bool.false_eq_true, ↓reduceIte]
       have hnotov : k ∉ overflow := fun h => hov (Std.HashMap.contains_iff_mem.mpr h)
-      have hnot_mem : k ∉ (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩ : FlatNatLog κ) := by
+      have hnot_mem : k ∉ (⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩ : FlatNatLog κ) := by
         rintro (⟨hlt, _⟩ | h); exact hlt hk; exact hnotov h
-      have hwf' : WF (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow.insert k (mkEntry ())⟩ : FlatNatLog κ) := by
+      have hwf' : WF (⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow.insert k (mkEntry ())⟩ : FlatNatLog κ) := by
         refine ⟨hwf.probe_wf, hwf.entries_sync, ?_⟩
         intro y hy hys hmem_ov
         rw [Std.HashMap.mem_insert] at hmem_ov
@@ -1097,7 +1120,7 @@ theorem insertIfNew_spec {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : Nat)
             simp only [hyb, ↓reduceIte]
             have hne : (k == y) = false := beq_false_of_ne (fun heq => hy (heq ▸ hk))
             simp only [hne, Bool.false_eq_true, ↓reduceIte]
-            cases hf : entriesFindRev entries y entries.size (Nat.le_refl _) with
+            cases hf : entriesFindRev entryKeys entryVals hEntries y entryKeys.size (Nat.le_refl _) with
             | some e => rfl
             | none => rw [Std.HashMap.getElem?_insert]; simp [hne]
   · have hkb : (k != sentinelNat) = true := bne_iff_ne.mpr hk
@@ -1106,7 +1129,7 @@ theorem insertIfNew_spec {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : Nat)
     rw [huget]
     by_cases hhit : slots[(mixSlot k mask).toNat]'(mixSlot_lt hsz k) = k
     · simp only [hhit, beq_self_eq_true, ↓reduceIte]
-      have hmemk : k ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩ : FlatNatLog κ) :=
+      have hmemk : k ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩ : FlatNatLog κ) :=
         Or.inl ⟨hk, (mixSlot k mask).toNat, mixSlot_lt hsz k, hhit⟩
       exact ⟨hwf, fun _ => ⟨hmemk, fun _ => trivial, trivial⟩, fun h => by cases h⟩
     have hhit_b : (slots[(mixSlot k mask).toNat]'(mixSlot_lt hsz k) == k) = false := beq_false_of_ne hhit
@@ -1126,7 +1149,7 @@ theorem insertIfNew_spec {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : Nat)
     obtain ⟨hfound, hfull, hempty⟩ := hspec
     by_cases h1 : res = mask + 1
     · simp only [res, h1, beq_self_eq_true, ↓reduceIte]
-      have hmemk : k ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩ : FlatNatLog κ) :=
+      have hmemk : k ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩ : FlatNatLog κ) :=
         Or.inl ⟨hk, hfound h1⟩
       exact ⟨hwf, fun _ => ⟨hmemk, fun _ => trivial, trivial⟩, fun h => by cases h⟩
     · have h1b : (res == mask + 1) = false := beq_false_of_ne h1
@@ -1146,14 +1169,14 @@ theorem insertIfNew_spec {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : Nat)
         have hnot_slots := not_in_slots_of_full_probe hsz k hall
         by_cases hov : overflow.contains k = true
         · simp only [hov, ↓reduceIte]
-          have hmemk : k ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩ : FlatNatLog κ) :=
+          have hmemk : k ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩ : FlatNatLog κ) :=
             Or.inr (Std.HashMap.contains_iff_mem.mp hov)
           exact ⟨hwf, fun _ => ⟨hmemk, fun _ => trivial, trivial⟩, fun h => by cases h⟩
         · simp only [hov, Bool.false_eq_true, ↓reduceIte]
           have hnotov : k ∉ overflow := fun h => hov (Std.HashMap.contains_iff_mem.mpr h)
-          have hnot_mem : k ∉ (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩ : FlatNatLog κ) := by
+          have hnot_mem : k ∉ (⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩ : FlatNatLog κ) := by
             rintro (⟨_, j, hj, hjk⟩ | h); exact hnot_slots j hj hjk; exact hnotov h
-          have hwf' : WF (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow.insert k (mkEntry ())⟩ : FlatNatLog κ) := by
+          have hwf' : WF (⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow.insert k (mkEntry ())⟩ : FlatNatLog κ) := by
             refine ⟨hwf.probe_wf, hwf.entries_sync, ?_⟩
             intro y hy hys hmem_ov
             rw [Std.HashMap.mem_insert] at hmem_ov
@@ -1177,7 +1200,7 @@ theorem insertIfNew_spec {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : Nat)
               by_cases hy : y ≠ sentinelNat
               · have hyb : (y != sentinelNat) = true := bne_iff_ne.mpr hy
                 simp only [hyb, ↓reduceIte]
-                cases hf : entriesFindRev entries y entries.size (Nat.le_refl _) with
+                cases hf : entriesFindRev entryKeys entryVals hEntries y entryKeys.size (Nat.le_refl _) with
                 | some e =>
                   have hys : ∃ i, ∃ (hi : i < slots.size), slots[i] = y :=
                     (hwf.entries_sync y hy).mpr (by rw [hf]; rfl)
@@ -1195,7 +1218,7 @@ theorem insertIfNew_spec {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : Nat)
         by_cases hov_chk : (!overflow.isEmpty && overflow.contains k) = true
         · simp only [hov_chk, ↓reduceIte]
           have hov : k ∈ overflow := Std.HashMap.contains_iff_mem.mp ((Bool.and_eq_true _ _).mp hov_chk).2
-          have hmemk : k ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩ : FlatNatLog κ) := Or.inr hov
+          have hmemk : k ∈ (⟨slots, mask, count, hsz, hPow2, hcap, entryKeys, entryVals, hEntries, overflow⟩ : FlatNatLog κ) := Or.inr hov
           exact ⟨hwf, fun _ => ⟨hmemk, fun _ => trivial, trivial⟩, fun h => by cases h⟩
         · simp only [hov_chk, Bool.false_eq_true, ↓reduceIte]
           have hnotov : k ∉ overflow := by
@@ -1211,7 +1234,7 @@ theorem insertIfNew_spec {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : Nat)
             simp [hne, hc]
           have hd_lt' : dFinal < slots.size := by omega
           obtain ⟨hnot_mem, hwf', hmem', hlookup'⟩ :=
-            placeEmpty_spec slots mask count hsz hPow2 hcap entries overflow hwf k hk hnotov (mkEntry ())
+            placeEmpty_spec slots mask count hsz hPow2 hcap entryKeys entryVals hEntries overflow hwf k hk hnotov (mkEntry ())
               res hres_lt dFinal hd_lt' hpos_eq hsent hprev
           split
           · obtain ⟨hwfg, hmemg, hlookg⟩ := grow_spec _ hwf'
