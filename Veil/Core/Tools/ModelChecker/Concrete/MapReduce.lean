@@ -1995,18 +1995,61 @@ section FastArrayFrontierParallel
 
 open ParFrontier
 
-/-- Array-backed worker local context, eliminating `List.cons` per discovered state. -/
+/-- Thread-local box around `fastShards` so passing it into worker closures avoids atomic RC
+traffic on the shared `VectorUSize (FlatKeySet σₕ)` header. -/
+private structure LocalFastShardsBox (σₕ : Type) [BEq σₕ] [Hashable σₕ] (numShards : PosUSize) where
+  val : VectorUSize (FlatKeySet σₕ) numShards
+  pad : Nat := 0
+
+/-- Sync invariant between the `FlatKeySet` fast-lookup sidecar and `globalSeen`. -/
+private abbrev FastShardsSync {σₕ κ Shard : Type} [BEq σₕ] [Hashable σₕ] [Membership σₕ Shard]
+    {numShards : PosUSize}
+    (globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards)
+    (fastShards : VectorUSize (FlatKeySet σₕ) numShards) : Prop :=
+  ∀ (s : USize) (hs : s < numShards),
+    (fastShards.uget s hs).WF ∧ ∀ k, k ∈ fastShards.uget s hs ↔ k ∈ globalSeen.shards.uget s hs
+
+/-- Fast unboxed membership check against the `FlatKeySet` sidecar (borrowed, zero RC traffic). -/
+@[noinline, specialize]
+private def fastShardsContains {σₕ : Type} [BEq σₕ] [Hashable σₕ] {numShards : PosUSize}
+    (fs : @& VectorUSize (FlatKeySet σₕ) numShards) (k : @& σₕ) : Bool :=
+  let shardIdx := ShardedSetUInt.shardIdxOfUSize (numShards := numShards) k
+  (fs.uget shardIdx (ShardedSetUInt.shardIdxOfUSize_lt k numShards.property)).contains k
+
+private theorem fastShardsContains_eq
+    {globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards}
+    {fs : VectorUSize (FlatKeySet σₕ) numShards}
+    (h_fast : FastShardsSync globalSeen fs) (k : σₕ) :
+    fastShardsContains fs k = true ↔ k ∈ globalSeen := by
+  unfold fastShardsContains
+  have hs_lt := ShardedSetUInt.shardIdxOfUSize_lt k numShards.property
+  rw [FlatKeySet.contains_iff_mem (h_fast _ hs_lt).1, (h_fast _ hs_lt).2,
+      ← KeyShard.contains_iff_mem, ← ShardedUSize.contains_iff_mem]
+  rfl
+
+/-- Array-backed worker local context with unboxed `FlatKeySet` deduplication, eliminating
+`List.cons` and `Std.HashSet` `AssocList` allocations per discovered state. -/
 private structure ParWorkerLocal (σ κ σₕ : Type) (T : Type → Type)
     [fp : StateFingerprint σ σₕ] [LabelTable κ T] where
   base : BaseSearchContext σ κ σₕ
   statesGenerated : T Nat
-  seen : Std.HashSet σₕ
+  seen : FlatKeySet σₕ
   queue : Array (MapReduceQueueItem σₕ σ κ)
 
-/-- Spec-only view of `ParWorkerLocal` as `MapReduceSearchContextLocal`. -/
+/-- Spec-only view of `ParWorkerLocal` as `MapReduceSearchContextLocal` (erased at runtime). -/
 private def ParWorkerLocal.toLocal (w : ParWorkerLocal σ κ σₕ T) :
     MapReduceSearchContextLocal σ κ σₕ T :=
-  ⟨w.base, w.statesGenerated, w.seen, w.queue.toList⟩
+  ⟨w.base, w.statesGenerated, Std.HashSet.ofList (w.queue.toList.map (·.fingerprint)), w.queue.toList⟩
+
+/-- Worker-local `FlatKeySet` invariant: well-formed and exact domain match with `queue`. -/
+private abbrev ParWorkerLocal.Valid (w : ParWorkerLocal σ κ σₕ T) : Prop :=
+  w.seen.WF ∧ ∀ k, k ∈ w.seen ↔ ∃ item ∈ w.queue.toList, item.fingerprint = k
+
+private theorem mem_ofList_map_fp {α : Type} (items : List (MapReduceQueueItem σₕ α κ)) (k : σₕ) :
+    k ∈ Std.HashSet.ofList (items.map (·.fingerprint)) ↔
+      ∃ item ∈ items, item.fingerprint = k := by
+  rw [Std.HashSet.mem_ofList]
+  simp only [List.contains_iff_mem, List.mem_map]
 
 /-- Monomorphic streaming fold function specialized for `ParWorkerLocal`. -/
 private abbrev ParFoldTr (ρ σ κ σₕ : Type) (T : Type → Type) [StateFingerprint σ σₕ] [LabelTable κ T] :=
@@ -2016,21 +2059,21 @@ private abbrev ParFoldTr (ρ σ κ σₕ : Type) (T : Type → Type) [StateFinge
   (List (FailedTransition κ Int σ) → FailedTransition κ Int σ → List (FailedTransition κ Int σ)) →
   Nat × ParWorkerLocal σ κ σₕ T × List (FailedTransition κ Int σ)
 
-/-- Hot-path neighbor exploration: `LabelTable.inc` (no closure), borrowed `globalSeen`,
-single-probe `seen.containsThenInsert`, and contiguous `Array.push`. -/
+/-- Hot-path neighbor exploration: `LabelTable.inc` (no closure), borrowed `fastShards`,
+single-probe unboxed `FlatKeySet.containsThenInsert`, and contiguous `Array.push`. -/
 @[inline]
 private def ParWorkerLocal.tryExploreNeighborBoxed
-    (gsBox : @& LocalGlobalSeenBox σₕ κ Shard numShards)
+    (fsBox : @& LocalFastShardsBox σₕ numShards)
     (fpSt : @& σₕ) (idx : Nat)
     (lctx : ParWorkerLocal σ κ σₕ T)
     (label : @& κ) (succ : σ) : ParWorkerLocal σ κ σₕ T :=
   let ⟨ctx, generated, seen, q⟩ := lctx
   let generated := LabelTable.inc label generated
   let fingerprint := fp.view succ
-  if globalSeenContains gsBox.val fingerprint then
+  if fastShardsContains fsBox.val fingerprint then
     ⟨ctx, generated, seen, q⟩
   else
-    let (alreadySeen, seen') := seen.containsThenInsert fingerprint
+    let (alreadySeen, seen') := seen.containsThenInsert fingerprint 1024
     if alreadySeen then
       ⟨ctx, generated, seen', q⟩
     else
@@ -2038,14 +2081,14 @@ private def ParWorkerLocal.tryExploreNeighborBoxed
 
 @[inline]
 private def ParWorkerLocal.processSuccessorsBoxed
-    (gsBox : @& LocalGlobalSeenBox σₕ κ Shard numShards)
+    (fsBox : @& LocalFastShardsBox σₕ numShards)
     (fpSt : @& σₕ) (start : Nat) (successors : List (κ × σ))
     (lctx : ParWorkerLocal σ κ σₕ T) : ParWorkerLocal σ κ σₕ T :=
   successors.foldlIdx (start := start) (init := lctx) fun i acc (label, postState) =>
-    ParWorkerLocal.tryExploreNeighborBoxed gsBox fpSt i acc label postState
+    ParWorkerLocal.tryExploreNeighborBoxed fsBox fpSt i acc label postState
 
 private def ParWorkerLocal.processStateBoxed
-    (gsBox : @& LocalGlobalSeenBox σₕ κ Shard numShards)
+    (fsBox : @& LocalFastShardsBox σₕ numShards)
     (params : SearchParameters ρ σ) (th : ρ)
     (fpSt : σₕ) (curr : σ) (trs : Transitions κ Int σ)
     (lctx : ParWorkerLocal σ κ σₕ T) : ParWorkerLocal σ κ σₕ T :=
@@ -2055,11 +2098,11 @@ private def ParWorkerLocal.processStateBoxed
   | none => ⟨ctx', generated, seen, q⟩
   | some successfulTransitions =>
     let ctx'' := { ctx' with statesFound := ctx'.statesFound + successfulTransitions.length }
-    ParWorkerLocal.processSuccessorsBoxed gsBox fpSt 0 successfulTransitions ⟨ctx'', generated, seen, q⟩
+    ParWorkerLocal.processSuccessorsBoxed fsBox fpSt 0 successfulTransitions ⟨ctx'', generated, seen, q⟩
 
 @[inline]
 private def ParWorkerLocal.processStateStreamingBoxed
-    (gsBox : @& LocalGlobalSeenBox σₕ κ Shard numShards)
+    (fsBox : @& LocalFastShardsBox σₕ numShards)
     (params : SearchParameters ρ σ) (th : ρ)
     {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
     (foldTr : ParFoldTr ρ σ κ σₕ T)
@@ -2071,12 +2114,12 @@ private def ParWorkerLocal.processStateStreamingBoxed
     | .reachedDepthBound bound => completedDepth >= bound
     | _ => false
   if !safetyViolations.isEmpty || depthBoundHit then
-    lctx.processStateBoxed gsBox params th fpSt curr (sys.tr th curr)
+    lctx.processStateBoxed fsBox params th fpSt curr (sys.tr th curr)
   else
     let (numSuccs, ⟨ctx', generated', seen', q'⟩, failuresRev) :=
       foldTr th curr lctx
         (fun i acc label postState =>
-          ParWorkerLocal.tryExploreNeighborBoxed gsBox fpSt i acc label postState)
+          ParWorkerLocal.tryExploreNeighborBoxed fsBox fpSt i acc label postState)
         ([] : List (FailedTransition κ Int σ))
         (fun fs f => f :: fs)
     if numSuccs > 0 && failuresRev.isEmpty then
@@ -2094,10 +2137,10 @@ private def ParWorkerLocal.processStateStreamingBoxed
         ⟨{ ctx'' with statesFound := ctx''.statesFound + numSuccs }, generated', seen', q'⟩
 
 private theorem par_processSuccessorsBoxed_base_eq
-    (gsBox : LocalGlobalSeenBox σₕ κ Shard numShards)
+    (fsBox : LocalFastShardsBox σₕ numShards)
     (fpSt : σₕ) (start : Nat) (succs : List (κ × σ))
     (lctx : ParWorkerLocal σ κ σₕ T) :
-    (lctx.processSuccessorsBoxed gsBox fpSt start succs).base = lctx.base := by
+    (lctx.processSuccessorsBoxed fsBox fpSt start succs).base = lctx.base := by
   unfold ParWorkerLocal.processSuccessorsBoxed
   induction succs generalizing lctx start with
   | nil => rfl
@@ -2112,12 +2155,12 @@ private theorem par_processSuccessorsBoxed_base_eq
     · split <;> rfl
 
 private theorem par_processSuccessorsBoxed_with_base
-    (gsBox : LocalGlobalSeenBox σₕ κ Shard numShards)
+    (fsBox : LocalFastShardsBox σₕ numShards)
     (fpSt : σₕ) (start : Nat) (succs : List (κ × σ))
     (ctx₁ ctx₂ : BaseSearchContext σ κ σₕ) (generated : T Nat)
-    (seen : Std.HashSet σₕ) (q : Array (MapReduceQueueItem σₕ σ κ)) :
-    let res := (ParWorkerLocal.mk ctx₁ generated seen q).processSuccessorsBoxed gsBox fpSt start succs
-    (ParWorkerLocal.mk ctx₂ generated seen q).processSuccessorsBoxed gsBox fpSt start succs =
+    (seen : FlatKeySet σₕ) (q : Array (MapReduceQueueItem σₕ σ κ)) :
+    let res := (ParWorkerLocal.mk ctx₁ generated seen q).processSuccessorsBoxed fsBox fpSt start succs
+    (ParWorkerLocal.mk ctx₂ generated seen q).processSuccessorsBoxed fsBox fpSt start succs =
       ⟨ctx₂, res.statesGenerated, res.seen, res.queue⟩ := by
   unfold ParWorkerLocal.processSuccessorsBoxed
   induction succs generalizing generated seen q start with
@@ -2132,7 +2175,9 @@ private theorem par_processSuccessorsBoxed_with_base
 private theorem ParWorkerLocal.processSuccessorsBoxed_preserves_invs
     {params : SearchParameters ρ σ} {th : ρ}
     {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
-    {gsBox : LocalGlobalSeenBox σₕ κ Shard numShards}
+    {globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards}
+    {fsBox : LocalFastShardsBox σₕ numShards}
+    (h_fast : FastShardsSync globalSeen fsBox.val)
     {p : MapReduceQueueItem σₕ σ κ → Prop}
     {fpSt : σₕ} (start : Nat) (curr : σ) {succs : List (κ × σ)}
     {lctx : ParWorkerLocal σ κ σₕ T}
@@ -2140,94 +2185,169 @@ private theorem ParWorkerLocal.processSuccessorsBoxed_preserves_invs
     (h_reachable : sys.reachable curr)
     (h_succs : ∀ (label : κ) (st : σ),
       (label, st) ∈ succs ↔ (label, ExecutionOutcome.success st) ∈ sys.tr th curr)
-    (lctx_invs : MapReduceSearchContextLocalInvariants sys params gsBox.val p lctx.toLocal) :
-    MapReduceSearchContextLocalInvariants sys params gsBox.val p
-      (lctx.processSuccessorsBoxed gsBox fpSt start succs).toLocal := by
+    (h_valid : lctx.Valid)
+    (lctx_invs : MapReduceSearchContextLocalInvariants sys params globalSeen p lctx.toLocal) :
+    (lctx.processSuccessorsBoxed fsBox fpSt start succs).Valid ∧
+    MapReduceSearchContextLocalInvariants sys params globalSeen p
+      (lctx.processSuccessorsBoxed fsBox fpSt start succs).toLocal := by
   unfold ParWorkerLocal.processSuccessorsBoxed; dsimp
   have htmp := List.unattach_attachWith (p := fun a => (a.1, ExecutionOutcome.success a.2) ∈ sys.tr th curr)
     (l := succs) (H := by simp [← h_succs])
   generalize succs.attachWith _ _ = succs' at htmp
   rw [← htmp]; clear htmp h_succs
   induction succs' generalizing lctx start with
-  | nil => simp; assumption
+  | nil => simp; exact ⟨h_valid, lctx_invs⟩
   | cons x succs ih =>
-    rcases x with ⟨⟨label, postState⟩, h⟩; dsimp [List.foldlIdx]; apply ih
-    · rcases lctx with ⟨ctx, gen, seen, q⟩
-      dsimp only [ParWorkerLocal.tryExploreNeighborBoxed]
-      split
-      · exact h_not_finished
-      · split <;> exact h_not_finished
-    · clear ih
+    rcases x with ⟨⟨label, postState⟩, h⟩; dsimp [List.foldlIdx]
+    have hstep : (lctx.tryExploreNeighborBoxed fsBox fpSt start label postState).base.finished = .none ∧
+        (lctx.tryExploreNeighborBoxed fsBox fpSt start label postState).Valid ∧
+        MapReduceSearchContextLocalInvariants sys params globalSeen p
+          (lctx.tryExploreNeighborBoxed fsBox fpSt start label postState).toLocal := by
       rcases lctx with ⟨ctx, gen, seen, q⟩
       unfold ParWorkerLocal.tryExploreNeighborBoxed
       dsimp only
       split
       · rcases lctx_invs with ⟨⟨h1, h2⟩, h3, h4, h5, h6⟩
-        exact ⟨⟨h1, h2⟩, h3, h4, h5, h6⟩
-      · rename_i hgs
-        have hfst : (seen.containsThenInsert (fp.view postState)).1 = seen.contains (fp.view postState) :=
-          Std.HashSet.containsThenInsert_fst
-        have hsnd : (seen.containsThenInsert (fp.view postState)).2 = seen.insert (fp.view postState) :=
-          Std.HashSet.containsThenInsert_snd
-        rw [hfst, hsnd]
-        by_cases hseen : seen.contains (fp.view postState) = true
-        · simp only [hseen, ↓reduceIte]
-          have hmem : fp.view postState ∈ seen := Std.HashSet.contains_iff_mem.mp hseen
-          rcases lctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_not_explored_all, h_dj, h_same_dom, h_succ_coll⟩
-          constructor; on_goal 1 => constructor
-          all_goals dsimp only [ParWorkerLocal.toLocal] at *; try assumption
-          · intro fp'; rw [Std.HashSet.mem_insert, h_same_dom]
+        exact ⟨h_not_finished, h_valid, ⟨h1, h2⟩, h3, h4, h5, h6⟩
+      · rename_i hfs
+        have hspec := FlatKeySet.containsThenInsert_spec seen h_valid.1 (fp.view postState) 1024
+        dsimp only at hspec
+        rcases hpair : seen.containsThenInsert (fp.view postState) 1024 with ⟨alreadySeen, seen'⟩
+        rw [hpair] at hspec
+        dsimp only at hspec ⊢
+        cases alreadySeen
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          have hnot_gs : fp.view postState ∉ globalSeen := by
+            intro hm; exact hfs ((fastShardsContains_eq h_fast _).mpr hm)
+          have hvalid' : (ParWorkerLocal.mk ctx (LabelTable.inc label gen) seen'
+              (q.push ⟨fp.view postState, postState, .step fpSt label start⟩)).Valid := by
+            refine ⟨hspec.1, fun k => ?_⟩
+            rw [hspec.2.2 k, h_valid.2 k]
+            simp only [Array.toList_push, List.mem_append, List.mem_singleton]
             constructor
-            · rintro (heq | hx)
-              · rw [← beq_iff_eq.mp heq]; exact (h_same_dom _).mp hmem
-              · exact hx
-            · exact Or.inr
+            · rintro (rfl | ⟨item, hi, rfl⟩)
+              · exact ⟨_, .inr rfl, rfl⟩
+              · exact ⟨item, .inl hi, rfl⟩
+            · rintro ⟨item, hi | rfl, rfl⟩
+              · exact .inr ⟨item, hi, rfl⟩
+              · exact .inl rfl
+          refine ⟨h_not_finished, hvalid', ?_⟩
+          rcases lctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_not_explored_all, h_dj, h_same_dom, h_succ_coll⟩
+          dsimp only [ParWorkerLocal.toLocal] at *
+          have hmem_push : ∀ k, k ∈ Std.HashSet.ofList ((q.push ⟨fp.view postState, postState, .step fpSt label start⟩).toList.map (·.fingerprint)) ↔
+              k = fp.view postState ∨ k ∈ Std.HashSet.ofList (q.toList.map (·.fingerprint)) := by
+            intro k
+            rw [mem_ofList_map_fp, mem_ofList_map_fp]
+            simp only [Array.toList_push, List.mem_append, List.mem_singleton]
+            constructor
+            · rintro ⟨item, hi | rfl, rfl⟩
+              · exact .inr ⟨item, hi, rfl⟩
+              · exact .inl rfl
+            · rintro (rfl | ⟨item, hi, rfl⟩)
+              · exact ⟨_, .inr rfl, rfl⟩
+              · exact ⟨item, .inl hi, rfl⟩
+          constructor; on_goal 1 => constructor
+          · intro fp' st' ⟨e', hm⟩
+            rw [Array.toList_push, List.mem_append, List.mem_singleton] at hm
+            rcases hm with hm | heq
+            · have := h_q_sound fp' st' ⟨e', hm⟩
+              exact ⟨this.1, ⟨st', e', by simp [hm]⟩, this.2.2⟩
+            · cases heq
+              exact ⟨by grind, ⟨postState, .step fpSt label start, by simp⟩, rfl⟩
+          · intro x ⟨st', e', hm⟩
+            rw [Array.toList_push, List.mem_append, List.mem_singleton] at hm
+            rcases hm with hm | heq
+            · exact h_vis_sound x ⟨st', e', hm⟩
+            · cases heq
+              exact ⟨postState, by grind, rfl⟩
+          · exact h_not_explored_all
+          · intro item hm
+            rw [Array.toList_push, List.mem_append, List.mem_singleton] at hm
+            rcases hm with hm | rfl
+            · exact h_dj item hm
+            · exact hnot_gs
+          · intro fp'; exact mem_ofList_map_fp _ fp'
           · intro hfin fp' st' e' hv l v htr
             rcases h_succ_coll hfin fp' st' e' hv l v htr with hg | hs
             · exact .inl hg
-            · exact .inr (Std.HashSet.mem_insert.mpr (.inr hs))
-        · simp only [hseen, Bool.false_eq_true, ↓reduceIte]
-          have hnot_gs : fp.view postState ∉ gsBox.val := by
-            simpa [globalSeenContains_eq, ShardedUSize.contains_iff_mem] using hgs
-          rcases lctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_not_explored_all, h_dj, h_same_dom, h_succ_coll⟩
-          dsimp only [ParWorkerLocal.toLocal] at *
-          simp at h_q_sound
-          constructor; on_goal 1 => constructor
-          all_goals dsimp only [ParWorkerLocal.toLocal] at *; simp [Array.toList_push]; grind
+            · exact .inr ((hmem_push _).mpr (.inr hs))
+        · simp only [↓reduceIte]
+          have hmem : fp.view postState ∈ seen :=
+            (FlatKeySet.contains_iff_mem h_valid.1 _).mp hspec.2.1.symm
+          have hvalid' : (ParWorkerLocal.mk ctx (LabelTable.inc label gen) seen' q).Valid := by
+            refine ⟨hspec.1, fun k => ?_⟩
+            rw [hspec.2.2 k, h_valid.2 k]
+            exact ⟨fun h => h.elim (fun heq => heq ▸ (h_valid.2 _).mp hmem) id, Or.inr⟩
+          refine ⟨h_not_finished, hvalid', ?_⟩
+          rcases lctx_invs with ⟨⟨h1, h2⟩, h3, h4, h5, h6⟩
+          exact ⟨⟨h1, h2⟩, h3, h4, h5, h6⟩
+    exact ih (start + 1) hstep.1 hstep.2.1 hstep.2.2
 
 private theorem ParWorkerLocal.processSuccessorsBoxed_successors_collected
-    {gsBox : LocalGlobalSeenBox σₕ κ Shard numShards}
-    {lctx : ParWorkerLocal σ κ σₕ T} {fpSt start succs} :
-    letI res := lctx.processSuccessorsBoxed gsBox fpSt start succs
-    ∀ l v, (l, v) ∈ succs ∨ fp.view v ∈ gsBox.val ∨ fp.view v ∈ lctx.seen →
-      fp.view v ∈ gsBox.val ∨ fp.view v ∈ res.seen := by
+    {globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards}
+    {fsBox : LocalFastShardsBox σₕ numShards}
+    (h_fast : FastShardsSync globalSeen fsBox.val)
+    {lctx : ParWorkerLocal σ κ σₕ T} (h_wf : lctx.seen.WF) {fpSt start succs} :
+    letI res := lctx.processSuccessorsBoxed fsBox fpSt start succs
+    ∀ l v, (l, v) ∈ succs ∨ fp.view v ∈ globalSeen ∨ fp.view v ∈ lctx.seen →
+      fp.view v ∈ globalSeen ∨ fp.view v ∈ res.seen := by
   unfold ParWorkerLocal.processSuccessorsBoxed; dsimp
   induction succs generalizing lctx start with
   | nil => simp
   | cons x succs ih =>
     rcases x with ⟨label, postState⟩; dsimp [List.foldlIdx]
+    have hwf' : (lctx.tryExploreNeighborBoxed fsBox fpSt start label postState).seen.WF := by
+      rcases lctx with ⟨ctx, gen, seen, q⟩
+      unfold ParWorkerLocal.tryExploreNeighborBoxed; dsimp only
+      split
+      · exact h_wf
+      · have hspec := FlatKeySet.containsThenInsert_spec seen h_wf (fp.view postState) 1024
+        split <;> exact hspec.1
     intro l v hv
-    apply ih l v
+    apply ih hwf' l v
     rcases lctx with ⟨ctx, gen, seen, q⟩
     unfold ParWorkerLocal.tryExploreNeighborBoxed
     dsimp only
     split
-    · grind
-    · rw [Std.HashSet.containsThenInsert_fst, Std.HashSet.containsThenInsert_snd]
-      split <;> dsimp only at * <;> grind
+    · rename_i hfs
+      rcases hv with (hcons | hgs | hseen)
+      · rcases List.mem_cons.mp hcons with heq | htl
+        · cases heq
+          exact .inr (.inl ((fastShardsContains_eq h_fast _).mp hfs))
+        · exact .inl htl
+      · exact .inr (.inl hgs)
+      · exact .inr (.inr hseen)
+    · have hspec := FlatKeySet.containsThenInsert_spec seen h_wf (fp.view postState) 1024
+      dsimp only at hspec
+      rcases hpair : seen.containsThenInsert (fp.view postState) 1024 with ⟨alreadySeen, seen'⟩
+      rw [hpair] at hspec
+      dsimp only at hspec ⊢
+      have hsub : ∀ k, k = fp.view postState ∨ k ∈ seen → k ∈ seen' := fun k hk => (hspec.2.2 k).mpr hk
+      cases alreadySeen <;> simp only [Bool.false_eq_true, ↓reduceIte]
+      all_goals
+        rcases hv with (hcons | hgs | hseen)
+        · rcases List.mem_cons.mp hcons with heq | htl
+          · cases heq; exact .inr (.inr (hsub _ (.inl rfl)))
+          · exact .inl htl
+        · exact .inr (.inl hgs)
+        · exact .inr (.inr (hsub _ (.inr hseen)))
 
 private theorem ParWorkerLocal.processStateBoxed_progress
     {params : SearchParameters ρ σ} {th : ρ}
     {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
-    {gsBox : LocalGlobalSeenBox σₕ κ Shard numShards}
+    {globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards}
+    {fsBox : LocalFastShardsBox σₕ numShards}
+    (h_fast : FastShardsSync globalSeen fsBox.val)
     {lctx : ParWorkerLocal σ κ σₕ T}
     {p : MapReduceQueueItem σₕ σ κ → Prop}
     (fpSt : σₕ) (curr : σ) (entry : LogEntry σₕ κ)
     (h_reachable : sys.reachable curr)
     (h_not_finished : lctx.base.finished = .none)
-    (lctx_invs : MapReduceSearchContextLocalInvariants sys params gsBox.val p lctx.toLocal) :
-    MapReduceSearchContextLocalInvariants sys params gsBox.val (fun x => p x ∨ x = ⟨fpSt, curr, entry⟩)
-      (lctx.processStateBoxed gsBox params th fpSt curr (sys.tr th curr)).toLocal := by
+    (h_valid : lctx.Valid)
+    (lctx_invs : MapReduceSearchContextLocalInvariants sys params globalSeen p lctx.toLocal) :
+    (lctx.processStateBoxed fsBox params th fpSt curr (sys.tr th curr)).Valid ∧
+    MapReduceSearchContextLocalInvariants sys params globalSeen (fun x => p x ∨ x = ⟨fpSt, curr, entry⟩)
+      (lctx.processStateBoxed fsBox params th fpSt curr (sys.tr th curr)).toLocal := by
   rcases lctx with ⟨ctx, generated, seen, q⟩
   rcases lctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_not_explored_all, h_dj, h_same_dom, h_succ_coll⟩
   dsimp only [ParWorkerLocal.toLocal, ParWorkerLocal.processStateBoxed] at *
@@ -2243,28 +2363,43 @@ private theorem ParWorkerLocal.processStateBoxed_progress
     subst ctx' ctx''; dsimp
     cases earlyTermination
     all_goals (try solve
-      | dsimp [ParWorkerLocal.toLocal]
+      | refine ⟨h_valid, ?_⟩
+        dsimp [ParWorkerLocal.toLocal]
         constructor; on_goal 1 => constructor
         all_goals dsimp only [ParWorkerLocal.toLocal] at *; try solve | assumption | grind)
   subst ctx' ctx''; dsimp; rw [h_not_finished]
+  have hsucc := ParWorkerLocal.processSuccessorsBoxed_preserves_invs (params := params) (sys := sys)
+    h_fast (fpSt := fpSt) 0 curr
+    (lctx := ⟨{ ctx with
+                violatingStates := newViolations ++ ctx.violatingStates
+                finished := none
+                statesFound := ctx.statesFound + (sys.tr th curr).successes.length }, generated, seen, q⟩)
+    rfl h_reachable (fun _ _ => Transitions.mem_success_iff.symm) h_valid
+    (by
+      constructor; on_goal 1 => constructor
+      all_goals dsimp only [ParWorkerLocal.toLocal] at *; try solve | assumption | exact fun _ => h_succ_coll h_not_finished | simp)
+  refine ⟨hsucc.1, ?_⟩
   apply MapReduceSearchContextLocalInvariants.progress_by_one_state (p := p) (curr := curr) (fpSt := fpSt) (e := entry)
-  · apply ParWorkerLocal.processSuccessorsBoxed_preserves_invs
-    · rfl
-    · exact h_reachable
-    · introv; exact Transitions.mem_success_iff.symm
-    · constructor; on_goal 1 => constructor
-      all_goals dsimp only [ParWorkerLocal.toLocal] at *; try solve | assumption | grind
+  · exact hsucc.2
   · introv; intro h1
-    exact ParWorkerLocal.processSuccessorsBoxed_successors_collected l v (.inl (Transitions.mem_success_iff.mp h1))
+    rcases ParWorkerLocal.processSuccessorsBoxed_successors_collected h_fast
+        (lctx := ⟨{ ctx with
+                    violatingStates := newViolations ++ ctx.violatingStates
+                    finished := none
+                    statesFound := ctx.statesFound + (sys.tr th curr).successes.length }, generated, seen, q⟩)
+        (fpSt := fpSt) (start := 0) h_valid.1 l v
+        (.inl (Transitions.mem_success_iff.mp h1)) with hgs | hseen
+    · exact .inl hgs
+    · exact .inr ((mem_ofList_map_fp _ _).mpr ((hsucc.1.2 _).mp hseen))
   · simp
 
 private theorem ParWorkerLocal.processSuccessorsBoxed_log_sound
     {params : SearchParameters ρ σ} {th : ρ}
     {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
-    {gsBox : LocalGlobalSeenBox σₕ κ Shard numShards}
+    {fsBox : LocalFastShardsBox σₕ numShards}
     {lctx : ParWorkerLocal σ κ σₕ T} {rep : σₕ → Option σ}
     (hls : lctx.toLocal.LogSound sys params rep) {fpSt : σₕ} {curr : σ} (hrep : rep fpSt = some curr) :
-    (lctx.processSuccessorsBoxed gsBox fpSt 0 (sys.tr th curr).successes).toLocal.LogSound sys params rep := by
+    (lctx.processSuccessorsBoxed fsBox fpSt 0 (sys.tr th curr).successes).toLocal.LogSound sys params rep := by
   unfold ParWorkerLocal.processSuccessorsBoxed
   rw [List.foldlIdx_eq_foldl_zipIdx, ← List.foldl_attach]
   generalize (sys.tr th curr).successes.zipIdx.attach = succs
@@ -2291,10 +2426,10 @@ private theorem ParWorkerLocal.processSuccessorsBoxed_log_sound
 private theorem ParWorkerLocal.processStateBoxed_log_sound
     {params : SearchParameters ρ σ} {th : ρ}
     {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
-    {gsBox : LocalGlobalSeenBox σₕ κ Shard numShards}
+    {fsBox : LocalFastShardsBox σₕ numShards}
     {lctx : ParWorkerLocal σ κ σₕ T} {rep : σₕ → Option σ}
     (hls : lctx.toLocal.LogSound sys params rep) {fpSt : σₕ} {curr : σ} (hrep : rep fpSt = some curr) :
-    (lctx.processStateBoxed gsBox params th fpSt curr (sys.tr th curr)).toLocal.LogSound sys params rep := by
+    (lctx.processStateBoxed fsBox params th fpSt curr (sys.tr th curr)).toLocal.LogSound sys params rep := by
   rcases lctx with ⟨ctx, generated, seen, q⟩
   rcases hls with ⟨⟨hv, hf⟩, hent⟩; dsimp only [ParWorkerLocal.toLocal] at *
   have hsound := BaseSearchContext.processState_sound sys params (fpSt := fpSt) (curr := curr) ctx hrep hv hf
@@ -2312,7 +2447,9 @@ private theorem ParWorkerLocal.processStateBoxed_log_sound
 private theorem ParWorkerLocal.processStateStreamingBoxed_progress
     {params : SearchParameters ρ σ} {th : ρ}
     {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
-    {gsBox : LocalGlobalSeenBox σₕ κ Shard numShards}
+    {globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards}
+    {fsBox : LocalFastShardsBox σₕ numShards}
+    (h_fast : FastShardsSync globalSeen fsBox.val)
     {lctx : ParWorkerLocal σ κ σₕ T}
     (foldTr : ParFoldTr ρ σ κ σₕ T)
     (hfold : ∀ th' st initS onS initF onF,
@@ -2324,29 +2461,30 @@ private theorem ParWorkerLocal.processStateStreamingBoxed_progress
     (fpSt : σₕ) (curr : σ) (entry : LogEntry σₕ κ)
     (h_reachable : sys.reachable curr)
     (h_not_finished : lctx.base.finished = .none)
-    (lctx_invs : MapReduceSearchContextLocalInvariants sys params gsBox.val p lctx.toLocal) :
-    MapReduceSearchContextLocalInvariants sys params gsBox.val (fun x => p x ∨ x = ⟨fpSt, curr, entry⟩)
-      (lctx.processStateStreamingBoxed (sys := sys) gsBox params th foldTr fpSt curr).toLocal := by
+    (h_valid : lctx.Valid)
+    (lctx_invs : MapReduceSearchContextLocalInvariants sys params globalSeen p lctx.toLocal) :
+    (lctx.processStateStreamingBoxed (sys := sys) fsBox params th foldTr fpSt curr).Valid ∧
+    MapReduceSearchContextLocalInvariants sys params globalSeen (fun x => p x ∨ x = ⟨fpSt, curr, entry⟩)
+      (lctx.processStateStreamingBoxed (sys := sys) fsBox params th foldTr fpSt curr).toLocal := by
   rcases lctx with ⟨ctx, generated, seen, q⟩
   unfold ParWorkerLocal.processStateStreamingBoxed
   by_cases hpre : !(violatedInvariantNames params th curr).isEmpty ||
       params.earlyTerminationConditions.any (fun
         | .reachedDepthBound bound => ctx.completedDepth >= bound
         | _ => false)
-  · simp only [hpre]
-    exact ParWorkerLocal.processStateBoxed_progress fpSt curr entry h_reachable h_not_finished lctx_invs
-  · simp only [hpre]
+  · simp only [hpre, ↓reduceIte]
+    exact ParWorkerLocal.processStateBoxed_progress h_fast fpSt curr entry h_reachable h_not_finished h_valid lctx_invs
+  · simp only [hpre, Bool.false_eq_true, ↓reduceIte]
     have hpre' : (violatedInvariantNames params th curr).isEmpty = true ∧
         (params.earlyTerminationConditions.any fun
           | .reachedDepthBound bound => ctx.completedDepth >= bound
           | _ => false) = false := by
       simpa [Bool.or_eq_true, Bool.not_eq_true'] using hpre
     simp only [hfold, mr_foldl_flip_cons_eq_reverse]
-    have hbase : ((ParWorkerLocal.mk ctx generated seen q).processSuccessorsBoxed gsBox fpSt 0 (sys.tr th curr).successes).base = ctx :=
-      par_processSuccessorsBoxed_base_eq gsBox _ _ _ _
-    change MapReduceSearchContextLocalInvariants sys params gsBox.val (fun x => p x ∨ x = ⟨fpSt, curr, entry⟩)
-      (ParWorkerLocal.toLocal <|
-        let res := (ParWorkerLocal.mk ctx generated seen q).processSuccessorsBoxed gsBox fpSt 0 (sys.tr th curr).successes
+    have hbase : ((ParWorkerLocal.mk ctx generated seen q).processSuccessorsBoxed fsBox fpSt 0 (sys.tr th curr).successes).base = ctx :=
+      par_processSuccessorsBoxed_base_eq fsBox _ _ _ _
+    change (let res := (ParWorkerLocal.mk ctx generated seen q).processSuccessorsBoxed fsBox fpSt 0 (sys.tr th curr).successes
+      let out :=
         if ((sys.tr th curr).successes.length > 0 && (sys.tr th curr).failures.reverse.isEmpty) = true then
           ParWorkerLocal.mk { res.base with statesFound := res.base.statesFound + (sys.tr th curr).successes.length } res.statesGenerated res.seen res.queue
         else
@@ -2357,8 +2495,9 @@ private theorem ParWorkerLocal.processStateStreamingBoxed_progress
           let ctx'' : BaseSearchContext σ κ σₕ := { res.base with violatingStates := newViolations ++ res.base.violatingStates }
           match earlyTermination with
           | some x => ParWorkerLocal.mk { ctx'' with finished := some (.earlyTermination x) } res.statesGenerated res.seen res.queue
-          | none => ParWorkerLocal.mk { ctx'' with statesFound := ctx''.statesFound + (sys.tr th curr).successes.length } res.statesGenerated res.seen res.queue)
-    generalize hres : (ParWorkerLocal.mk ctx generated seen q).processSuccessorsBoxed gsBox fpSt 0 (sys.tr th curr).successes = res at hbase ⊢
+          | none => ParWorkerLocal.mk { ctx'' with statesFound := ctx''.statesFound + (sys.tr th curr).successes.length } res.statesGenerated res.seen res.queue
+      out.Valid ∧ MapReduceSearchContextLocalInvariants sys params globalSeen (fun x => p x ∨ x = ⟨fpSt, curr, entry⟩) out.toLocal)
+    generalize hres : (ParWorkerLocal.mk ctx generated seen q).processSuccessorsBoxed fsBox fpSt 0 (sys.tr th curr).successes = res at hbase ⊢
     rcases res with ⟨ctx', generated', seen', q'⟩
     dsimp only at hbase; subst ctx'
     by_cases hfast : (sys.tr th curr).successes.length > 0 && (sys.tr th curr).failures.reverse.isEmpty
@@ -2371,10 +2510,10 @@ private theorem ParWorkerLocal.processStateStreamingBoxed_progress
         | nil => simp [h] at hlen
         | cons _ _ => rfl
       have hchk := checkViolationsAndMaybeTerminate_no_violation (κ := κ) params th fpSt curr ctx.completedDepth hpre'.1 hpre'.2
-      have hprog := ParWorkerLocal.processStateBoxed_progress (gsBox := gsBox) fpSt curr entry h_reachable h_not_finished lctx_invs
+      have hprog := ParWorkerLocal.processStateBoxed_progress h_fast fpSt curr entry h_reachable h_not_finished h_valid lctx_invs
       simp only [ParWorkerLocal.processStateBoxed, BaseSearchContext.processState, hnonempty, hfail, hchk,
         List.nil_append, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hprog
-      have hcomm := par_processSuccessorsBoxed_with_base gsBox fpSt 0 (sys.tr th curr).successes
+      have hcomm := par_processSuccessorsBoxed_with_base fsBox fpSt 0 (sys.tr th curr).successes
         ctx { ctx with statesFound := ctx.statesFound + (sys.tr th curr).successes.length } generated seen q
       simp only [hres] at hcomm
       simpa [hcomm] using hprog
@@ -2387,20 +2526,21 @@ private theorem ParWorkerLocal.processStateStreamingBoxed_progress
           (!(sys.tr th curr).successes.isEmpty) (sys.tr th curr).failures with ⟨newViolations, earlyTermination⟩
       rcases earlyTermination with _ | earlyReason
       · dsimp only
-        have hprog := ParWorkerLocal.processStateBoxed_progress (gsBox := gsBox) fpSt curr entry h_reachable h_not_finished lctx_invs
+        have hprog := ParWorkerLocal.processStateBoxed_progress h_fast fpSt curr entry h_reachable h_not_finished h_valid lctx_invs
         simp only [ParWorkerLocal.processStateBoxed, BaseSearchContext.processState, hchk,
           Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hprog
-        have hcomm := par_processSuccessorsBoxed_with_base gsBox fpSt 0 (sys.tr th curr).successes
+        have hcomm := par_processSuccessorsBoxed_with_base fsBox fpSt 0 (sys.tr th curr).successes
           ctx { ctx with
             violatingStates := newViolations ++ ctx.violatingStates
             statesFound := ctx.statesFound + (sys.tr th curr).successes.length } generated seen q
         simp only [hres] at hcomm
         simpa [hcomm] using hprog
       · dsimp only
-        have hsucc := ParWorkerLocal.processSuccessorsBoxed_preserves_invs
-          (gsBox := gsBox) (fpSt := fpSt) 0 curr h_not_finished h_reachable (fun _ _ => Transitions.mem_success_iff.symm) lctx_invs
+        have hsucc := ParWorkerLocal.processSuccessorsBoxed_preserves_invs h_fast
+          (fpSt := fpSt) 0 curr h_not_finished h_reachable (fun _ _ => Transitions.mem_success_iff.symm) h_valid lctx_invs
         rw [hres] at hsucc
-        rcases hsucc with ⟨⟨hqs', hvs'⟩, -, hdj', hdom', -⟩
+        rcases hsucc with ⟨hvalid', ⟨⟨hqs', hvs'⟩, -, hdj', hdom', -⟩⟩
+        refine ⟨hvalid', ?_⟩
         constructor
         · exact ⟨hqs', hvs'⟩
         · simp [ParWorkerLocal.toLocal]
@@ -2411,7 +2551,7 @@ private theorem ParWorkerLocal.processStateStreamingBoxed_progress
 private theorem ParWorkerLocal.processStateStreamingBoxed_log_sound
     {params : SearchParameters ρ σ} {th : ρ}
     {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
-    {gsBox : LocalGlobalSeenBox σₕ κ Shard numShards}
+    {fsBox : LocalFastShardsBox σₕ numShards}
     {lctx : ParWorkerLocal σ κ σₕ T} {rep : σₕ → Option σ}
     (foldTr : ParFoldTr ρ σ κ σₕ T)
     (hfold : ∀ th' st initS onS initF onF,
@@ -2420,7 +2560,7 @@ private theorem ParWorkerLocal.processStateStreamingBoxed_log_sound
          (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
          (sys.tr th' st).failures.foldl onF initF))
     (hls : lctx.toLocal.LogSound sys params rep) {fpSt : σₕ} {curr : σ} (hrep : rep fpSt = some curr) :
-    (lctx.processStateStreamingBoxed (sys := sys) gsBox params th foldTr fpSt curr).toLocal.LogSound sys params rep := by
+    (lctx.processStateStreamingBoxed (sys := sys) fsBox params th foldTr fpSt curr).toLocal.LogSound sys params rep := by
   rcases lctx with ⟨ctx, generated, seen, q⟩
   unfold ParWorkerLocal.processStateStreamingBoxed
   by_cases hpre : !(violatedInvariantNames params th curr).isEmpty ||
@@ -2436,11 +2576,11 @@ private theorem ParWorkerLocal.processStateStreamingBoxed_log_sound
           | _ => false) = false := by
       simpa [Bool.or_eq_true, Bool.not_eq_true'] using hpre
     simp only [hfold, mr_foldl_flip_cons_eq_reverse]
-    have hbase : ((ParWorkerLocal.mk ctx generated seen q).processSuccessorsBoxed gsBox fpSt 0 (sys.tr th curr).successes).base = ctx :=
-      par_processSuccessorsBoxed_base_eq gsBox _ _ _ _
+    have hbase : ((ParWorkerLocal.mk ctx generated seen q).processSuccessorsBoxed fsBox fpSt 0 (sys.tr th curr).successes).base = ctx :=
+      par_processSuccessorsBoxed_base_eq fsBox _ _ _ _
     change MapReduceSearchContextLocal.LogSound sys params
       (ParWorkerLocal.toLocal <|
-        let res := (ParWorkerLocal.mk ctx generated seen q).processSuccessorsBoxed gsBox fpSt 0 (sys.tr th curr).successes
+        let res := (ParWorkerLocal.mk ctx generated seen q).processSuccessorsBoxed fsBox fpSt 0 (sys.tr th curr).successes
         if ((sys.tr th curr).successes.length > 0 && (sys.tr th curr).failures.reverse.isEmpty) = true then
           ParWorkerLocal.mk { res.base with statesFound := res.base.statesFound + (sys.tr th curr).successes.length } res.statesGenerated res.seen res.queue
         else
@@ -2452,7 +2592,7 @@ private theorem ParWorkerLocal.processStateStreamingBoxed_log_sound
           match earlyTermination with
           | some x => ParWorkerLocal.mk { ctx'' with finished := some (.earlyTermination x) } res.statesGenerated res.seen res.queue
           | none => ParWorkerLocal.mk { ctx'' with statesFound := ctx''.statesFound + (sys.tr th curr).successes.length } res.statesGenerated res.seen res.queue) rep
-    generalize hres : (ParWorkerLocal.mk ctx generated seen q).processSuccessorsBoxed gsBox fpSt 0 (sys.tr th curr).successes = res at hbase ⊢
+    generalize hres : (ParWorkerLocal.mk ctx generated seen q).processSuccessorsBoxed fsBox fpSt 0 (sys.tr th curr).successes = res at hbase ⊢
     rcases res with ⟨ctx', generated', seen', q'⟩
     dsimp only at hbase; subst ctx'
     by_cases hfast : (sys.tr th curr).successes.length > 0 && (sys.tr th curr).failures.reverse.isEmpty
@@ -2465,10 +2605,10 @@ private theorem ParWorkerLocal.processStateStreamingBoxed_log_sound
         | nil => simp [h] at hlen
         | cons _ _ => rfl
       have hchk := checkViolationsAndMaybeTerminate_no_violation (κ := κ) params th fpSt curr ctx.completedDepth hpre'.1 hpre'.2
-      have hlog := ParWorkerLocal.processStateBoxed_log_sound (gsBox := gsBox) hls hrep
+      have hlog := ParWorkerLocal.processStateBoxed_log_sound (fsBox := fsBox) hls hrep
       simp only [ParWorkerLocal.processStateBoxed, BaseSearchContext.processState, hnonempty, hfail, hchk,
         List.nil_append, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hlog
-      have hcomm := par_processSuccessorsBoxed_with_base gsBox fpSt 0 (sys.tr th curr).successes
+      have hcomm := par_processSuccessorsBoxed_with_base fsBox fpSt 0 (sys.tr th curr).successes
         ctx { ctx with statesFound := ctx.statesFound + (sys.tr th curr).successes.length } generated seen q
       simp only [hres] at hcomm
       simpa [hcomm] using hlog
@@ -2481,17 +2621,17 @@ private theorem ParWorkerLocal.processStateStreamingBoxed_log_sound
           (!(sys.tr th curr).successes.isEmpty) (sys.tr th curr).failures with ⟨newViolations, earlyTermination⟩
       rcases earlyTermination with _ | earlyReason
       · dsimp only
-        have hlog := ParWorkerLocal.processStateBoxed_log_sound (gsBox := gsBox) hls hrep
+        have hlog := ParWorkerLocal.processStateBoxed_log_sound (fsBox := fsBox) hls hrep
         simp only [ParWorkerLocal.processStateBoxed, BaseSearchContext.processState, hchk,
           Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hlog
-        have hcomm := par_processSuccessorsBoxed_with_base gsBox fpSt 0 (sys.tr th curr).successes
+        have hcomm := par_processSuccessorsBoxed_with_base fsBox fpSt 0 (sys.tr th curr).successes
           ctx { ctx with
             violatingStates := newViolations ++ ctx.violatingStates
             statesFound := ctx.statesFound + (sys.tr th curr).successes.length } generated seen q
         simp only [hres] at hcomm
         simpa [hcomm] using hlog
       · dsimp only
-        have hsucc := ParWorkerLocal.processSuccessorsBoxed_log_sound (gsBox := gsBox) hls hrep
+        have hsucc := ParWorkerLocal.processSuccessorsBoxed_log_sound (fsBox := fsBox) hls hrep
         rw [hres] at hsucc
         have hchk_sound := checkViolationsAndMaybeTerminate_sound sys params (fpSt := fpSt) (curr := curr) ctx.completedDepth hrep
         rw [hchk] at hchk_sound
@@ -2509,6 +2649,7 @@ private abbrev LawfulParWorkerLocal
     (globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards)
     (visited : MapReduceQueueItem σₕ σ κ → Prop) : Type :=
   Subtype (α := ParWorkerLocal σ κ σₕ T) fun w =>
+    w.Valid ∧
     MapReduceSearchContextLocalInvariants sys params globalSeen visited w.toLocal ∧
     ∀ rep : σₕ → Option σ, (∀ c, visited c → rep c.fingerprint = some c.state) → w.toLocal.LogSound sys params rep
 
@@ -2517,43 +2658,46 @@ private abbrev LawfulParWorkerLocal
 private def processArrayRangeBoxed
     {params : SearchParameters ρ σ} {th : ρ}
     {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+    {globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards}
     (foldTr : ParFoldTr ρ σ κ σₕ T)
     (hfold : ∀ th' st initS onS initF onF,
       foldTr th' st initS onS initF onF =
         ((sys.tr th' st).successes.length,
          (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
          (sys.tr th' st).failures.foldl onF initF))
-    (gsBox : @& LocalGlobalSeenBox σₕ κ Shard numShards)
+    (fsBox : @& LocalFastShardsBox σₕ numShards)
+    (h_fast : FastShardsSync globalSeen fsBox.val)
     (arr : @& Array (MapReduceQueueItem σₕ σ κ))
     (i stop : Nat) (hle : i ≤ stop) (hstop : stop ≤ arr.size)
     {p q : MapReduceQueueItem σₕ σ κ → Prop}
     (h : ∀ x, q x ↔ p x ∨ x ∈ (ArraySlice.mk arr i stop hle hstop).toList)
     (h_reach : ∀ item ∈ (ArraySlice.mk arr i stop hle hstop).toList, sys.reachable item.state)
-    (lctx : LawfulParWorkerLocal (fp := fp) (T := T) (Shard := Shard) (numShards := numShards) (params := params) sys gsBox.val p) :
-    LawfulParWorkerLocal (fp := fp) (T := T) (Shard := Shard) (numShards := numShards) (params := params) sys gsBox.val q :=
+    (lctx : LawfulParWorkerLocal (fp := fp) (T := T) (Shard := Shard) (numShards := numShards) (params := params) sys globalSeen p) :
+    LawfulParWorkerLocal (fp := fp) (T := T) (Shard := Shard) (numShards := numShards) (params := params) sys globalSeen q :=
   let ⟨v, hl⟩ := lctx
   if hlt : i < stop then
     if h_finished : v.base.hasFinished then
-      ⟨v, hl.1.finished_change_visited_pred_in_invs h_finished,
-        fun rep hrep => hl.2 rep fun c hc => hrep c ((h c).mpr (.inl hc))⟩
+      ⟨v, hl.1, hl.2.1.finished_change_visited_pred_in_invs h_finished,
+        fun rep hrep => hl.2.2 rep fun c hc => hrep c ((h c).mpr (.inl hc))⟩
     else
       match hitem : arr[i]'(Nat.lt_of_lt_of_le hlt hstop) with
       | ⟨fpSt, curr, entry⟩ =>
-        let v' := v.processStateStreamingBoxed (sys := sys) gsBox params th foldTr fpSt curr
+        let v' := v.processStateStreamingBoxed (sys := sys) fsBox params th foldTr fpSt curr
         have hcons : (ArraySlice.mk arr i stop hle hstop).toList =
             ⟨fpSt, curr, entry⟩ :: (ArraySlice.mk arr (i + 1) stop hlt hstop).toList := by
           rw [ArraySlice.toList_cons hlt, hitem]
-        processArrayRangeBoxed foldTr hfold gsBox arr (i + 1) stop hlt hstop
+        have hprog := ParWorkerLocal.processStateStreamingBoxed_progress h_fast foldTr hfold fpSt curr entry
+          (h_reach ⟨fpSt, curr, entry⟩ (by rw [hcons]; exact List.mem_cons_self))
+          (by simpa [BaseSearchContext.hasFinished] using h_finished) hl.1 hl.2.1
+        processArrayRangeBoxed foldTr hfold fsBox h_fast arr (i + 1) stop hlt hstop
           (fun x => by
             rw [h x, hcons, List.mem_cons]
             exact ⟨fun hq => by rcases hq with hp | rfl | hr <;> [exact .inl (.inl hp); exact .inl (.inr rfl); exact .inr hr],
                    fun hq => by rcases hq with (hp | rfl) | hr <;> [exact .inl hp; exact .inr (.inl rfl); exact .inr (.inr hr)]⟩)
           (fun x hx => h_reach x (by rw [hcons]; exact List.mem_cons_of_mem _ hx))
-          ⟨v', ⟨ParWorkerLocal.processStateStreamingBoxed_progress foldTr hfold fpSt curr entry
-            (h_reach ⟨fpSt, curr, entry⟩ (by rw [hcons]; exact List.mem_cons_self))
-            (by simpa [BaseSearchContext.hasFinished] using h_finished) hl.1,
+          ⟨v', hprog.1, hprog.2,
             fun rep hrep => ParWorkerLocal.processStateStreamingBoxed_log_sound foldTr hfold
-              (hl.2 rep fun c hc => hrep c (.inl hc)) (hrep ⟨fpSt, curr, entry⟩ (.inr rfl))⟩⟩
+              (hl.2.2 rep fun c hc => hrep c (.inl hc)) (hrep ⟨fpSt, curr, entry⟩ (.inr rfl))⟩
   else
     ⟨v, by
       have heq_is : i = stop := Nat.le_antisymm hle (Nat.not_lt.mp hlt)
@@ -2568,19 +2712,21 @@ termination_by stop - i
 private def processSlicesBoxed
     {params : SearchParameters ρ σ} {th : ρ}
     {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}
+    {globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards}
     (foldTr : ParFoldTr ρ σ κ σₕ T)
     (hfold : ∀ th' st initS onS initF onF,
       foldTr th' st initS onS initF onF =
         ((sys.tr th' st).successes.length,
          (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
          (sys.tr th' st).failures.foldl onF initF))
-    (gsBox : @& LocalGlobalSeenBox σₕ κ Shard numShards)
+    (fsBox : @& LocalFastShardsBox σₕ numShards)
+    (h_fast : FastShardsSync globalSeen fsBox.val)
     (slices : List (ArraySlice (MapReduceQueueItem σₕ σ κ)))
     {p q : MapReduceQueueItem σₕ σ κ → Prop}
     (h : ∀ x, q x ↔ p x ∨ x ∈ flattenSlices slices)
     (h_reach : ∀ item ∈ flattenSlices slices, sys.reachable item.state)
-    (lctx : LawfulParWorkerLocal (fp := fp) (T := T) (Shard := Shard) (numShards := numShards) (params := params) sys gsBox.val p) :
-    LawfulParWorkerLocal (fp := fp) (T := T) (Shard := Shard) (numShards := numShards) (params := params) sys gsBox.val q :=
+    (lctx : LawfulParWorkerLocal (fp := fp) (T := T) (Shard := Shard) (numShards := numShards) (params := params) sys globalSeen p) :
+    LawfulParWorkerLocal (fp := fp) (T := T) (Shard := Shard) (numShards := numShards) (params := params) sys globalSeen q :=
   match slices with
   | [] =>
     let ⟨v, hl⟩ := lctx
@@ -2588,12 +2734,12 @@ private def processSlicesBoxed
       have hpq : p = q := funext fun x => propext (by simpa [flattenSlices] using (h x).symm)
       exact hpq ▸ hl⟩
   | s :: rest =>
-    let lctx' := processArrayRangeBoxed foldTr hfold gsBox s.arr s.start s.stop s.h_le s.h_stop
+    let lctx' := processArrayRangeBoxed foldTr hfold fsBox h_fast s.arr s.start s.stop s.h_le s.h_stop
       (p := p) (q := fun x => p x ∨ x ∈ s.toList)
       (fun _ => Iff.rfl)
       (fun x hx => h_reach x (by simp [flattenSlices, hx]))
       lctx
-    processSlicesBoxed foldTr hfold gsBox rest
+    processSlicesBoxed foldTr hfold fsBox h_fast rest
       (fun x => by rw [h x]; simp [flattenSlices]; grind)
       (fun x hx => h_reach x (by simp only [flattenSlices, List.flatMap_cons, List.mem_append]; exact .inr hx))
       lctx'
@@ -2619,8 +2765,8 @@ private abbrev LawfulParWorkerResult
       MapReduceSearchContextLocalInvariants sys params globalSeen visited lctx ∧
       ∀ rep : σₕ → Option σ, (∀ c, visited c → rep c.fingerprint = some c.state) → lctx.LogSound sys params rep
 
-/-- Parallel worker entry point: explores its `ArraySlice`s, drops `seen` on-thread, and buckets
-its discovered items by shard on-thread before returning through `IO.Ref`. -/
+/-- Parallel worker entry point: explores its `ArraySlice`s using unboxed `FlatKeySet`s, drops
+`seen` on-thread, and buckets its discovered items by shard on-thread before returning. -/
 @[specialize]
 private def parWorkerStep
     [Monad m] [MonadLiftT BaseIO m] [MonadLiftT IO m]
@@ -2632,22 +2778,25 @@ private def parWorkerStep
         ((sys.tr th' st).successes.length,
          (sys.tr th' st).successes.foldlIdx (fun i a (lbl, s') => onS i a lbl s') initS,
          (sys.tr th' st).failures.foldl onF initF))
-    (globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards)
+    {globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards}
+    (fastShards : VectorUSize (FlatKeySet σₕ) numShards)
+    (h_fast : FastShardsSync globalSeen fastShards)
     (completedDepth : Nat)
     (seenCap : Nat)
     (slices : List (ArraySlice (MapReduceQueueItem σₕ σ κ)))
     (h_reach : ∀ item ∈ flattenSlices slices, sys.reachable item.state) :
     m (LawfulParWorkerResult (fp := fp) (T := T) (Shard := Shard) (numShards := numShards)
         (params := params) sys globalSeen (· ∈ flattenSlices slices)) :=
-  let gsBox : LocalGlobalSeenBox σₕ κ Shard numShards := ⟨globalSeen, 0⟩
+  let fsBox : LocalFastShardsBox σₕ numShards := ⟨fastShards, 0⟩
   let queueCap := max 64 (seenCap / 2)
   let initW : ParWorkerLocal σ κ σₕ T :=
     ⟨{ violatingStates := [], finished := none, currentFrontierDepth := completedDepth + 1, statesFound := 0 },
      LabelTable.replicate (κ := κ) 0,
-     Std.HashSet.emptyWithCapacity seenCap,
+     FlatKeySet.empty,
      Array.emptyWithCapacity queueCap⟩
-  let lctx0 : LawfulParWorkerLocal (fp := fp) (T := T) (Shard := Shard) (numShards := numShards) (params := params) sys gsBox.val (fun _ => False) :=
+  let lctx0 : LawfulParWorkerLocal (fp := fp) (T := T) (Shard := Shard) (numShards := numShards) (params := params) sys globalSeen (fun _ => False) :=
     ⟨initW,
+      ⟨FlatKeySet.wf_empty, fun k => by simp [initW, FlatKeySet.not_mem_empty]⟩,
       by
         simp [initW, ParWorkerLocal.toLocal]
         constructor; on_goal 1 => constructor
@@ -2655,12 +2804,14 @@ private def parWorkerStep
       fun rep _ => by
         constructor; on_goal 1 => constructor
         all_goals simp [initW, ParWorkerLocal.toLocal, TerminationSound]⟩
-  let ⟨⟨base, generated, seen, items⟩, hl⟩ :=
-    processSlicesBoxed foldTr hfold gsBox slices (fun _ => by simp) h_reach lctx0
+  let ⟨⟨base, generated, _seen, items⟩, hl⟩ :=
+    processSlicesBoxed foldTr hfold fsBox h_fast slices (fun _ => by simp) h_reach lctx0
   let buckets := bucketWorkerItems numShards items
-  pure ⟨⟨base, generated, items, buckets⟩, ⟨bucketWorkerItems_spec numShards items, ⟨seen, hl⟩⟩⟩
+  pure ⟨⟨base, generated, items, buckets⟩,
+    ⟨bucketWorkerItems_spec numShards items, ⟨Std.HashSet.ofList (items.toList.map (·.fingerprint)), hl.2⟩⟩⟩
 
-/-- Array-chunked internal main state for `breadthFirstSearchParallel`. -/
+/-- Array-chunked internal main state for `breadthFirstSearchParallel`, carrying a synchronized
+unboxed `FlatKeySet` sidecar per shard for fast worker lookups and deduplication. -/
 private structure ParMainState (σ κ σₕ : Type) (T : Type → Type) (Shard : Type)
     [fp : StateFingerprint σ σₕ] [LabelTable κ T] [Membership σₕ Shard]
     (numShards : PosUSize) where
@@ -2670,6 +2821,7 @@ private structure ParMainState (σ κ σₕ : Type) (T : Type → Type) (Shard :
   tovisitLen : Nat
   chunks : Array (Array (MapReduceQueueItem σₕ σ κ))
   globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards
+  fastShards : VectorUSize (FlatKeySet σₕ) numShards
 
 /-- Spec-only view of `ParMainState` as `MapReduceSearchContextMain`. -/
 private def ParMainState.toMain (s : ParMainState σ κ σₕ T Shard numShards) :
@@ -2691,6 +2843,7 @@ private abbrev LawfulParMainState
     {params : SearchParameters ρ σ} {th : ρ}
     (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th) : Type :=
   Subtype (α := ParMainState σ κ σₕ T Shard numShards) fun s =>
+    FastShardsSync s.globalSeen s.fastShards ∧
     MapReduceSearchContextMainInvariants sys params s.toMain ∧
     ∃ rep dep, s.toMain.LogSound sys params rep dep
 
@@ -2813,26 +2966,65 @@ private theorem buildShardBuckets_mem
       simpa [hsb_uget] using hidx_in
     · simpa [allItems] using hx_eq
 
-private theorem mergeShardWorkers_keys
+private structure ShardMergeInput (Shard σₕ : Type) [BEq σₕ] [Hashable σₕ] [Membership σₕ Shard] where
+  shard : Shard
+  fast : FlatKeySet σₕ
+  h_wf : fast.WF
+  h_sync : ∀ k, k ∈ fast ↔ k ∈ shard
+
+private def buildShardMergeInputs
     (globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards)
+    (fastShards : VectorUSize (FlatKeySet σₕ) numShards)
+    (h_fast : FastShardsSync globalSeen fastShards) :
+    VectorUSize (ShardMergeInput Shard σₕ) numShards :=
+  ⟨Array.ofFn (n := numShards.val.toNat) fun s =>
+    let hs : USize.ofNat s.val < numShards.val := by
+      have hlt : s.val < USize.size := Nat.lt_trans s.isLt (USize.toNat_lt_size numShards.val)
+      change (USize.ofNat s.val).toNat < numShards.val.toNat
+      rw [USize.toNat_ofNat_of_lt' hlt]
+      exact s.isLt
+    ⟨globalSeen.shards.uget (USize.ofNat s.val) hs,
+     fastShards.uget (USize.ofNat s.val) hs,
+     (h_fast (USize.ofNat s.val) hs).1,
+     (h_fast (USize.ofNat s.val) hs).2⟩,
+   by simp⟩
+
+omit [MapShard σₕ (LogEntry σₕ κ) Shard] in
+private theorem buildShardMergeInputs_uget_shard
+    (globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards)
+    (fastShards : VectorUSize (FlatKeySet σₕ) numShards)
+    (h_fast : FastShardsSync globalSeen fastShards)
+    (s : USize) (hs : s < numShards) :
+    ((buildShardMergeInputs globalSeen fastShards h_fast).uget s hs).shard =
+      globalSeen.shards.uget s hs := by
+  unfold buildShardMergeInputs VectorUSize.uget Array.uget
+  simp only [Array.getElem_ofFn, USize.ofNat_toNat]
+
+private theorem mergeShardWorkersFast_keys
+    (globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards)
+    (fastShards : VectorUSize (FlatKeySet σₕ) numShards)
+    (h_fast : FastShardsSync globalSeen fastShards)
     (workers : Array (ParWorkerResult σ κ σₕ T numShards))
     (h_buckets : ∀ (w : Nat) (hw : w < workers.size), WorkerBucketsSpec (workers[w]'hw).items (workers[w]'hw).buckets)
-    (merges : VectorUSize (WorkerShardMerge Shard T ((workers.map (·.items)).map Array.size)) numShards)
-    (hmerges : merges = (buildShardBuckets workers h_buckets).zipPar globalSeen.shards
-      (fun wb sh => mergeShardWorkers (T := T) (workers.map (·.items)) wb.val wb.h_sz wb.h_lt sh))
+    (merges : VectorUSize (WorkerShardMergeFast Shard σₕ T ((workers.map (·.items)).map Array.size)) numShards)
+    (hmerges : merges = (buildShardBuckets workers h_buckets).zipPar (buildShardMergeInputs globalSeen fastShards h_fast)
+      (fun wb sp => mergeShardWorkersFast (T := T) (workers.map (·.items)) wb.val wb.h_sz wb.h_lt sp.shard sp.fast sp.h_wf sp.h_sync))
     (s : USize) (hs : s < numShards) (k : σₕ) (hk : k ∈ (merges.uget s hs).shard) :
     ShardedSetUInt.shardIdxOfUSize numShards k = s := by
-  rw [MapShard.mem_iff_isSome_get? (β := LogEntry σₕ κ), Option.isSome_iff_exists] at hk
+  rw [MapShard.mem_iff_isSome_get? (S := Shard) (β := LogEntry σₕ κ), Option.isSome_iff_exists] at hk
   obtain ⟨v, hv⟩ := hk
-  have hdesc := mergeShardWorkers_description (T := T) (workers.map (·.items))
+  let sp := (buildShardMergeInputs globalSeen fastShards h_fast).uget s hs
+  have hdesc := mergeShardWorkersFast_description (T := T) (workers.map (·.items))
     ((buildShardBuckets workers h_buckets).uget s hs).val
     ((buildShardBuckets workers h_buckets).uget s hs).h_sz
-    ((buildShardBuckets workers h_buckets).uget s hs).h_lt (globalSeen.shards.uget s hs)
+    ((buildShardBuckets workers h_buckets).uget s hs).h_lt sp.shard sp.fast sp.h_wf sp.h_sync
   rw [hmerges, VectorUSize.uget_zipPar] at hv
   obtain ⟨pfx, -, -, -, h_inQ, h_content⟩ := hdesc
   rcases (h_content k v).mp hv with hold | hnew
-  · exact globalSeen.h_in_correct_shard s hs k
-      ((MapShard.mem_iff_isSome_get? (β := LogEntry σₕ κ)).mpr (by dsimp only at hold; rw [hold]; rfl))
+  · have hsh_eq : sp.shard = globalSeen.shards.uget s hs :=
+      buildShardMergeInputs_uget_shard globalSeen fastShards h_fast s hs
+    exact globalSeen.h_in_correct_shard s hs k
+      ((MapShard.mem_iff_isSome_get? (S := Shard) (β := LogEntry σₕ κ)).mpr (by dsimp only at hold; rw [← hsh_eq, hold]; rfl))
   · obtain ⟨a, ha, hka⟩ := List.mem_map.mp hnew
     have hk_eq : a.fingerprint = k := congrArg Prod.fst hka
     rw [← hk_eq]
@@ -2845,7 +3037,7 @@ private structure CompactTaskInput (σ κ σₕ : Type) where
 
 private def buildCompactInputs
     (allItems : Array (Array (MapReduceQueueItem σₕ σ κ)))
-    (merges : VectorUSize (WorkerShardMerge Shard T (allItems.map Array.size)) numShards) :
+    (merges : VectorUSize (WorkerShardMergeFast Shard σₕ T (allItems.map Array.size)) numShards) :
     List (CompactTaskInput σ κ σₕ) :=
   (List.finRange allItems.size).map fun w =>
     let keptW : Array (Array Nat) :=
@@ -2866,19 +3058,24 @@ private theorem mergeLayerPar_spec
     (generated : T Nat)
     (dist : T Nat)
     (globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards)
+    (fastShards : VectorUSize (FlatKeySet σₕ) numShards)
+    (h_fast : FastShardsSync globalSeen fastShards)
     (workers : Array (ParWorkerResult σ κ σₕ T numShards))
     (h_buckets : ∀ (w : Nat) (hw : w < workers.size), WorkerBucketsSpec (workers[w]'hw).items (workers[w]'hw).buckets)
-    (merges : VectorUSize (WorkerShardMerge Shard T ((workers.map (·.items)).map Array.size)) numShards)
-    (hmerges : merges = (buildShardBuckets workers h_buckets).zipPar globalSeen.shards
-      (fun wb sh => mergeShardWorkers (T := T) (workers.map (·.items)) wb.val wb.h_sz wb.h_lt sh))
+    (merges : VectorUSize (WorkerShardMergeFast Shard σₕ T ((workers.map (·.items)).map Array.size)) numShards)
+    (hmerges : merges = (buildShardBuckets workers h_buckets).zipPar (buildShardMergeInputs globalSeen fastShards h_fast)
+      (fun wb sp => mergeShardWorkersFast (T := T) (workers.map (·.items)) wb.val wb.h_sz wb.h_lt sp.shard sp.fast sp.h_wf sp.h_sync))
     (nextChunks : Array (Array (MapReduceQueueItem σₕ σ κ)))
     (hnextChunks : nextChunks.toList = (buildCompactInputs (workers.map (·.items)) merges).map
       fun inp => compactWorkerItems inp.items inp.kept inp.h_lt) :
     let seen' : MapReduceGlobalSeen σₕ κ Shard numShards :=
-      .ofMap merges WorkerShardMerge.shard (mergeShardWorkers_keys globalSeen workers h_buckets merges hmerges)
+      .ofMap merges WorkerShardMergeFast.shard (mergeShardWorkersFast_keys globalSeen fastShards h_fast workers h_buckets merges hmerges)
+    let fastShards' : VectorUSize (FlatKeySet σₕ) numShards :=
+      ⟨merges.val.map WorkerShardMergeFast.fastShard, by simp [merges.property]⟩
     let dist' := merges.val.foldl (init := dist) (addLabelCountsOf (κ := κ) (·.distinctStates))
     let res : ParMainState σ κ σₕ T Shard numShards :=
-      ⟨mbase, generated, dist', seen'.size - globalSeen.size, nextChunks, seen'⟩
+      ⟨mbase, generated, dist', seen'.size - globalSeen.size, nextChunks, seen', fastShards'⟩
+    FastShardsSync res.globalSeen res.fastShards ∧
     res.base = mbase ∧
     res.tovisitLen = (flattenChunks res.chunks).length ∧
     DedupFoldDescriptionWithAcc
@@ -2890,8 +3087,17 @@ private theorem mergeLayerPar_spec
       (workers.toList.map (fun w => w.items.toList)).flatten
       ⟨mbase, generated, dist, 0, [], globalSeen⟩
       res.toMain := by
-  intro seen' dist' res
+  intro seen' fastShards' dist' res
   let allItems := workers.map (·.items)
+  have hsync' : FastShardsSync res.globalSeen res.fastShards := by
+    intro s hs
+    have h1 : fastShards'.uget s hs = (merges.uget s hs).fastShard := by
+      unfold fastShards' VectorUSize.uget Array.uget; simp
+    have h2 : seen'.shards.uget s hs = (merges.uget s hs).shard := by
+      unfold seen' ShardedUSize.ofMap VectorUSize.uget VectorUSize.map Array.uget; simp
+    change (fastShards'.uget s hs).WF ∧ ∀ k, k ∈ fastShards'.uget s hs ↔ k ∈ seen'.shards.uget s hs
+    rw [h1, h2]
+    exact ⟨(merges.uget s hs).h_wf, (merges.uget s hs).h_sync⟩
   have hdesc : ∀ (s : USize) (hs : s < numShards),
       DedupFoldDescriptionWithAcc
         (key := MapReduceQueueItem.fingerprint)
@@ -2905,10 +3111,15 @@ private theorem mergeLayerPar_spec
         ((merges.uget s hs).keptItems allItems, (merges.uget s hs).shard) := by
     intro s hs
     rw [hmerges, VectorUSize.uget_zipPar]
-    exact mergeShardWorkers_description allItems ((buildShardBuckets workers h_buckets).uget s hs).val
+    have hsh_eq := buildShardMergeInputs_uget_shard globalSeen fastShards h_fast s hs
+    rw [← hsh_eq]
+    exact mergeShardWorkersFast_description allItems ((buildShardBuckets workers h_buckets).uget s hs).val
       ((buildShardBuckets workers h_buckets).uget s hs).h_sz ((buildShardBuckets workers h_buckets).uget s hs).h_lt
-      (globalSeen.shards.uget s hs)
-  have h_nodup_shards : ((merges.val.toList.flatMap (WorkerShardMerge.keptItems allItems)).map
+      ((buildShardMergeInputs globalSeen fastShards h_fast).uget s hs).shard
+      ((buildShardMergeInputs globalSeen fastShards h_fast).uget s hs).fast
+      ((buildShardMergeInputs globalSeen fastShards h_fast).uget s hs).h_wf
+      ((buildShardMergeInputs globalSeen fastShards h_fast).uget s hs).h_sync
+  have h_nodup_shards : ((merges.val.toList.flatMap (WorkerShardMergeFast.keptItems allItems)).map
       MapReduceQueueItem.fingerprint).Nodup := by
     have h := VectorUSize.nodup_flatMap_of_shards (v := merges)
       (fun r => (r.keptItems allItems).map MapReduceQueueItem.fingerprint)
@@ -2934,7 +3145,7 @@ private theorem mergeLayerPar_spec
     have hw_m : w.val < m.keptPerWorker.size := by rw [m.h_sz]; simpa [allItems] using w.isLt
     boundedIdxsToList (allItems[w.val]'w.isLt) (m.keptPerWorker[w.val]'hw_m)
       (fun i hi => by simpa [m, allItems] using m.h_lt w.val hw_m i hi)
-  have h_shard_major_perm : (merges.val.toList.flatMap (WorkerShardMerge.keptItems allItems)).Perm
+  have h_shard_major_perm : (merges.val.toList.flatMap (WorkerShardMergeFast.keptItems allItems)).Perm
       ((List.finRange numShards.val.toNat).flatMap fun s =>
         (List.finRange allItems.size).flatMap fun w => cellItems s w) := by
     have hml : merges.val.toList = (List.finRange numShards.val.toNat).map fun s =>
@@ -2947,7 +3158,7 @@ private theorem mergeLayerPar_spec
         ((merges.val[s.val]'(by rw [merges.property]; exact s.isLt)).keptItems allItems).Perm
           ((List.finRange allItems.size).flatMap fun w => cellItems s w) := by
       intro s
-      unfold WorkerShardMerge.keptItems workerBucketsToItems
+      unfold WorkerShardMergeFast.keptItems workerBucketsToItems
       refine (List.reverse_perm _).trans ?_
       have hsz_m : (merges.val[s.val]'(by rw [merges.property]; exact s.isLt)).keptPerWorker.size = allItems.size := by
         simpa [allItems] using (merges.val[s.val]'(by rw [merges.property]; exact s.isLt)).h_sz
@@ -3030,7 +3241,7 @@ private theorem mergeLayerPar_spec
       List.Pairwise.of_map _ (fun a b h hab => h (congrArg (fun j => ((allItems[w.val]'w.isLt)[j]).fingerprint) hab)) h_w_nd
     have hval_nd := List.Pairwise.map (S := (· ≠ ·)) Fin.val (fun _ _ h heq => h (Fin.ext heq)) hfin_nd
     simpa [List.nodup_iff_pairwise_ne, List.map_pmap] using hval_nd
-  have h_chunks_perm : (flattenChunks nextChunks).Perm (merges.val.toList.flatMap (WorkerShardMerge.keptItems allItems)) := by
+  have h_chunks_perm : (flattenChunks nextChunks).Perm (merges.val.toList.flatMap (WorkerShardMergeFast.keptItems allItems)) := by
     unfold flattenChunks
     rw [hnextChunks, List.flatMap_map]
     unfold buildCompactInputs
@@ -3105,20 +3316,23 @@ private theorem mergeLayerPar_spec
     simp only [← ShardedUSize.length_toList, h_lst, List.map_id, List.append_nil, List.length_nil, Nat.add_zero] at h_keys
     rw [h_lst, List.map_id, List.append_nil]
     omega
-  exact ⟨rfl, hlen_eq, hd⟩
+  exact ⟨hsync', rfl, hlen_eq, hd⟩
 
-/-- Merge all workers' pre-bucketed outputs into `globalSeen` (shard-parallel) and compact each
-worker's kept items into the next chunked frontier (worker-parallel, with parallel freeing). -/
+/-- Merge all workers' pre-bucketed outputs into `(globalSeen, fastShards)` (shard-parallel) and
+compact each worker's kept items into the next chunked frontier (worker-parallel). -/
 @[specialize]
 private def mergeLayerParIO
     (mbase : BaseSearchContext σ κ σₕ)
     (generated : T Nat)
     (dist : T Nat)
     (globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards)
+    (fastShards : VectorUSize (FlatKeySet σₕ) numShards)
+    (h_fast : FastShardsSync globalSeen fastShards)
     (workers : Array (ParWorkerResult σ κ σₕ T numShards))
     (h_buckets : ∀ (w : Nat) (hw : w < workers.size), WorkerBucketsSpec (workers[w]'hw).items (workers[w]'hw).buckets)
     (usePar : Bool) :
     IO { res : ParMainState σ κ σₕ T Shard numShards //
+      FastShardsSync res.globalSeen res.fastShards ∧
       res.base = mbase ∧
       res.tovisitLen = (flattenChunks res.chunks).length ∧
       DedupFoldDescriptionWithAcc
@@ -3133,22 +3347,24 @@ private def mergeLayerParIO
   let size0 := globalSeen.size
   let allItems : Array (Array (MapReduceQueueItem σₕ σ κ)) := workers.map (·.items)
   let shardBuckets := buildShardBuckets workers h_buckets
-  let ⟨merges, hmerges⟩ ← zipParViaRefVerified shardBuckets globalSeen.shards
-    (fun wb sh => mergeShardWorkers (T := T) allItems wb.val wb.h_sz wb.h_lt sh) usePar
+  let shardInputs := buildShardMergeInputs globalSeen fastShards h_fast
+  let ⟨merges, hmerges⟩ ← zipParViaRefVerified shardBuckets shardInputs
+    (fun wb sp => mergeShardWorkersFast (T := T) allItems wb.val wb.h_sz wb.h_lt sp.shard sp.fast sp.h_wf sp.h_sync) usePar
   let seen' : MapReduceGlobalSeen σₕ κ Shard numShards :=
-    .ofMap merges WorkerShardMerge.shard (mergeShardWorkers_keys globalSeen workers h_buckets merges hmerges)
+    .ofMap merges WorkerShardMergeFast.shard (mergeShardWorkersFast_keys globalSeen fastShards h_fast workers h_buckets merges hmerges)
+  let fastShards' : VectorUSize (FlatKeySet σₕ) numShards :=
+    ⟨merges.val.map WorkerShardMergeFast.fastShard, by simp [merges.property]⟩
   let dist' := merges.val.foldl (init := dist) (addLabelCountsOf (κ := κ) (·.distinctStates))
   let compactInputs := buildCompactInputs allItems merges
   let ⟨nextChunks, hnextChunks⟩ ← mapParViaRefVerified compactInputs
     (fun inp => compactWorkerItems inp.items inp.kept inp.h_lt) usePar
   let res : ParMainState σ κ σₕ T Shard numShards :=
-    ⟨mbase, generated, dist', seen'.size - size0, nextChunks, seen'⟩
-  pure ⟨res, mergeLayerPar_spec mbase generated dist globalSeen workers h_buckets merges hmerges nextChunks hnextChunks⟩
+    ⟨mbase, generated, dist', seen'.size - size0, nextChunks, seen', fastShards'⟩
+  pure ⟨res, mergeLayerPar_spec mbase generated dist globalSeen fastShards h_fast workers h_buckets merges hmerges nextChunks hnextChunks⟩
 
-/-- Merge `ParWorkerResult`s into `ParMainState`, proving both `MapReduceSearchContextMainInvariants`
-and `LogSound` on `res.toMain`. Takes `slices` implicitly (erased at runtime) and `preds`
-directly so `slices` (and the old frontier `chunks`) are dropped immediately after spawning
-worker tasks and freed in parallel on worker threads. -/
+/-- Merge `ParWorkerResult`s into `ParMainState`, proving `FastShardsSync`,
+`MapReduceSearchContextMainInvariants`, and `LogSound` on `res.toMain`. Takes `slices` and
+`oldChunks` implicitly (erased at runtime) so the old frontier is freed in parallel on workers. -/
 @[specialize]
 private def mergeWithParWorkersIO
     {params : SearchParameters ρ σ} {th : ρ}
@@ -3157,12 +3373,14 @@ private def mergeWithParWorkersIO
     (statesGenerated : T Nat)
     (distinctStates : T Nat)
     (globalSeen : MapReduceGlobalSeen σₕ κ Shard numShards)
+    (fastShards : VectorUSize (FlatKeySet σₕ) numShards)
+    (h_fast : FastShardsSync globalSeen fastShards)
     {oldTovisitLen : Nat}
     {oldChunks : Array (Array (MapReduceQueueItem σₕ σ κ))}
     (h_not_finished : base.hasFinished = false)
     (h_mctx : MapReduceSearchContextMainInvariants sys params
-      (ParMainState.mk base statesGenerated distinctStates oldTovisitLen oldChunks globalSeen).toMain)
-    (h_ls : ∃ rep dep, (ParMainState.mk base statesGenerated distinctStates oldTovisitLen oldChunks globalSeen).toMain.LogSound sys params rep dep)
+      (ParMainState.mk base statesGenerated distinctStates oldTovisitLen oldChunks globalSeen fastShards).toMain)
+    (h_ls : ∃ rep dep, (ParMainState.mk base statesGenerated distinctStates oldTovisitLen oldChunks globalSeen fastShards).toMain.LogSound sys params rep dep)
     {slices : List (List (ArraySlice (MapReduceQueueItem σₕ σ κ)))}
     (preds : List (MapReduceQueueItem σₕ σ κ → Prop))
     (h_preds : preds = slices.map fun sl item => item ∈ flattenSlices sl)
@@ -3185,13 +3403,13 @@ private def mergeWithParWorkersIO
     have hlen : preds.length = workersList.length := by simpa using h_ext.1.symm
     have hzip := List.zip_mem (Nat.le_of_eq hlen) (hlen ▸ hw')
     exact (h_ext.2 _ _ hzip).1
-  let ⟨res, hbase_eq, hlen_eq, hd⟩ ← mergeLayerParIO mbase statesGenerated' distinctStates
-    globalSeen workersArr h_buckets usePar
+  let ⟨res, hsync', hbase_eq, hlen_eq, hd⟩ ← mergeLayerParIO mbase statesGenerated' distinctStates
+    globalSeen fastShards h_fast workersArr h_buckets usePar
   -- Now prove `MapReduceSearchContextMainInvariants` and `LogSound` for `res.toMain`!
   have h_invs_and_sound : MapReduceSearchContextMainInvariants sys params res.toMain ∧
       ∃ rep dep, res.toMain.LogSound sys params rep dep := by
     let mctx : ParMainState σ κ σₕ T Shard numShards :=
-      ⟨base, statesGenerated, distinctStates, oldTovisitLen, oldChunks, globalSeen⟩
+      ⟨base, statesGenerated, distinctStates, oldTovisitLen, oldChunks, globalSeen, fastShards⟩
     have h_wlist : workersArr.toList = workersList := by simp [workersArr]
     rw [h_wlist] at hd
     -- Extract classical witnesses of `seen` for each worker to get `lctxs'`
@@ -3353,10 +3571,11 @@ private def mergeWithParWorkersIO
         exact h_base.termination_sound.mono sys hmono
       · dsimp only [ParMainState.toMain]; rw [h_pfx]; exact hitems_rep
     exact ⟨h_inv, h_sound⟩
-  pure ⟨res, h_invs_and_sound⟩
+  pure ⟨res, hsync', h_invs_and_sound⟩
 
 /-- Array-backed parallel BFS search loop: zero `List.cons` per state, zero-copy balanced slicing,
-worker-side parallel bucketing, shard-parallel merge, and worker-parallel compaction + freeing. -/
+unboxed `FlatKeySet` lookups/dedup, worker-side parallel bucketing, shard-parallel merge, and
+worker-parallel compaction + freeing. -/
 @[specialize]
 private def breadthFirstSearchParallel.parLoop {m : Type → Type}
     [Monad m] [MonadLiftT BaseIO m] [MonadLiftT IO m]
@@ -3384,12 +3603,14 @@ private def breadthFirstSearchParallel.parLoop {m : Type → Type}
     let mctxVal := mctx.val
     have h_not_finished_val : mctxVal.base.hasFinished = false := by
       simpa [BaseSearchContext.hasFinished] using h_finished
-    have h_mctx : MapReduceSearchContextMainInvariants sys params mctxVal.toMain := mctx.property.1
-    have h_ls : ∃ rep dep, mctxVal.toMain.LogSound sys params rep dep := mctx.property.2
+    have h_fast : FastShardsSync mctxVal.globalSeen mctxVal.fastShards := mctx.property.1
+    have h_mctx : MapReduceSearchContextMainInvariants sys params mctxVal.toMain := mctx.property.2.1
+    have h_ls : ∃ rep dep, mctxVal.toMain.LogSound sys params rep dep := mctx.property.2.2
     let base := mctxVal.base
     let tovisitLen := mctxVal.tovisitLen
     let chunks := mctxVal.chunks
     let globalSeen := mctxVal.globalSeen
+    let fastShards := mctxVal.fastShards
     let statesGenerated := mctxVal.statesGenerated
     let distinctStates := mctxVal.distinctStates
     if h_empty_len : tovisitLen == 0 then
@@ -3402,8 +3623,8 @@ private def breadthFirstSearchParallel.parLoop {m : Type → Type}
           omega
         simp [List.eq_nil_of_length_eq_zero hlen0]
       return ⟨Subtype.mk ⟨{ base with finished := some .exploredAllReachableStates }, statesGenerated,
-          distinctStates, tovisitLen, chunks, globalSeen⟩
-        ⟨h_mctx.setExploredAll_preserves_invs h_not_finished_val h_empty,
+          distinctStates, tovisitLen, chunks, globalSeen, fastShards⟩
+        ⟨h_fast, h_mctx.setExploredAll_preserves_invs h_not_finished_val h_empty,
           h_ls.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.setExploredAll⟩⟩, rfl⟩
     else
       let usePar := tovisitLen >= parallelCfg.thresholdToParallel
@@ -3422,17 +3643,17 @@ private def breadthFirstSearchParallel.parLoop {m : Type → Type}
             (params := params) sys globalSeen P) ←
         if !usePar then do
           let resSeq ← IteratedProd.ofListMWithMem (as := slices) fun sl hsl =>
-            parWorkerStep params sys foldTr hfold globalSeen completedDepth seenCap sl (h_reach_slice sl hsl)
+            parWorkerStep params sys foldTr hfold (globalSeen := globalSeen) fastShards h_fast completedDepth seenCap sl (h_reach_slice sl hsl)
           pure (by simp only [preds, List.map_map]; exact resSeq)
         else do
           let handles ← taskSplitViaRef slices fun sl hsl =>
-            parWorkerStep params sys foldTr hfold globalSeen completedDepth seenCap sl (h_reach_slice sl hsl)
+            parWorkerStep params sys foldTr hfold (globalSeen := globalSeen) fastShards h_fast completedDepth seenCap sl (h_reach_slice sl hsl)
           let handles : IteratedProd (preds.map fun P =>
               IO.Ref (Option (LawfulParWorkerResult (fp := fp) (T := T) (Shard := Shard)
                 (numShards := parallelCfg.numShards) (params := params) sys globalSeen P)) × Task (Except IO.Error Unit)) := by
             simp only [preds, List.map_map]; exact handles
           awaitViaRef (as := preds) handles
-      let mctx' ← liftM (m := IO) (mergeWithParWorkersIO base statesGenerated distinctStates globalSeen
+      let mctx' ← liftM (m := IO) (mergeWithParWorkersIO base statesGenerated distinctStates globalSeen fastShards h_fast
         (oldTovisitLen := tovisitLen) (oldChunks := chunks) h_not_finished_val h_mctx h_ls
         (slices := slices) preds rfl (sliceChunks_mem_iff numSplits tovisitLen chunks) results usePar)
       let mv := mctx'.val
@@ -3441,17 +3662,103 @@ private def breadthFirstSearchParallel.parLoop {m : Type → Type}
         (LabelTable.zipWith (κ := κ) ActionStat.mk mv.statesGenerated mv.distinctStates) mv.tovisitLen mv.globalSeen.size
       if maxStates > 0 && mv.globalSeen.size >= maxStates && !mv.base.finished.isSome then
         return ⟨⟨{ mv with base := { mv.base with finished := some (.earlyTermination (.reachedStateBound mv.globalSeen.size)) } },
-          ⟨mctx'.property.1.setReachedStateBound,
-            mctx'.property.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.setReachedStateBound⟩⟩⟩, rfl⟩
+          ⟨mctx'.property.1, mctx'.property.2.1.setReachedStateBound,
+            mctx'.property.2.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.setReachedStateBound⟩⟩⟩, rfl⟩
       let newtime? ← checkCancellationWithoutPeriodicUpdate progressInstanceId lastUpdateTime 1000 cancelToken
       match newtime? with
       | .updateTime t => breadthFirstSearchParallel.parLoop params sys foldTr hfold parallelCfg progressInstanceId cancelToken maxStates mctx' t
       | .searchCancelled =>
         return ⟨⟨{ mv with base := { mv.base with finished := some (.earlyTermination .cancelled) } },
-          ⟨mctx'.property.1.setCancelled,
-            mctx'.property.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.setCancelled⟩⟩⟩, rfl⟩
+          ⟨mctx'.property.1, mctx'.property.2.1.setCancelled,
+            mctx'.property.2.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.setCancelled⟩⟩⟩, rfl⟩
       | .noUpdate => breadthFirstSearchParallel.parLoop params sys foldTr hfold parallelCfg progressInstanceId cancelToken maxStates mctx' lastUpdateTime
 partial_fixpoint
+
+private def insertIntoFastShards {σₕ : Type} [BEq σₕ] [Hashable σₕ] {numShards : PosUSize}
+    (fs : VectorUSize (FlatKeySet σₕ) numShards) (k : σₕ) :
+    VectorUSize (FlatKeySet σₕ) numShards :=
+  let s := ShardedSetUInt.shardIdxOfUSize numShards k
+  let hs := ShardedSetUInt.shardIdxOfUSize_lt k numShards.property
+  let cur := fs.uget s hs
+  let (_, cur') := cur.containsThenInsert k 64
+  ⟨fs.val.set s.toNat cur' (by rw [fs.property]; exact hs), by simp [fs.property]⟩
+
+private theorem insertIntoFastShards_spec {σₕ : Type} [BEq σₕ] [LawfulBEq σₕ] [Hashable σₕ] {numShards : PosUSize}
+    (fs : VectorUSize (FlatKeySet σₕ) numShards)
+    (hwf : ∀ (s : USize) (hs : s < numShards), (fs.uget s hs).WF)
+    (k : σₕ) (s : USize) (hs : s < numShards) :
+    ((insertIntoFastShards fs k).uget s hs).WF ∧
+    ∀ x, x ∈ (insertIntoFastShards fs k).uget s hs ↔
+      (x = k ∧ ShardedSetUInt.shardIdxOfUSize numShards k = s) ∨ x ∈ fs.uget s hs := by
+  unfold insertIntoFastShards VectorUSize.uget Array.uget
+  dsimp only
+  set sk := ShardedSetUInt.shardIdxOfUSize numShards k
+  set hsk := ShardedSetUInt.shardIdxOfUSize_lt k numShards.property
+  have hspec := FlatKeySet.containsThenInsert_spec (fs.uget sk hsk) (hwf sk hsk) k 64
+  dsimp only [VectorUSize.uget, Array.uget] at hspec
+  by_cases hseq : sk.toNat = s.toNat
+  · have hsu : sk = s := by rw [← USize.ofNat_toNat (x := sk), ← USize.ofNat_toNat (x := s), hseq]
+    subst hsu
+    rw [Array.getElem_set_self]
+    refine ⟨hspec.1, fun x => ?_⟩
+    change x ∈ (fs.val[sk.toNat]'(by rw [fs.property]; exact hsk) |>.containsThenInsert k 64).2 ↔ _
+    rw [hspec.2.2 x]
+    simp [sk]
+  · rw [Array.getElem_set_ne (h := hseq) (pj := by rw [fs.property]; exact hs)]
+    have hne : ShardedSetUInt.shardIdxOfUSize numShards k ≠ s := fun h => hseq (congrArg USize.toNat h)
+    refine ⟨hwf s hs, fun x => ?_⟩
+    simp [hne]
+
+private def initFastShardsOfItems {σ κ σₕ : Type} [BEq σₕ] [Hashable σₕ]
+    (numShards : PosUSize) (items : List (MapReduceQueueItem σₕ σ κ)) :
+    VectorUSize (FlatKeySet σₕ) numShards :=
+  items.foldl (init := ⟨Array.replicate numShards.val.toNat FlatKeySet.empty, by simp⟩)
+    fun fs item => insertIntoFastShards fs item.fingerprint
+
+private theorem initFastShardsOfItems_spec {σ κ σₕ : Type} [BEq σₕ] [LawfulBEq σₕ] [Hashable σₕ]
+    (numShards : PosUSize) (items : List (MapReduceQueueItem σₕ σ κ))
+    (s : USize) (hs : s < numShards) :
+    ((initFastShardsOfItems numShards items).uget s hs).WF ∧
+    ∀ x, x ∈ (initFastShardsOfItems numShards items).uget s hs ↔
+      (∃ item ∈ items, item.fingerprint = x) ∧ ShardedSetUInt.shardIdxOfUSize numShards x = s := by
+  unfold initFastShardsOfItems
+  suffices h : ∀ (acc : VectorUSize (FlatKeySet σₕ) numShards) (l : List (MapReduceQueueItem σₕ σ κ)),
+      (∀ (s' : USize) (hs' : s' < numShards), (acc.uget s' hs').WF) →
+      let res := l.foldl (init := acc) (fun fs item => insertIntoFastShards fs item.fingerprint)
+      (∀ (s' : USize) (hs' : s' < numShards), (res.uget s' hs').WF) ∧
+      ∀ (s' : USize) (hs' : s' < numShards) (x : σₕ),
+        x ∈ res.uget s' hs' ↔
+          ((∃ item ∈ l, item.fingerprint = x) ∧ ShardedSetUInt.shardIdxOfUSize numShards x = s') ∨ x ∈ acc.uget s' hs' by
+    let fs0 : VectorUSize (FlatKeySet σₕ) numShards := ⟨Array.replicate numShards.val.toNat FlatKeySet.empty, by simp⟩
+    have h0 : ∀ (s' : USize) (hs' : s' < numShards), (fs0.uget s' hs').WF := by
+      intro s' hs'; unfold fs0 VectorUSize.uget Array.uget; simp [FlatKeySet.wf_empty]
+    have hres := h fs0 items h0
+    refine ⟨hres.1 s hs, fun x => ?_⟩
+    rw [hres.2 s hs x]
+    have hnot : x ∉ fs0.uget s hs := by
+      unfold fs0 VectorUSize.uget Array.uget; simp [FlatKeySet.not_mem_empty]
+    simp [hnot]
+  intro acc l
+  induction l generalizing acc with
+  | nil =>
+    intro hwf; exact ⟨hwf, fun _ _ _ => by simp⟩
+  | cons hd tl ih =>
+    intro hwf
+    have hstep := insertIntoFastShards_spec acc hwf hd.fingerprint
+    have hrec := ih (insertIntoFastShards acc hd.fingerprint) (fun s' hs' => (hstep s' hs').1)
+    refine ⟨hrec.1, fun s' hs' x => ?_⟩
+    simp only [List.foldl_cons]
+    rw [hrec.2 s' hs' x, (hstep s' hs').2 x]
+    simp only [List.mem_cons]
+    constructor
+    · rintro (⟨⟨item, hi, rfl⟩, hsh⟩ | (⟨rfl, hsh⟩ | hacc))
+      · exact .inl ⟨⟨item, .inr hi, rfl⟩, hsh⟩
+      · exact .inl ⟨⟨hd, .inl rfl, rfl⟩, hsh⟩
+      · exact .inr hacc
+    · rintro (⟨⟨item, rfl | hi, rfl⟩, hsh⟩ | hacc)
+      · exact .inr (.inl ⟨rfl, hsh⟩)
+      · exact .inl ⟨⟨item, hi, rfl⟩, hsh⟩
+      · exact .inr (.inr hacc)
 
 end FastArrayFrontierParallel
 
@@ -3475,9 +3782,10 @@ def breadthFirstSearchParallel {m : Type → Type}
   let initMain := MapReduceSearchContextMain.initial (fp := fp) (Shard := Shard) (T := T)
     (numShards := parallelCfg.numShards) sys.initStates
   let initArr := initMain.tovisit.toArray
+  let initFast := initFastShardsOfItems parallelCfg.numShards initMain.tovisit
   let initPar : ParMainState σ κ σₕ T Shard parallelCfg.numShards :=
     ⟨initMain.base, initMain.statesGenerated, initMain.distinctStates, initMain.tovisitLen,
-     if initArr.isEmpty then #[] else #[initArr], initMain.globalSeen⟩
+     if initArr.isEmpty then #[] else #[initArr], initMain.globalSeen, initFast⟩
   have h_init_eq : initPar.toMain = initMain := by
     have htv : ParFrontier.flattenChunks initPar.chunks = initMain.tovisit := by
       dsimp only [initPar, ParFrontier.flattenChunks]
@@ -3490,9 +3798,44 @@ def breadthFirstSearchParallel {m : Type → Type}
     unfold ParMainState.toMain
     dsimp only [initPar]
     rw [htv]
+  have h_init_sync : FastShardsSync initMain.globalSeen initFast := by
+    intro s hs
+    have hfs := initFastShardsOfItems_spec parallelCfg.numShards initMain.tovisit s hs
+    refine ⟨hfs.1, fun k => ?_⟩
+    rw [hfs.2 k]
+    have hseen : ∀ x, x ∈ initMain.globalSeen ↔ ∃ item ∈ initMain.tovisit, item.fingerprint = x := by
+      intro x
+      unfold initMain MapReduceSearchContextMain.initial
+      let m0 : MapReduceSearchContextMain σ κ σₕ T Shard parallelCfg.numShards :=
+        ⟨BaseSearchContext.initial (initialMapReduceQueueItems (fp := fp) (κ := κ) sys.initStates).1,
+         LabelTable.replicate (κ := κ) 0, LabelTable.replicate (κ := κ) 0, 0, [], ShardedUSize.empty⟩
+      obtain ⟨-, -, hd⟩ := m0.mergeLayer_description [(initialMapReduceQueueItems (fp := fp) (κ := κ) sys.initStates).2]
+      replace hd := DedupFoldDescription.ofDedupFoldDescriptionWithAcc hd rfl
+        (fun y => ShardedMapUSize.not_mem_iff_get?_none.mp ShardedUSize.not_mem_empty)
+      have his := hd.isSome_iff (key' := MapReduceQueueItem.fingerprint) (fun _ _ => rfl) x
+      rw [← ShardedMapUSize.mem_iff_isSome_get?] at his
+      obtain ⟨pfx, h_pfx, -, -, -, -⟩ := hd
+      simp only [m0, List.map_id] at h_pfx
+      rw [his, h_pfx, List.mem_map]
+    constructor
+    · rintro ⟨hmem_tv, hsh⟩
+      have hmem_g : k ∈ initMain.globalSeen := (hseen k).mpr hmem_tv
+      rw [← KeyShard.contains_iff_mem]
+      rw [← ShardedUSize.contains_iff_mem] at hmem_g
+      unfold ShardedUSize.contains ShardedUSize.getShard VectorUSize.ugetViaHash at hmem_g
+      simpa only [hsh] using hmem_g
+    · intro hmem_s
+      have hsh : ShardedSetUInt.shardIdxOfUSize parallelCfg.numShards k = s :=
+        initMain.globalSeen.h_in_correct_shard s hs k hmem_s
+      have hmem_g : k ∈ initMain.globalSeen := by
+        rw [← ShardedUSize.contains_iff_mem]
+        unfold ShardedUSize.contains ShardedUSize.getShard VectorUSize.ugetViaHash
+        rw [KeyShard.contains_iff_mem]
+        simpa only [hsh] using hmem_s
+      exact ⟨(hseen k).mp hmem_g, hsh⟩
   let initLawful : LawfulParMainState (fp := fp) (T := T) (Shard := Shard) (numShards := parallelCfg.numShards)
       (params := params) sys :=
-    ⟨initPar, h_init_eq.symm ▸ ⟨MapReduceSearchContextMainInvariants.initial sys params,
+    ⟨initPar, h_init_sync, h_init_eq.symm ▸ ⟨MapReduceSearchContextMainInvariants.initial sys params,
       MapReduceSearchContextMain.LogSound.initial sys params⟩⟩
   let ⟨resPar, hfin⟩ ← breadthFirstSearchParallel.parLoop (fp := fp) params sys
     (fun th' st initS onS initF onF => folder.foldTr th' st initS onS initF onF)
@@ -3504,7 +3847,7 @@ def breadthFirstSearchParallel {m : Type → Type}
   updateProgressDuringBFS progressInstanceId displayBase
     (LabelTable.zipWith (κ := κ) ActionStat.mk mctxVal.statesGenerated mctxVal.distinctStates)
     mctxVal.tovisitLen mctxVal.globalSeen.size
-  return ⟨⟨resPar.val.toMainExec, resPar.val.toMainExec_eq_toMain.symm ▸ resPar.property⟩, by
+  return ⟨⟨resPar.val.toMainExec, resPar.val.toMainExec_eq_toMain.symm ▸ resPar.property.2⟩, by
     simpa [ParMainState.toMainExec] using hfin⟩
 
 end Veil.ModelChecker.Concrete
