@@ -605,7 +605,7 @@ open OrdList OrdArray in
   subsets := OrdArray.subarrays
   -- Proofs: reduce to sorted list lemmas via bridge lemmas
   empty_count := by simp [OrdArray.empty]
-  empty_contains := by intro ; rfl
+  empty_contains := by intro elem; simp [OrdArray.empty, ordArrayContains_eq_sortedContains, sortedContains]
   isEmpty_iff_count_zero := by simp [Array.isEmpty]
   contains_insert_self := fun a s => by
     show ordArrayContains a (ordArrayInsert a s.val) = true

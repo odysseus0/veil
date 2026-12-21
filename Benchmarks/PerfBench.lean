@@ -149,7 +149,7 @@ def withStateBound (maxStates : Nat) (conds : List EarlyTerminationCondition) : 
 
 /-! ## Regime 3: Wide / `ExtTreeMap` (`DiningPhilosophers`) -/
 
-def mkDiningTheory (N : Nat) [NeZero N] : DiningPhilosophers.Theory (Fin N) DiningPhilosophers.pcLabel_IndT :=
+@[inline] def mkDiningTheory (N : Nat) [NeZero N] : DiningPhilosophers.Theory (Fin N) DiningPhilosophers.pcLabel_IndT :=
   { succ := fun p => p + 1,
     pred := fun p => p - 1,
     ph := fun k => ⟨(k - 1) % N, Nat.mod_lt _ (Nat.pos_of_ne_zero (NeZero.ne N))⟩ }

@@ -362,43 +362,85 @@ open Std OrdList
 section Operations
 variable {α : Type u} [Ord α]
 
-/-- 3-way binary search loop on a sorted array (1 `compare` per step, zero allocations). -/
+theorem usize_mid_toNat {lo hi : USize} (hlt : lo < hi) :
+    (lo + ((hi - lo) >>> 1)).toNat = lo.toNat + (hi.toNat - lo.toNat) / 2 := by
+  have hlt' : lo.toNat < hi.toNat := USize.lt_iff_toNat_lt.mp hlt
+  have hsub : (hi - lo).toNat = hi.toNat - lo.toNat :=
+    USize.toNat_sub_of_le hi lo (Nat.le_of_lt hlt')
+  have hshr : ((hi - lo) >>> 1).toNat = (hi.toNat - lo.toNat) / 2 := by
+    rw [USize.toNat_shiftRight, hsub, USize.toNat_one]
+    have hnb : 1 < System.Platform.numBits := by
+      cases System.Platform.numBits_eq <;> omega
+    simp [Nat.mod_eq_of_lt hnb, Nat.shiftRight_eq_div_pow]
+  have hlt_size : lo.toNat + ((hi - lo) >>> 1).toNat < USize.size := by
+    have := hi.toNat_lt_size; omega
+  rw [USize.toNat_add, Nat.mod_eq_of_lt hlt_size, hshr]
+
+theorem usize_succ_mid_toNat {lo hi : USize} (hlt : lo < hi) :
+    ((lo + ((hi - lo) >>> 1)) + 1).toNat = (lo + ((hi - lo) >>> 1)).toNat + 1 := by
+  have hlt' : lo.toNat < hi.toNat := USize.lt_iff_toNat_lt.mp hlt
+  have hmid := usize_mid_toNat hlt
+  have hlt_size : (lo + ((hi - lo) >>> 1)).toNat + 1 < USize.size := by
+    have := hi.toNat_lt_size; omega
+  rw [USize.toNat_add, USize.toNat_one, Nat.mod_eq_of_lt hlt_size]
+
+theorem array_usize_toNat {α : Type u} (arr : Array α) (h : arr.size < USize.size) :
+    arr.usize.toNat = arr.size := by
+  simpa [Array.usize] using Nat.mod_eq_of_lt h
+
+/-- Unboxed `USize` 3-way binary search on half-open `[lo, hi)` (1 `compare` per step,
+    zero `Nat` boxing/unboxing, zero allocations). -/
 @[specialize] def ordArrayContainsAux (arr : Array α) (a : α)
-    (lo hi : Nat) (hhi : hi < arr.size) : Bool :=
-  if hle : lo ≤ hi then
-    let m := (lo + hi) / 2
-    match compare a (arr[m]'(by omega)) with
+    (lo hi : USize) (hhi : hi.toNat ≤ arr.size) : Bool :=
+  if hlt : lo < hi then
+    let m : USize := lo + ((hi - lo) >>> 1)
+    have hm : m.toNat = lo.toNat + (hi.toNat - lo.toNat) / 2 := usize_mid_toNat hlt
+    have hm_lt : m.toNat < arr.size := by
+      have := USize.lt_iff_toNat_lt.mp hlt; omega
+    match compare a (arr.uget m hm_lt) with
     | .eq => true
-    | .lt =>
-      if hm : m = 0 then false
-      else ordArrayContainsAux arr a lo (m - 1) (by omega)
-    | .gt =>
-      ordArrayContainsAux arr a (m + 1) hi hhi
+    | .lt => ordArrayContainsAux arr a lo m (by omega)
+    | .gt => ordArrayContainsAux arr a (m + 1) hi hhi
   else
     false
-termination_by hi + 1 - lo
+termination_by hi.toNat - lo.toNat
+decreasing_by
+  · have := USize.lt_iff_toNat_lt.mp hlt; have := usize_mid_toNat hlt; omega
+  · have := USize.lt_iff_toNat_lt.mp hlt; have := usize_mid_toNat hlt
+    have := usize_succ_mid_toNat hlt; omega
 
-/-- O(log n) membership test using 3-way binary search on a sorted array. -/
+/-- O(log n) membership test using unboxed `USize` 3-way binary search on a sorted array. -/
 @[inline] def ordArrayContains (a : α) (arr : Array α) : Bool :=
-  if h : 0 < arr.size then
-    ordArrayContainsAux arr a 0 (arr.size - 1) (by omega)
+  if h : arr.size < USize.size then
+    ordArrayContainsAux arr a 0 arr.usize (by rw [array_usize_toNat arr h]; exact Nat.le_refl _)
   else
-    false
+    sortedContains a arr.toList
 
-/-- 3-way binary search for insertion index in a sorted array.
+/-- Unboxed `USize` 3-way binary search for insertion index in a sorted array.
     Returns `none` if `a` is already present (enabling zero-copy duplicate insert),
     or `some pos` where `pos ≤ arr.size` is the exact insertion position. -/
 @[specialize] def ordArrayInsertPosAux (arr : Array α) (a : α)
-    (lo hi : Nat) (hlo : lo ≤ hi) (hhi : hi ≤ arr.size) : Option (Fin (arr.size + 1)) :=
+    (lo hi : USize) (hlo : lo.toNat ≤ hi.toNat) (hhi : hi.toNat ≤ arr.size) :
+    Option (Fin (arr.size + 1)) :=
   if hlt : lo < hi then
-    let m := (lo + hi) / 2
-    match compare a (arr[m]'(by omega)) with
+    let m : USize := lo + ((hi - lo) >>> 1)
+    have hm : m.toNat = lo.toNat + (hi.toNat - lo.toNat) / 2 := usize_mid_toNat hlt
+    have hm_lt : m.toNat < arr.size := by
+      have := USize.lt_iff_toNat_lt.mp hlt; omega
+    match compare a (arr.uget m hm_lt) with
     | .eq => none
-    | .lt => ordArrayInsertPosAux arr a lo m (by omega) (by omega)
-    | .gt => ordArrayInsertPosAux arr a (m + 1) hi (by omega) hhi
+    | .lt => ordArrayInsertPosAux arr a lo m
+      (by have := USize.lt_iff_toNat_lt.mp hlt; omega) (by omega)
+    | .gt => ordArrayInsertPosAux arr a (m + 1) hi
+      (by have hsucc : (m + 1).toNat = m.toNat + 1 := usize_succ_mid_toNat hlt
+          have := USize.lt_iff_toNat_lt.mp hlt; omega) hhi
   else
-    some ⟨lo, by omega⟩
-termination_by hi - lo
+    some ⟨lo.toNat, by omega⟩
+termination_by hi.toNat - lo.toNat
+decreasing_by
+  · have := USize.lt_iff_toNat_lt.mp hlt; have := usize_mid_toNat hlt; omega
+  · have := USize.lt_iff_toNat_lt.mp hlt; have := usize_mid_toNat hlt
+    have := usize_succ_mid_toNat hlt; omega
 
 /-- 3-way binary search returning the index of `a` in a sorted array, if present. -/
 @[specialize] def ordArrayFindIdxAux (arr : Array α) (a : α)
@@ -415,9 +457,13 @@ termination_by hi - lo
 
 /-- Insert `a` into a sorted array using 3-way binary search (zero-copy on duplicate). -/
 @[inline] def ordArrayInsert (a : α) (arr : Array α) : Array α :=
-  match ordArrayInsertPosAux arr a 0 arr.size (Nat.zero_le _) (Nat.le_refl _) with
-  | none => arr
-  | some idx => arr.insertIdx idx.val a (by omega)
+  if h : arr.size < USize.size then
+    match ordArrayInsertPosAux arr a 0 arr.usize (Nat.zero_le _)
+        (by rw [array_usize_toNat arr h]; exact Nat.le_refl _) with
+    | none => arr
+    | some idx => arr.insertIdx idx.val a (by omega)
+  else
+    (sortedInsertNoDup a arr.toList).toArray
 
 /-- Remove `a` from a sorted array using 3-way binary search. -/
 @[inline] def ordArrayRemove (a : α) (arr : Array α) : Array α :=
@@ -433,84 +479,78 @@ section Bridge
 variable {α : Type u} [Ord α] [TransOrd α] [LawfulEqOrd α]
 
 private theorem ordArrayContainsAux_iff (a : α) (arr : Array α)
-    (hs : arr.Pairwise (cmpLt (α := α))) (lo hi : Nat) (hhi : hi < arr.size) :
+    (hs : arr.Pairwise (cmpLt (α := α))) (lo hi : USize) (hhi : hi.toNat ≤ arr.size) :
     ordArrayContainsAux arr a lo hi hhi = true ↔
-      ∃ i : Nat, lo ≤ i ∧ i ≤ hi ∧ ∃ hi' : i < arr.size, arr[i]'hi' = a := by
+      ∃ i : Nat, lo.toNat ≤ i ∧ i < hi.toNat ∧ ∃ hi' : i < arr.size, arr[i]'hi' = a := by
   have hpw := Array.pairwise_iff_getElem.mp hs
   induction lo, hi, hhi using ordArrayContainsAux.induct (α := α) arr a with
-  | case1 lo hi hhi hle m hcmp =>
+  | case1 lo hi hhi hlt m hm hm_lt hcmp =>
     unfold ordArrayContainsAux
-    rw [dite_eq_left hle]; simp only [m, hcmp]
-    have ha : arr[m]'(by omega) = a := (LawfulEqOrd.eq_of_compare hcmp).symm
-    exact ⟨fun _ => ⟨m, by omega, by omega, by omega, ha⟩, fun _ => trivial⟩
-  | case2 lo hi hhi hle m hcmp hm =>
+    rw [dite_eq_left hlt]; simp only [m, hcmp]
+    have hlt' := USize.lt_iff_toNat_lt.mp hlt
+    have ha : arr[m.toNat]'hm_lt = a := by
+      simpa [Array.uget] using (LawfulEqOrd.eq_of_compare hcmp).symm
+    exact ⟨fun _ => ⟨m.toNat, by omega, by omega, hm_lt, ha⟩, fun _ => trivial⟩
+  | case2 lo hi hhi hlt m hm hm_lt hcmp ih =>
     unfold ordArrayContainsAux
-    rw [dite_eq_left hle]; simp only [m, hcmp, dite_eq_left hm]
+    rw [dite_eq_left hlt]; simp only [m, hcmp, ih]
+    have hlt' := USize.lt_iff_toNat_lt.mp hlt
+    have hmid := usize_mid_toNat hlt
+    have hcmp' : compare a (arr[m.toNat]'hm_lt) = .lt := by simpa [Array.uget] using hcmp
     constructor
-    · intro h; cases h
-    · rintro ⟨i, hlo, hhi', hi', rfl⟩
-      have him : i = 0 ∨ 0 < i := Nat.eq_zero_or_pos i
-      rcases him with rfl | hpos
-      · have : arr[m]'(by omega) = arr[0]'hi' := by congr 1
-        rw [this, ReflOrd.compare_self] at hcmp; cases hcmp
-      · have hlt := hpw 0 i (by omega) hi' hpos
-        have hlt' : cmpLt (α := α) (arr[m]'(by omega)) (arr[i]'hi') := by
-          simpa [hm] using hlt
-        have hgt := OrientedCmp.gt_of_lt hlt'
-        rw [hgt] at hcmp; cases hcmp
-  | case3 lo hi hhi hle m hcmp hm ih =>
-    unfold ordArrayContainsAux
-    rw [dite_eq_left hle]; simp only [m, hcmp, dite_eq_right hm, ih]
-    constructor
-    · rintro ⟨i, hlo, hle', hi', heq⟩
+    · rintro ⟨i, hlo, hlt_m, hi', heq⟩
       exact ⟨i, hlo, by omega, hi', heq⟩
-    · rintro ⟨i, hlo, hle', hi', rfl⟩
-      have hlt_i : i < m := by
+    · rintro ⟨i, hlo, hlt_hi, hi', rfl⟩
+      have hlt_i : i < m.toNat := by
         by_contra hge
-        have hge' : m ≤ i := Nat.le_of_not_lt hge
+        have hge' : m.toNat ≤ i := Nat.le_of_not_lt hge
         rcases Nat.eq_or_lt_of_le hge' with rfl | hgt
-        · simp [ReflOrd.compare_self] at hcmp
-        · have hlt := hpw m i (by omega) hi' hgt
-          have := OrientedCmp.gt_of_lt hlt
-          rw [this] at hcmp; cases hcmp
-      exact ⟨i, hlo, by omega, hi', rfl⟩
-  | case4 lo hi hhi hle m hcmp ih =>
+        · simp [ReflOrd.compare_self] at hcmp'
+        · have hlt_pw := hpw m.toNat i hm_lt hi' hgt
+          have := OrientedCmp.gt_of_lt hlt_pw
+          rw [this] at hcmp'; cases hcmp'
+      exact ⟨i, hlo, by simpa [m] using hlt_i, hi', rfl⟩
+  | case3 lo hi hhi hlt m hm hm_lt hcmp ih =>
     unfold ordArrayContainsAux
-    rw [dite_eq_left hle]; simp only [m, hcmp, ih]
+    rw [dite_eq_left hlt]; simp only [m, hcmp, ih]
+    have hlt' := USize.lt_iff_toNat_lt.mp hlt
+    have hmid := usize_mid_toNat hlt
+    have hsucc := usize_succ_mid_toNat hlt
+    have hcmp' : compare a (arr[m.toNat]'hm_lt) = .gt := by simpa [Array.uget] using hcmp
     constructor
-    · rintro ⟨i, hlo, hle', hi', heq⟩
-      exact ⟨i, by omega, hle', hi', heq⟩
-    · rintro ⟨i, hlo, hle', hi', rfl⟩
-      have hgt_i : m < i := by
+    · rintro ⟨i, hlo', hlt_hi, hi', heq⟩
+      exact ⟨i, by omega, hlt_hi, hi', heq⟩
+    · rintro ⟨i, hlo, hlt_hi, hi', rfl⟩
+      have hgt_i : m.toNat < i := by
         by_contra hle_m
-        have hle_m' : i ≤ m := Nat.le_of_not_lt hle_m
-        rcases Nat.eq_or_lt_of_le hle_m' with rfl | hlt
-        · simp [ReflOrd.compare_self] at hcmp
-        · have hlt' := hpw i m hi' (by omega) hlt
-          rw [hlt'] at hcmp; cases hcmp
-      exact ⟨i, by omega, hle', hi', rfl⟩
-  | case5 lo hi hhi hle =>
+        have hle_m' : i ≤ m.toNat := Nat.le_of_not_lt hle_m
+        rcases Nat.eq_or_lt_of_le hle_m' with rfl | hlt_im
+        · simp [ReflOrd.compare_self] at hcmp'
+        · have hlt_pw := hpw i m.toNat hi' hm_lt hlt_im
+          rw [hlt_pw] at hcmp'; cases hcmp'
+      have hgt_i' : (lo + ((hi - lo) >>> 1)).toNat < i := hgt_i
+      exact ⟨i, by omega, hlt_hi, hi', rfl⟩
+  | case4 lo hi hhi hlt =>
     unfold ordArrayContainsAux
-    rw [dite_eq_right hle]
+    rw [dite_eq_right hlt]
+    have hge : hi.toNat ≤ lo.toNat := Nat.le_of_not_lt (fun h => hlt (USize.lt_iff_toNat_lt.mpr h))
     constructor
     · intro h; cases h
-    · rintro ⟨i, hlo, hle', _, _⟩; omega
+    · rintro ⟨i, hlo, hlt_hi, _, _⟩; omega
 
 theorem ordArrayContains_iff (a : α) (arr : Array α)
     (hs : arr.Pairwise (cmpLt (α := α))) :
     ordArrayContains a arr = true ↔ a ∈ arr := by
   unfold ordArrayContains
   split
-  · rename_i hpos
-    rw [ordArrayContainsAux_iff a arr hs 0 (arr.size - 1) (by omega), Array.mem_iff_getElem]
+  · rename_i hlt
+    rw [ordArrayContainsAux_iff a arr hs 0 arr.usize (by rw [array_usize_toNat arr hlt]; exact Nat.le_refl _),
+        Array.mem_iff_getElem, array_usize_toNat arr hlt]
+    simp only [USize.toNat_ofNat, Nat.zero_mod]
     constructor
     · rintro ⟨i, _, _, hi, heq⟩; exact ⟨i, hi, heq⟩
-    · rintro ⟨i, hi, heq⟩; exact ⟨i, Nat.zero_le _, by omega, hi, heq⟩
-  · rename_i hneg
-    have hemp : arr.size = 0 := by omega
-    constructor
-    · intro h; cases h
-    · intro hin; rw [Array.mem_iff_getElem] at hin; obtain ⟨i, hi, _⟩ := hin; omega
+    · rintro ⟨i, hi, heq⟩; exact ⟨i, Nat.zero_le _, hi, hi, heq⟩
+  · rw [sortedContains_iff a arr.toList (by simpa [Array.Pairwise] using hs), Array.mem_toList_iff]
 
 theorem ordArrayContains_eq_sortedContains (a : α) (arr : Array α)
     (hs : arr.toList.Pairwise (cmpLt (α := α))) :
@@ -840,93 +880,103 @@ theorem binInsert_toList_eq (a : α) (arr : Array α)
 
 private theorem ordArrayInsertPosAux_spec (a : α) (arr : Array α)
     (hs : arr.toList.Pairwise (cmpLt (α := α)))
-    (lo hi : Nat) (hlo : lo ≤ hi) (hhi : hi ≤ arr.size)
-    (hleft : ∀ j, j < lo → ∃ hj : j < arr.size, cmpLt (α := α) (arr[j]'hj) a)
-    (hright : ∀ j (hj : j < arr.size), hi ≤ j → cmpLt (α := α) a (arr[j]'hj)) :
+    (lo hi : USize) (hlo : lo.toNat ≤ hi.toNat) (hhi : hi.toNat ≤ arr.size)
+    (hleft : ∀ j, j < lo.toNat → ∃ hj : j < arr.size, cmpLt (α := α) (arr[j]'hj) a)
+    (hright : ∀ j (hj : j < arr.size), hi.toNat ≤ j → cmpLt (α := α) a (arr[j]'hj)) :
     match ordArrayInsertPosAux arr a lo hi hlo hhi with
     | none => a ∈ arr.toList
     | some idx =>
         (∀ j, j < idx.val → ∃ hj : j < arr.size, cmpLt (α := α) (arr[j]'hj) a) ∧
         (∀ j (hj : j < arr.size), idx.val ≤ j → cmpLt (α := α) a (arr[j]'hj)) := by
   induction lo, hi, hlo, hhi using ordArrayInsertPosAux.induct (α := α) arr a with
-  | case1 lo hi hlo hhi hlt m hcmp =>
+  | case1 lo hi hlo hhi hlt m hm hm_lt hcmp =>
     unfold ordArrayInsertPosAux
     rw [dite_eq_left hlt]; simp only [m, hcmp]
-    have ha : arr[m]'(by omega) = a := (LawfulEqOrd.eq_of_compare hcmp).symm
+    have ha : arr[m.toNat]'hm_lt = a := by
+      simpa [Array.uget] using (LawfulEqOrd.eq_of_compare hcmp).symm
     rw [List.mem_iff_getElem]
-    exact ⟨m, by simp; omega, by simp [ha]⟩
-  | case2 lo hi hlo hhi hlt m hcmp ih =>
+    exact ⟨m.toNat, by simp; omega, by simp [ha]⟩
+  | case2 lo hi hlo hhi hlt m hm hm_lt hcmp ih =>
     unfold ordArrayInsertPosAux
     rw [dite_eq_left hlt]; simp only [m, hcmp]
+    have hcmp' : compare a (arr[m.toNat]'hm_lt) = .lt := by simpa [Array.uget] using hcmp
     apply ih hleft
     intro j hj hmj
     rcases Nat.eq_or_lt_of_le hmj with rfl | hgt
-    · exact hcmp
-    · exact cmpLt_trans' hcmp (sorted_arr_cmpLt hs (by omega) hj hgt)
-  | case3 lo hi hlo hhi hlt m hcmp ih =>
+    · exact hcmp'
+    · exact cmpLt_trans' hcmp' (sorted_arr_cmpLt hs hm_lt hj hgt)
+  | case3 lo hi hlo hhi hlt m hm hm_lt hcmp ih =>
     unfold ordArrayInsertPosAux
     rw [dite_eq_left hlt]; simp only [m, hcmp]
+    have hsucc : (m + 1).toNat = m.toNat + 1 := usize_succ_mid_toNat hlt
+    have hcmp' : compare a (arr[m.toNat]'hm_lt) = .gt := by simpa [Array.uget] using hcmp
     apply ih _ hright
     intro j hj
     have hj' : j < arr.size := by omega
     refine ⟨hj', ?_⟩
-    rcases Nat.lt_or_ge j m with hjm | hge
-    · exact cmpLt_trans' (sorted_arr_cmpLt hs hj' (by omega) hjm) (OrientedCmp.lt_of_gt hcmp)
-    · have : j = m := by omega
-      subst this; exact OrientedCmp.lt_of_gt hcmp
+    rcases Nat.lt_or_ge j m.toNat with hjm | hge
+    · exact cmpLt_trans' (sorted_arr_cmpLt hs hj' hm_lt hjm) (OrientedCmp.lt_of_gt hcmp')
+    · have : j = m.toNat := by omega
+      subst this; exact OrientedCmp.lt_of_gt hcmp'
   | case4 lo hi hlo hhi hlt =>
     unfold ordArrayInsertPosAux
     rw [dite_eq_right hlt]
-    have heq : lo = hi := by omega
-    subst heq
-    exact ⟨hleft, hright⟩
+    have hge : hi.toNat ≤ lo.toNat := Nat.le_of_not_lt (fun h => hlt (USize.lt_iff_toNat_lt.mpr h))
+    have heq : lo.toNat = hi.toNat := by omega
+    exact ⟨hleft, fun j hj hle => hright j hj (by dsimp at hle; omega)⟩
 
 /-- `ordArrayInsert` produces the same list as `sortedInsertNoDup`. -/
 theorem ordArrayInsert_toList (a : α) (arr : Array α)
     (hs : arr.toList.Pairwise (cmpLt (α := α))) :
     (ordArrayInsert a arr).toList = sortedInsertNoDup a arr.toList := by
   unfold ordArrayInsert
-  have hspec := ordArrayInsertPosAux_spec a arr hs 0 arr.size (Nat.zero_le _) (Nat.le_refl _)
-    (fun _ h => by omega) (fun _ hj hge => by omega)
-  cases hpos : ordArrayInsertPosAux arr a 0 arr.size (Nat.zero_le _) (Nat.le_refl _) with
-  | none =>
-    rw [hpos] at hspec
-    exact (sortedInsertNoDup_intact_if_in hs hspec).symm
-  | some idx =>
-    rw [hpos] at hspec
-    obtain ⟨hleft, hright⟩ := hspec
-    rw [Array.toList_insertIdx, insertIdx_eq_take_cons_drop (by simp; omega)]
-    have hsorted_res : (arr.toList.take idx.val ++ a :: arr.toList.drop idx.val).Pairwise (cmpLt (α := α)) := by
+  split
+  · rename_i hlt
+    have hspec := ordArrayInsertPosAux_spec a arr hs 0 arr.usize (Nat.zero_le _)
+      (by rw [array_usize_toNat arr hlt]; exact Nat.le_refl _)
+      (fun _ h => by simp at h)
+      (fun _ hj hge => by rw [array_usize_toNat arr hlt] at hge; omega)
+    cases hpos : ordArrayInsertPosAux arr a 0 arr.usize (Nat.zero_le _)
+        (by rw [array_usize_toNat arr hlt]; exact Nat.le_refl _) with
+    | none =>
+      rw [hpos] at hspec
+      exact (sortedInsertNoDup_intact_if_in hs hspec).symm
+    | some idx =>
+      rw [hpos] at hspec
+      obtain ⟨hleft, hright⟩ := hspec
+      rw [Array.toList_insertIdx, insertIdx_eq_take_cons_drop (by simp; omega)]
+      have hsorted_res : (arr.toList.take idx.val ++ a :: arr.toList.drop idx.val).Pairwise (cmpLt (α := α)) := by
+        have hsplit : arr.toList = arr.toList.take idx.val ++ arr.toList.drop idx.val :=
+          (List.take_append_drop idx.val arr.toList).symm
+        have hps : (arr.toList.take idx.val ++ arr.toList.drop idx.val).Pairwise (cmpLt (α := α)) :=
+          hsplit ▸ hs
+        rw [List.pairwise_append] at hps ⊢
+        refine ⟨hps.1, ?_, ?_⟩
+        · rw [List.pairwise_cons]
+          refine ⟨?_, hps.2.1⟩
+          intro x hx
+          rw [List.mem_drop_iff_getElem] at hx
+          obtain ⟨j, hj, rfl⟩ := hx
+          simp only [Array.length_toList] at hj
+          simp only [Array.getElem_toList]
+          exact hright (idx.val + j) (by omega) (by omega)
+        · intro x hx y hy
+          simp only [List.mem_cons] at hy
+          rcases hy with rfl | hy
+          · rw [List.mem_take_iff_getElem] at hx
+            obtain ⟨j, hj, _, rfl⟩ := hx
+            have ⟨hj', hlt⟩ := hleft j (by omega)
+            simpa [Array.getElem_toList] using hlt
+          · exact hps.2.2 x hx y hy
+      apply sorted_unique hsorted_res (sortedInsertNoDup_sorted a arr.toList hs)
+      intro x
+      rw [sortedInsertNoDup_mem]
       have hsplit : arr.toList = arr.toList.take idx.val ++ arr.toList.drop idx.val :=
         (List.take_append_drop idx.val arr.toList).symm
-      have hps : (arr.toList.take idx.val ++ arr.toList.drop idx.val).Pairwise (cmpLt (α := α)) :=
-        hsplit ▸ hs
-      rw [List.pairwise_append] at hps ⊢
-      refine ⟨hps.1, ?_, ?_⟩
-      · rw [List.pairwise_cons]
-        refine ⟨?_, hps.2.1⟩
-        intro x hx
-        rw [List.mem_drop_iff_getElem] at hx
-        obtain ⟨j, hj, rfl⟩ := hx
-        simp only [Array.length_toList] at hj
-        simp only [Array.getElem_toList]
-        exact hright (idx.val + j) (by omega) (by omega)
-      · intro x hx y hy
-        simp only [List.mem_cons] at hy
-        rcases hy with rfl | hy
-        · rw [List.mem_take_iff_getElem] at hx
-          obtain ⟨j, hj, _, rfl⟩ := hx
-          have ⟨hj', hlt⟩ := hleft j (by omega)
-          simpa [Array.getElem_toList] using hlt
-        · exact hps.2.2 x hx y hy
-    apply sorted_unique hsorted_res (sortedInsertNoDup_sorted a arr.toList hs)
-    intro x
-    rw [sortedInsertNoDup_mem]
-    have hsplit : arr.toList = arr.toList.take idx.val ++ arr.toList.drop idx.val :=
-      (List.take_append_drop idx.val arr.toList).symm
-    conv => rhs; rhs; rw [hsplit]
-    simp only [List.mem_append, List.mem_cons]
-    grind
+      conv => rhs; rhs; rw [hsplit]
+      simp only [List.mem_append, List.mem_cons]
+      grind
+  · simp
 
 /-- `ordArrayInsert` maintains sortedness. -/
 theorem ordArrayInsert_sorted (a : α) (arr : Array α)
