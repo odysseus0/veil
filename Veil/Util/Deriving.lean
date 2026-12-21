@@ -539,7 +539,7 @@ def mkHashableInstCmd : CommandElabM Bool := mkInstCmdTemplate declName fun info
       fs.zip localInsts |>.foldlM (init := first) fun acc (field, inst) => do
         `(term| $acc |> $(mkIdent ``mixHash) ($(mkIdent inst).$(mkIdent `hash) ($s.$(mkIdent field))))
   `(command|
-  scoped instance $[(priority := $priority?:prio)]? $[$target?:ident]? $header.binders:bracketedBinder* $(binders'.map TSyntax.mk):bracketedBinder* :
+  @[inline] scoped instance $[(priority := $priority?:prio)]? $[$target?:ident]? $header.binders:bracketedBinder* $(binders'.map TSyntax.mk):bracketedBinder* :
     $(mkIdent ``Hashable) $(header.targetType) where
     $(mkIdent `hash):ident $(targetTypeArgBinders.map TSyntax.mk):bracketedBinder* := $hashBody)
 
@@ -663,7 +663,7 @@ elab_rules : command
     let cmds := #[
       ← `(command| instance $bs:bracketedBinder* [BEq $storage] : BEq $t where
         beq a b := a.$f == b.$f),
-      ← `(command| instance $bs:bracketedBinder* [Hashable $storage] : Hashable $t where
+      ← `(command| @[inline] instance $bs:bracketedBinder* [Hashable $storage] : Hashable $t where
         hash a := hash a.$f),
       ← `(command| instance $bs:bracketedBinder* [DecidableEq $storage] : DecidableEq $t :=
         fun a b => decidable_of_iff (a.$f = b.$f) (by

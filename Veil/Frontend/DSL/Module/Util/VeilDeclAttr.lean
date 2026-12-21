@@ -42,12 +42,25 @@ initialize registerBuiltinAttribute {
     -- non-anonymous namespace. Restore the declaration's namespace so that
     -- scoped attributes work correctly.
     let ns := (← read).currNamespace
+    let isRec := match info with
+      | .inductInfo iv => iv.isRec
+      | _ => true
     for className in defaultDerivingClasses do
       let classIdent := mkIdent className
       try
         liftCommandElabM (throwOnError := true) do
           withScope (fun scope => { scope with currNamespace := ns }) do
+            let before := (← getEnv).constants.map₂
             elabVeilCommand <| ← `(command| deriving instance $classIdent:ident for $nameIdent:ident)
+            if !isRec && className == ``Hashable then
+              let env ← getEnv
+              let mut env' := env
+              for (cName, cInfo) in env.constants.map₂ do
+                if !before.contains cName then
+                  if let .defnInfo _ := cInfo then
+                    if let .ok e := Lean.Compiler.setInlineAttribute env' cName .macroInline then
+                      env' := e
+              setEnv env'
       catch ex =>
         liftCommandElabM (throwOnError := false) do
           logWarning m!"Could not automatically derive {className} for {declName}. You may need to provide a manual instance.\nError: {← ex.toMessageData.toString}"

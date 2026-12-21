@@ -38,16 +38,16 @@ instance : BEq (CanonicalFieldWrapper FieldDomain FieldCodomain) where
 We always need `Hashable` instance. When we run the model checker,
 we always store the hashable value of state representation `σᵣ` in `HashSet`.
 -/
-scoped instance instHashableOfTreeSet [Hashable α] [Ord α]: Hashable (Std.TreeSet α) where
+@[inline] scoped instance instHashableOfTreeSet [Hashable α] [Ord α]: Hashable (Std.TreeSet α) where
   hash s := s.foldl (fun r a => mixHash r (hash a)) 7
 
-scoped instance instHashableOfTreeMap [Ord α] [Hashable α] [Hashable β] : Hashable (Std.TreeMap α β) where
+@[inline] scoped instance instHashableOfTreeMap [Ord α] [Hashable α] [Hashable β] : Hashable (Std.TreeMap α β) where
   hash s := s.foldl (fun r a b => mixHash r (mixHash (hash a) (hash b))) 7
 
-scoped instance instHashableOfExtTreeSet [Ord α] [Hashable α] [Std.TransOrd α]: Hashable (Std.ExtTreeSet α) where
+@[inline] scoped instance instHashableOfExtTreeSet [Ord α] [Hashable α] [Std.TransOrd α]: Hashable (Std.ExtTreeSet α) where
   hash s := s.foldl (fun r a => mixHash r (hash a)) 7
 
-scoped instance instHashableOfExtTreeMap [Ord α] [Hashable α] [Hashable β] [Std.TransOrd α]
+@[inline] scoped instance instHashableOfExtTreeMap [Ord α] [Hashable α] [Hashable β] [Std.TransOrd α]
   : Hashable (Std.ExtTreeMap α β) where
   hash s := s.foldl (fun r a b => mixHash r (mixHash (hash a) (hash b))) 7
 

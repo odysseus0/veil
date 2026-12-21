@@ -125,7 +125,7 @@ def ofList [TransOrd α] [LawfulEqOrd α] (l : List α) : OrdList α :=
   ⟨ofList.inner l, (ofList.inner_spec l).left⟩
 
 /-- O(n) membership test on a sorted list with early termination. -/
-def sortedContains (a : α) : List α → Bool
+@[specialize] def sortedContains (a : α) : List α → Bool
   | [] => false
   | h :: t =>
     match compare a h with
@@ -134,7 +134,7 @@ def sortedContains (a : α) : List α → Bool
     | .gt => sortedContains a t
 
 /-- Insert `a` into a sorted list maintaining order; duplicates are not inserted. -/
-def sortedInsertNoDup (a : α) : List α → List α
+@[specialize] def sortedInsertNoDup (a : α) : List α → List α
   | [] => [a]
   | h :: t =>
     match compare a h with
@@ -143,7 +143,7 @@ def sortedInsertNoDup (a : α) : List α → List α
     | .gt => h :: sortedInsertNoDup a t
 
 /-- Remove `a` from a sorted list, exploiting sortedness to stop early. -/
-def sortedRemove (a : α) : List α → List α
+@[specialize] def sortedRemove (a : α) : List α → List α
   | [] => []
   | h :: t =>
     match compare a h with
@@ -169,7 +169,7 @@ private def sortedMergeGeneral (keepl? keepr? keepboth? : Bool) : List α → Li
 termination_by l r => l.length + r.length
 
 /-- Merge two sorted-no-dup lists into one (set union), O(n + m). -/
-def sortedMergeNoDup : List α → List α → List α
+@[specialize] def sortedMergeNoDup : List α → List α → List α
   | [], r => r
   | l, [] => l
   | a :: l', b :: r' =>
@@ -180,7 +180,7 @@ def sortedMergeNoDup : List α → List α → List α
 termination_by l r => l.length + r.length
 
 /-- Set difference of two sorted lists, O(n + m). -/
-def sortedDiffNoDup : List α → List α → List α
+@[specialize] def sortedDiffNoDup : List α → List α → List α
   | [], _ => []
   | l, [] => l
   | a :: l', b :: r' =>
@@ -191,7 +191,7 @@ def sortedDiffNoDup : List α → List α → List α
 termination_by l r => l.length + r.length
 
 /-- Intersection of two sorted lists, O(n + m). -/
-def sortedIntersectNoDup : List α → List α → List α
+@[specialize] def sortedIntersectNoDup : List α → List α → List α
   | [], _ => []
   | _, [] => []
   | a :: l', b :: r' =>
