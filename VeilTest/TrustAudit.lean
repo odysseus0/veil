@@ -1,6 +1,7 @@
 module
 
 import Veil
+import Veil.Core.Tools.ModelChecker.Packed.Simulation
 import VeilTest.TrustAuditControl
 
 meta section
@@ -95,6 +96,14 @@ def run : CoreM Unit := do
     mustBeClean "dijkstra  Lasso.modelCheckDijkstraOfStep    " [``Lasso.modelCheckDijkstraOfStep],
     mustBeClean "ndfs      Lasso.modelCheckNDFSOfStep        " [``Lasso.modelCheckNDFSOfStep],
     mustBeClean "interned  Veil.LivenessMC.checkFairInterned  " [``Veil.LivenessMC.checkFairInterned],
+    mustBeClean "packed1S  Packed.runPacked1Seq               " [``Veil.ModelChecker.Packed.runPacked1Seq],
+    mustBeClean "packed1P  Packed.runPacked1Par               " [``Veil.ModelChecker.Packed.runPacked1Par],
+    mustBeClean "packed2S  Packed.runPacked2Seq               " [``Veil.ModelChecker.Packed.runPacked2Seq],
+    mustBeClean "packed2P  Packed.runPacked2Par               " [``Veil.ModelChecker.Packed.runPacked2Par],
+    mustBeClean "packedSim Packed.Packed1/2Refinement.safety  " [
+      ``Veil.ModelChecker.Packed.Packed1Refinement.safety_of_packed,
+      ``Veil.ModelChecker.Packed.Packed2Refinement.safety_of_packed
+    ],
     mustBeDirty "CONTROL   VeilTest.TrustAudit.checkFairTraced" [``VeilTest.TrustAudit.checkFairTraced]
   ].foldlM (fun acc m => do return acc.push (← m)) (#[] : Array Bool)
   IO.println (if rs.all id then "PASS" else "FAIL")
@@ -105,6 +114,8 @@ end VeilTest.TrustAudit
 -- Load private bodies too: ordinary module imports would make the audit stop at opaque definitions.
 #eval show Lean.CoreM Unit from do
   let env ← Lean.importModules
-    #[{ «module» := `Veil.Core.Tools.LivenessMC.LivenessMC }, { «module» := `VeilTest.TrustAuditControl }] {}
+    #[{ «module» := `Veil.Core.Tools.LivenessMC.LivenessMC },
+      { «module» := `Veil.Core.Tools.ModelChecker.Packed.Simulation },
+      { «module» := `VeilTest.TrustAuditControl }] {}
     (level := .private)
   Lean.withEnv env VeilTest.TrustAudit.run

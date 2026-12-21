@@ -142,6 +142,16 @@ lean_exe heldout_mc {
   buildType := .relWithDebInfo
 }
 
+lean_exe packed_spike {
+  root := `Benchmarks.PackedTpcSpike
+  buildType := .relWithDebInfo
+}
+
+lean_exe packed_german {
+  root := `Benchmarks.PackedGermanSpike
+  buildType := .relWithDebInfo
+}
+
 /-- Compile C emitted by Veil's execution commands using this workspace's native dependencies. -/
 script veilModelCheckBuild args do
   let [sourceFile, buildDir] := args
