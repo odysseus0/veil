@@ -28,11 +28,10 @@ def SequentialSearchContext.tryExploreNeighbor
   let ⟨ctx, sg, ds, log, sq⟩ := sctx
   let fingerprint := fp.view succ
   let (isNew, log') := sl.insertIfNew log fingerprint (fun () => .step fpSt label idx)
-  if isNew then
-    ⟨ctx, LabelTable.inc label sg, LabelTable.inc label ds,
-      log', sq.enqueue ⟨fingerprint, succ, nextDepth⟩⟩
-  else
-    ⟨ctx, LabelTable.inc label sg, ds, log', sq⟩
+  let sg' := LabelTable.inc label sg
+  let ds' := if isNew then LabelTable.inc label ds else ds
+  let sq' := if isNew then sq.enqueue ⟨fingerprint, succ, nextDepth⟩ else sq
+  ⟨ctx, sg', ds', log', sq'⟩
 
 -- CHECK inline this later? seems a good target to inline
 -- @[inline, specialize]
@@ -198,7 +197,7 @@ theorem SequentialSearchContext.processSuccessors_preserves_invs
     rcases x with ⟨⟨label, postState⟩, h⟩ ; dsimp [List.foldlIdx] ; apply ih
     · rcases sctx with ⟨ctx, sg, ds, log, sq⟩
       dsimp only [tryExploreNeighbor] at *
-      split <;> exact h_not_finished
+      exact h_not_finished
     · clear ih
       rcases sctx with ⟨ctx, sg, ds, log, sq⟩
       rcases sctx_invs with ⟨⟨h_q_sound, h_vis_sound⟩, h_wf, h_init_incl, h_q_emp, h_closed⟩
@@ -468,10 +467,7 @@ private theorem processSuccessors_base_eq
   | cons hd tl ih =>
     rcases hd with ⟨label, postState⟩
     simp only [List.foldlIdx_cons]
-    rw [ih]
-    rcases sctx with ⟨ctx, sg, ds, log, sq⟩
-    dsimp only [SequentialSearchContext.tryExploreNeighbor]
-    split <;> rfl
+    exact ih _ _
 
 private theorem processSuccessors_with_base
     (fpSt : σₕ) (depth start : Nat) (succs : List (κ × σ))
@@ -486,7 +482,7 @@ private theorem processSuccessors_with_base
   | cons hd tl ih =>
     rcases hd with ⟨label, postState⟩
     simp only [List.foldlIdx_cons, SequentialSearchContext.tryExploreNeighbor]
-    split <;> exact ih (start + 1) _ _ _ _
+    exact ih (start + 1) _ _ _ _
 
 theorem SequentialSearchContext.bfsStepStreaming_preserves_invs
   {sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th}

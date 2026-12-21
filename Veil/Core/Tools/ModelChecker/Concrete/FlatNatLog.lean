@@ -849,46 +849,51 @@ private theorem grow_spec {κ : Type} (t : FlatNatLog κ) (hwf : WF t) :
     · simp only [ne_eq, hx, not_false_eq_true, true_and]; rw [hmem_slots x hx]
   · exact ⟨hwf, fun _ => Iff.rfl, rfl⟩
 
+theorem usize_lt_cap_to_slot_lt {mask res : USize} {n : Nat}
+    (hsz : mask.toNat + 1 = n) (hcap : mask.toNat + 1 ≤ maxFlatCap)
+    (h : res < mask + 1) : res.toNat < n := by
+  have hlt : res.toNat < (mask + 1).toNat := USize.lt_iff_toNat_lt.mp h
+  have hszU := usize_numBits_ge
+  unfold maxFlatCap at hcap
+  rw [USize.toNat_add, USize.toNat_one, Nat.mod_eq_of_lt (by omega)] at hlt
+  omega
+
 /-- Single-pass check-and-insert into `FlatNatLog κ`.
-    - On duplicate hit: returns `(false, t)` with ZERO allocation and ZERO calls to `mkEntry`.
+    - On duplicate hit: returns `(false, t)` without destructuring `t`, with ZERO allocation
+      and ZERO calls to `mkEntry`.
     - On new key: inserts `k` into `slots` in-place, pushes `(k, mkEntry ())` to `entries`,
       grows `slots` if load factor reaches 50%, and returns `(true, t')`. -/
 @[inline]
 def insertIfNew {κ : Type} (t : FlatNatLog κ) (k : Nat) (mkEntry : Unit → LogEntry Nat κ) :
     Bool × FlatNatLog κ :=
   if hk : k ≠ sentinelNat then
-    let ⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩ := t
-    let start := mixSlot k mask
-    let capU := mask + 1
-    let res := probeLoop slots mask hsz k capU start (mixSlot_lt hsz k)
+    let start := mixSlot k t.mask
+    let capU := t.mask + 1
+    let res := probeLoop t.slots t.mask t.hsz k capU start (mixSlot_lt t.hsz k)
     if res == capU then
-      (false, ⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩)
-    else if hres : res.toNat < slots.size then
-      if !overflow.isEmpty && overflow.contains k then
-        (false, ⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩)
+      (false, t)
+    else if hres : res < capU then
+      if !t.overflow.isEmpty && t.overflow.contains k then
+        (false, t)
       else
-        let slots' := slots.uset res k hres
-        let entries' := entries.push (k, mkEntry ())
-        let count' := count + 1
+        have hres' : res.toNat < t.slots.size := usize_lt_cap_to_slot_lt t.hsz t.hcap hres
+        let count' := t.count + 1
         let t' : FlatNatLog κ := {
-          slots := slots'
-          mask
+          t with
+          slots := t.slots.uset res k hres'
           count := count'
-          hsz := by rw [Array.size_uset]; exact hsz
-          hPow2
-          hcap
-          entries := entries'
-          overflow
+          hsz := by rw [Array.size_uset]; exact t.hsz
+          entries := t.entries.push (k, mkEntry ())
         }
         if count' * 2 >= capU then
           (true, t'.grow)
         else
           (true, t')
     else
-      if overflow.contains k then
-        (false, ⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow⟩)
+      if t.overflow.contains k then
+        (false, t)
       else
-        (true, ⟨slots, mask, count, hsz, hPow2, hcap, entries, overflow.insert k (mkEntry ())⟩)
+        (true, { t with overflow := t.overflow.insert k (mkEntry ()) })
   else
     if t.overflow.contains k then
       (false, t)
@@ -1063,10 +1068,13 @@ theorem insertIfNew_spec {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : Nat)
     · have h1b : (res == mask + 1) = false := beq_false_of_ne h1
       simp only [res, h1b, Bool.false_eq_true, ↓reduceIte]
       by_cases h2 : res = mask + 2
-      · have hlt_false : ¬ res.toNat < slots.size := by
+      · have hlt_false : ¬ res < mask + 1 := by
+          intro hlt
+          have hlt' := USize.lt_iff_toNat_lt.mp hlt
           have hszU := usize_numBits_ge
           unfold maxFlatCap at hcap
-          rw [h2, USize.toNat_add, usize_toNat_two, Nat.mod_eq_of_lt (by omega)]
+          rw [h2, USize.toNat_add, USize.toNat_add, usize_toNat_two, USize.toNat_one,
+              Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at hlt'
           omega
         simp only [res, hlt_false, ↓reduceDIte]
         have hall := hfull h2
@@ -1118,7 +1126,8 @@ theorem insertIfNew_spec {κ : Type} {t : FlatNatLog κ} (hwf : WF t) (k : Nat)
               · have hyb : (y != sentinelNat) = false := by cases h : (y != sentinelNat); rfl; exact absurd (bne_iff_ne.mp h) hy
                 simp only [hyb, Bool.false_eq_true, ↓reduceIte, Std.HashMap.getElem?_insert]
       · obtain ⟨hres_lt, dFinal, hd_lt, hpos_eq, hsent, hprev⟩ := hempty h1 h2
-        simp only [hres_lt, ↓reduceDIte]
+        have hres_u : res < mask + 1 := USize.lt_iff_toNat_lt.mpr (by rw [hfuel_toNat]; exact hres_lt)
+        simp only [res, hres_u, ↓reduceDIte]
         by_cases hov_chk : (!overflow.isEmpty && overflow.contains k) = true
         · simp only [hov_chk, ↓reduceIte]
           have hov : k ∈ overflow := Std.HashMap.contains_iff_mem.mp ((Bool.and_eq_true _ _).mp hov_chk).2
