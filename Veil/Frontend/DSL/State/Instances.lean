@@ -276,11 +276,11 @@ scoped instance [ToJson α] {P : α → Prop} : ToJson (Subtype P) where
 map, the members of the set), as the finite functions they represent do, not their storage. -/
 
 def ArrayAsFinmap.entries [inst : FinEncodable α] (m : ArrayAsFinmap α β) : Array (α × β) :=
-  Array.ofFn fun i => (inst.equiv.symm i, m.val[i.val]'(m.property ▸ i.isLt))
+  Array.ofFn fun i => (inst.equiv.symm i, m.val.get i.val i.isLt)
 
 def ArrayAsFinset.members [inst : FinEncodable α] (s : ArrayAsFinset α) : Array α :=
   Fin.foldl inst.card (fun out i =>
-    if s.val[i.val]'(s.property ▸ i.isLt) then out.push (inst.equiv.symm i) else out) #[]
+    if s.val.bits.getBitInline i then out.push (inst.equiv.symm i) else out) #[]
 
 def BitVecAsFinmap.entries [inst : FinEncodable α] [FinEncodable β] [Inhabited β]
     (m : BitVecAsFinmap α β) : Array (α × β) :=

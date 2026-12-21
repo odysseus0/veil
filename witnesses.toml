@@ -131,3 +131,39 @@ CHECK: lean_ctor_get_uint8
 CHECK: lean_uint64_mix_hash
 CHECK-NOT: DiningPhilosophers_instHashableFork_hash
 """
+
+# ==============================================================================
+# Stream E: Packed State Ops (UInt64 BitVecAsFinset/ArrayAsFinset/BitVecAsFinmap,
+# Type-Indexed SmallArray for ArrayAsFinmap, Left-Associated FinEncodable Offsets)
+# ==============================================================================
+
+[witnesses.stream_e_packed_rmprepare_transition]
+claim = "TwoPhaseCommit RMPrepare compiles msgPrepared update to unboxed UInt64 shift+or (lean_uint64_shift_left + lean_uint64_lor, zero lean_nat_shiftl / GMP) and rmState update to SmallArray8 constructor allocation (lean_alloc_ctor(0, 8, 0), zero lean_array_fset)"
+section = "Stream E / Packed State Ops"
+command = ["cat", ".lake/build/ir/Benchmarks/PerfBench.c"]
+sources = ["Veil/Frontend/DSL/State/BitVecAsFinset.lean", "Veil/Frontend/DSL/State/SmallArray.lean", "Veil/Frontend/DSL/State/Concrete.lean"]
+select = ["^LEAN_EXPORT lean_object\\* lp_veil_TwoPhaseCommit_RMPrepare_ext_fold___at___00main_spec__10___redArg\\(.*\\)\\{$"]
+end = "^}$"
+check = """
+CHECK: LEAN_EXPORT lean_object* lp_veil_TwoPhaseCommit_RMPrepare_ext_fold___at___00main_spec__10___redArg(
+CHECK: lean_uint64_shift_left
+CHECK: lean_uint64_lor
+CHECK: lean_alloc_ctor(0, 8, 0)
+CHECK-NOT: lean_array_fset
+CHECK-NOT: lean_nat_shiftl
+"""
+
+[witnesses.stream_e_unrolled_hash_and_folded_label_encode]
+claim = "TwoPhaseCommit tryExploreNeighbor hashes rmState/tmPrepared/msgPrepared with unrolled lean_uint64_mix_hash (zero Array_foldlMUnsafe_fold, zero out-of-line l_BitVec_hash) and constant-folds FinEncodableInjOnly prefix offsets (lean_unsigned_to_nat(34u) for RMRcvAbortMsg)"
+section = "Stream E / Packed State Ops"
+command = ["cat", ".lake/build/ir/Benchmarks/PerfBench.c"]
+sources = ["Veil/Frontend/DSL/State/BitVecAsFinset.lean", "Veil/Frontend/DSL/State/SmallArray.lean", "Veil/Frontend/DSL/State/Types.lean"]
+select = ["^LEAN_EXPORT lean_object\\* lp_veil_Veil_ModelChecker_Concrete_SequentialSearchContext_tryExploreNeighbor___at___00Veil_ModelChecker_Concrete_breadthFirstSearchSequential_loop___at___00Veil_ModelChecker_Concrete_findReachable___at___00main_spec__16_spec__26_spec__66\\(.*\\)\\{$"]
+end = "^}$"
+check = """
+CHECK: LEAN_EXPORT lean_object* lp_veil_Veil_ModelChecker_Concrete_SequentialSearchContext_tryExploreNeighbor___at___00Veil_ModelChecker_Concrete_breadthFirstSearchSequential_loop___at___00Veil_ModelChecker_Concrete_findReachable___at___00main_spec__16_spec__26_spec__66(
+CHECK: lean_unsigned_to_nat(34u)
+CHECK: lean_uint64_mix_hash
+CHECK-NOT: Array_foldlMUnsafe_fold
+CHECK-NOT: l_BitVec_hash
+"""
