@@ -60,9 +60,32 @@ def resultStates {ρ σ κ σₕ : Type} (r : ModelCheckingResult ρ σ κ σₕ
 def withStateBound (maxStates : Nat) (conds : List EarlyTerminationCondition) : List EarlyTerminationCondition :=
   if maxStates > 0 then conds ++ [.reachedStateBound maxStates] else conds
 
+@[inline] def runWithCfg {ρ σ κ : Type} {T : Type → Type}
+    [LabelTable κ T] [Display κ] {th : ρ}
+    [fp : StateFingerprint σ Nat]
+    (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th)
+    (pickSrc : Unit → PickSource σ κ)
+    (params : SearchParameters ρ σ)
+    (threads : Nat) (shard : String) (tok : IO.CancelToken)
+    (folder : TransitionFolder sys) : IO (ModelCheckingResult ρ σ κ Nat) := do
+  let pcfg : Option ParallelConfig :=
+    if threads <= 1 then none
+    else some { numSubTasks := threads, thresholdToParallel := 256, numSubSteps := 1 }
+  letI := fp.toBEq
+  letI := fp.toHashable
+  letI := fp.toLawfulBEq
+  letI := fp.toLawfulHashable
+  match shard with
+  | "hamt" =>
+    findReachable (σₕ := Nat) (ShardOf := fun V => @HAMTMapShard Nat fp.toBEq fp.toHashable V) sys pickSrc params pcfg 0 tok folder
+  | "hash" =>
+    findReachable (σₕ := Nat) (ShardOf := fun V => @Std.HashMap Nat V fp.toBEq fp.toHashable) sys pickSrc params pcfg 0 tok folder
+  | _ =>
+    findReachable (σₕ := Nat) (ShardOf := TreeMapShard Nat) sys pickSrc params pcfg 0 tok folder
+
 /-! ## Regime 1: Packed <= 64b (`TwoPhaseCommit`) -/
 
-@[inline] def runTpc (N : Nat) [NeZero N] (maxStates : Nat) (runs : Nat) : IO (Nat × Float × String) := do
+@[inline] def runTpc (N : Nat) [NeZero N] (maxStates : Nat) (runs : Nat) (threads : Nat := 1) (shard : String := "tree") : IO (Nat × Float × String) := do
   let th : TwoPhaseCommit.Theory (Fin N) TwoPhaseCommit.RMStateType_IndT TwoPhaseCommit.TMStateType_IndT := {}
   let sys :=
     letI : Veil.LogSwitch := ⟨false⟩
@@ -86,13 +109,13 @@ def withStateBound (maxStates : Nat) (conds : List EarlyTerminationCondition) : 
   }
   let tok ← IO.CancelToken.new
   let (r, ms) ← benchIO runs do
-    findReachable (σₕ := Nat) (ShardOf := TreeMapShard Nat) sys pickSrc params none 0 tok folder
+    runWithCfg sys pickSrc params threads shard tok folder
   let (st, _, tag) := resultStates r
   return (st, ms, tag)
 
 /-! ## Regime 2: Packed > 64b DRAM-bound (`German`) -/
 
-@[inline] def runGerman (N D : Nat) [NeZero N] [NeZero D] (maxStates : Nat) (runs : Nat) : IO (Nat × Float × String) := do
+@[inline] def runGerman (N D : Nat) [NeZero N] [NeZero D] (maxStates : Nat) (runs : Nat) (threads : Nat := 1) (shard : String := "tree") : IO (Nat × Float × String) := do
   let th : GermanCacheCoherence.Theory GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin N) (Fin D) :=
     { initData := 0 }
   let sys :=
@@ -120,7 +143,7 @@ def withStateBound (maxStates : Nat) (conds : List EarlyTerminationCondition) : 
   }
   let tok ← IO.CancelToken.new
   let (r, ms) ← benchIO runs do
-    findReachable (σₕ := Nat) (ShardOf := TreeMapShard Nat) sys pickSrc params none 0 tok folder
+    runWithCfg sys pickSrc params threads shard tok folder
   let (st, _, tag) := resultStates r
   return (st, ms, tag)
 
@@ -131,7 +154,7 @@ def mkDiningTheory (N : Nat) [NeZero N] : DiningPhilosophers.Theory (Fin N) Dini
     pred := fun p => p - 1,
     ph := fun k => ⟨(k - 1) % N, Nat.mod_lt _ (Nat.pos_of_ne_zero (NeZero.ne N))⟩ }
 
-@[inline] def runDining (N : Nat) [NeZero N] (maxStates : Nat) (runs : Nat) : IO (Nat × Float × String) := do
+@[inline] def runDining (N : Nat) [NeZero N] (maxStates : Nat) (runs : Nat) (threads : Nat := 1) (shard : String := "tree") : IO (Nat × Float × String) := do
   let th := mkDiningTheory N
   let sys :=
     letI : Veil.LogSwitch := ⟨false⟩
@@ -155,13 +178,13 @@ def mkDiningTheory (N : Nat) [NeZero N] : DiningPhilosophers.Theory (Fin N) Dini
   }
   let tok ← IO.CancelToken.new
   let (r, ms) ← benchIO runs do
-    findReachable (σₕ := Nat) (ShardOf := TreeMapShard Nat) sys pickSrc params none 0 tok folder
+    runWithCfg sys pickSrc params threads shard tok folder
   let (st, _, tag) := resultStates r
   return (st, ms, tag)
 
 /-! ## Regime 4: Quantifier-heavy (`Paxos`) -/
 
-@[inline] def runPaxos (maxBallot : Nat) (maxStates : Nat) (runs : Nat) : IO (Nat × Float × String) := do
+@[inline] def runPaxos (maxBallot : Nat) (maxStates : Nat) (runs : Nat) (threads : Nat := 1) (shard : String := "tree") : IO (Nat × Float × String) := do
   let th : Paxos.Theory (Fin 3) (Fin 3) (MinQuorum (Fin 3)) maxBallot
       (OrdList (Paxos.PaxosMsg (Fin 3) (Fin 3) maxBallot)) (OrdList (Fin 3)) := {}
   let sys :=
@@ -190,13 +213,13 @@ def mkDiningTheory (N : Nat) [NeZero N] : DiningPhilosophers.Theory (Fin N) Dini
   }
   let tok ← IO.CancelToken.new
   let (r, ms) ← benchIO runs do
-    findReachable (σₕ := Nat) (ShardOf := TreeMapShard Nat) sys pickSrc params none 0 tok folder
+    runWithCfg sys pickSrc params threads shard tok folder
   let (st, _, tag) := resultStates r
   return (st, ms, tag)
 
 /-! ## Violation Oracle (`AWSDnsRace`) -/
 
-def runAwsBuggy : IO (Nat × Bool × String) := do
+def runAwsBuggy (threads : Nat := 1) (shard : String := "tree") : IO (Nat × Bool × String) := do
   let th : AWSDnsRace.Theory (Fin 2) AWSDnsRace.EnactorPC_IndT :=
     { max_plan := 3, plan_age_threshold := 2 }
   let sys :=
@@ -217,80 +240,82 @@ def runAwsBuggy : IO (Nat × Bool × String) := do
     earlyTerminationConditions := [.foundViolatingState, .assertionFailed]
   }
   let tok ← IO.CancelToken.new
-  let r ← findReachable (σₕ := Nat) (ShardOf := TreeMapShard Nat) sys pickSrc params none 0 tok folder
+  let r ← runWithCfg sys pickSrc params threads shard tok folder
   return resultStates r
 
-def printMetric (name : String) (states : Nat) (ms : Float) (tag : String) : IO Unit := do
+def printMetric (name : String) (states : Nat) (ms : Float) (tag : String) (threads : Nat := 1) (shard : String := "tree") : IO Unit := do
   let nsPerState := if states > 0 then (ms * 1e6) / states.toFloat else 0.0
-  IO.println s!"model={name} status={tag} states={states} ms={fmtF ms 2} ns_per_state={fmtF nsPerState 1}"
+  IO.println s!"model={name} threads={threads} shard={shard} status={tag} states={states} ms={fmtF ms 2} ns_per_state={fmtF nsPerState 1}"
 
-def runOracle : IO Unit := do
-  let (sTpc3, _, tTpc3) ← runTpc 3 0 1
+def runOracle (threads : Nat := 1) (shard : String := "tree") : IO Unit := do
+  let (sTpc3, _, tTpc3) ← runTpc 3 0 1 threads shard
   if sTpc3 != 288 || tTpc3 != "SAFE" then
     throw <| IO.userError s!"ORACLE FAIL: tpc3 expected SAFE 288, got {tTpc3} {sTpc3}"
-  let (sTpc5, _, tTpc5) ← runTpc 5 0 1
+  let (sTpc5, _, tTpc5) ← runTpc 5 0 1 threads shard
   if sTpc5 != 8832 || tTpc5 != "SAFE" then
     throw <| IO.userError s!"ORACLE FAIL: tpc5 expected SAFE 8832, got {tTpc5} {sTpc5}"
-  let (sDin5, _, tDin5) ← runDining 5 0 1
+  let (sDin5, _, tDin5) ← runDining 5 0 1 threads shard
   if sDin5 != 67 || tDin5 != "SAFE" then
     throw <| IO.userError s!"ORACLE FAIL: dining5 expected SAFE 67, got {tDin5} {sDin5}"
-  let (sGer22, _, tGer22) ← runGerman 2 2 0 1
+  let (sGer22, _, tGer22) ← runGerman 2 2 0 1 threads shard
   if sGer22 != 23106 || tGer22 != "SAFE" then
     throw <| IO.userError s!"ORACLE FAIL: german22 expected SAFE 23106, got {tGer22} {sGer22}"
-  let (sAws, okAws, tAws) ← runAwsBuggy
+  let (sAws, okAws, tAws) ← runAwsBuggy threads shard
   if okAws || sAws == 0 then
     throw <| IO.userError s!"ORACLE FAIL: aws_buggy expected violation with trace, got {tAws}"
-  IO.println s!"ORACLE PASS (tpc3={sTpc3}, tpc5={sTpc5}, dining5={sDin5}, german22={sGer22}, aws_buggy={tAws})"
+  IO.println s!"ORACLE PASS (threads={threads}, shard={shard}, tpc3={sTpc3}, tpc5={sTpc5}, dining5={sDin5}, german22={sGer22}, aws_buggy={tAws})"
 
-def parseArgs (args : List String) : String × Nat × Nat :=
-  let rec go (model : String) (maxStates : Nat) (runs : Nat) : List String → String × Nat × Nat
-    | [] => (model, maxStates, runs)
-    | "--oracle" :: rest => go "oracle" maxStates runs rest
-    | "--model" :: m :: rest => go m maxStates runs rest
-    | "--max-states" :: n :: rest => go model (n.toNat?.getD maxStates) runs rest
-    | "--runs" :: r :: rest => go model maxStates (max 1 (r.toNat?.getD runs)) rest
-    | _ :: rest => go model maxStates runs rest
-  go "all-train" 0 3 args
+def parseArgs (args : List String) : String × Nat × Nat × Nat × String :=
+  let rec go (model : String) (maxStates : Nat) (runs : Nat) (threads : Nat) (shard : String) : List String → String × Nat × Nat × Nat × String
+    | [] => (model, maxStates, runs, threads, shard)
+    | "--oracle" :: rest => go "oracle" maxStates runs threads shard rest
+    | "--model" :: m :: rest => go m maxStates runs threads shard rest
+    | "--max-states" :: n :: rest => go model (n.toNat?.getD maxStates) runs threads shard rest
+    | "--runs" :: r :: rest => go model maxStates (max 1 (r.toNat?.getD runs)) threads shard rest
+    | "--threads" :: t :: rest => go model maxStates runs (max 1 (t.toNat?.getD threads)) shard rest
+    | "--shard" :: s :: rest => go model maxStates runs threads s rest
+    | _ :: rest => go model maxStates runs threads shard rest
+  go "all-train" 0 3 1 "tree" args
 
 end Benchmarks.PerfBench
 
 open Benchmarks.PerfBench in
 def main (args : List String) : IO Unit := do
-  let (model, maxStates, runs) := parseArgs args
+  let (model, maxStates, runs, threads, shard) := parseArgs args
   match model with
-  | "oracle" => runOracle
+  | "oracle" => runOracle threads shard
   | "tpc7" =>
-    let (st, ms, tag) ← runTpc 7 maxStates runs
-    printMetric "tpc7" st ms tag
+    let (st, ms, tag) ← runTpc 7 maxStates runs threads shard
+    printMetric "tpc7" st ms tag threads shard
   | "tpc8" =>
-    let (st, ms, tag) ← runTpc 8 maxStates runs
-    printMetric "tpc8" st ms tag
+    let (st, ms, tag) ← runTpc 8 maxStates runs threads shard
+    printMetric "tpc8" st ms tag threads shard
   | "german33" =>
-    let (st, ms, tag) ← runGerman 3 3 maxStates runs
-    printMetric "german33" st ms tag
+    let (st, ms, tag) ← runGerman 3 3 maxStates runs threads shard
+    printMetric "german33" st ms tag threads shard
   | "dining8" =>
-    let (st, ms, tag) ← runDining 8 maxStates runs
-    printMetric "dining8" st ms tag
+    let (st, ms, tag) ← runDining 8 maxStates runs threads shard
+    printMetric "dining8" st ms tag threads shard
   | "dining12" =>
-    let (st, ms, tag) ← runDining 12 maxStates runs
-    printMetric "dining12" st ms tag
+    let (st, ms, tag) ← runDining 12 maxStates runs threads shard
+    printMetric "dining12" st ms tag threads shard
   | "dining14" =>
-    let (st, ms, tag) ← runDining 14 maxStates runs
-    printMetric "dining14" st ms tag
+    let (st, ms, tag) ← runDining 14 maxStates runs threads shard
+    printMetric "dining14" st ms tag threads shard
   | "paxos2" =>
-    let (st, ms, tag) ← runPaxos 2 maxStates runs
-    printMetric "paxos2" st ms tag
+    let (st, ms, tag) ← runPaxos 2 maxStates runs threads shard
+    printMetric "paxos2" st ms tag threads shard
   | "paxos3" =>
-    let (st, ms, tag) ← runPaxos 3 maxStates runs
-    printMetric "paxos3" st ms tag
+    let (st, ms, tag) ← runPaxos 3 maxStates runs threads shard
+    printMetric "paxos3" st ms tag threads shard
   | "all-train" =>
-    let (s1, m1, t1) ← runTpc 8 (if maxStates > 0 then maxStates else 100000) runs
-    printMetric "tpc8" s1 m1 t1
-    let (s2, m2, t2) ← runGerman 3 3 (if maxStates > 0 then maxStates else 100000) runs
-    printMetric "german33" s2 m2 t2
-    let (s3, m3, t3) ← runDining 12 (if maxStates > 0 then maxStates else 20000) runs
-    printMetric "dining12" s3 m3 t3
-    let (s4, m4, t4) ← runPaxos 2 (if maxStates > 0 then maxStates else 100000) runs
-    printMetric "paxos2" s4 m4 t4
+    let (s1, m1, t1) ← runTpc 8 (if maxStates > 0 then maxStates else 100000) runs threads shard
+    printMetric "tpc8" s1 m1 t1 threads shard
+    let (s2, m2, t2) ← runGerman 3 3 (if maxStates > 0 then maxStates else 100000) runs threads shard
+    printMetric "german33" s2 m2 t2 threads shard
+    let (s3, m3, t3) ← runDining 12 (if maxStates > 0 then maxStates else 20000) runs threads shard
+    printMetric "dining12" s3 m3 t3 threads shard
+    let (s4, m4, t4) ← runPaxos 2 (if maxStates > 0 then maxStates else 100000) runs threads shard
+    printMetric "paxos2" s4 m4 t4 threads shard
   | other =>
     throw <| IO.userError s!"Unknown model: {other}"
