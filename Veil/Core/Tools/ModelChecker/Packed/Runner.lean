@@ -138,7 +138,12 @@ def packedResultToNoViolation {ρ σ κ : Type} (res : PackedResult) :
     | _ => acc
   let onProgress (lvl states queue : Nat) : IO Unit :=
     Concrete.updateModelCheckProgress progressInstanceId lvl states states queue
-  let res ← runPackedKIO ctx maxStates parallelCfg shouldStop onProgress
+  -- Single-threaded (`sequential := true`, `parallelCfg := none`) executes the kernel-proved
+  -- pure `runPackedKSeq` directly (zero IO-loop gap to `runPackedKSeq_sound`); parallel mode
+  -- preserves `runPackedKIO` / `runPackedKPar` (`thresholdToParallel`, live cancel & progress).
+  let res ← match parallelCfg with
+    | none => pure (runPackedKSeq ctx maxStates (initPow2 := 10))
+    | some _ => runPackedKIO ctx maxStates parallelCfg shouldStop onProgress
   if res.cancelled then
     return ← finish .cancelled
   if res.safe then

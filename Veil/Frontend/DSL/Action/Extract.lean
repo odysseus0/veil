@@ -560,6 +560,8 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
     let k := args[7]!
     let rd := args[8]!
     let st := args[9]!
+    let p0 ← mkAppOptM `Veil.Extract.foldMultiExec_getThen
+      #[none, none, none, none, some τ, none, none, some instSub, some k, some rd, some st, some l, some acc, some onS, some onF]
     let getVal ← mkAppOptM ``getFrom #[τ, σ, instSub, st]
     let xName := match k with | .lam n _ _ _ => n | _ => `x
     return ← withLetDecl xName τ getVal fun xFV => do
@@ -567,7 +569,7 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
       let (res, prf) ← pushFoldMultiExec κ κᵣ σ α β rs' l acc onS onF
       let res' ← mkLetFVars #[xFV] res (usedLetOnly := false) (generalizeNondepLet := false)
       let prf' ← mkLetFVars #[xFV] prf (usedLetOnly := false) (generalizeNondepLet := false)
-      return (res', prf')
+      return (res', ← mkEqTrans p0 prf')
   -- 3. `VeilMultiExecM.readThen k rd st` -> `let x := readFrom rd; foldMultiExec (k x rd st) ...`
   if rs.isAppOfArity `Veil.Extract.VeilMultiExecM.readThen 10 then
     let args := rs.getAppArgs
@@ -577,6 +579,8 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
     let k := args[7]!
     let rd := args[8]!
     let st := args[9]!
+    let p0 ← mkAppOptM `Veil.Extract.foldMultiExec_readThen
+      #[none, none, some ρ, none, some ρ', none, none, some instSub, some k, some rd, some st, some l, some acc, some onS, some onF]
     let readVal ← mkAppOptM ``readFrom #[ρ', ρ, instSub, rd]
     let xName := match k with | .lam n _ _ _ => n | _ => `x
     return ← withLetDecl xName ρ' readVal fun xFV => do
@@ -584,7 +588,7 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
       let (res, prf) ← pushFoldMultiExec κ κᵣ σ α β rs' l acc onS onF
       let res' ← mkLetFVars #[xFV] res (usedLetOnly := false) (generalizeNondepLet := false)
       let prf' ← mkLetFVars #[xFV] prf (usedLetOnly := false) (generalizeNondepLet := false)
-      return (res', prf')
+      return (res', ← mkEqTrans p0 prf')
   -- 4. `VeilMultiExecM.modifyGetThen f k rd st` when `f = fun s => (a, s')`
   if rs.isAppOfArity `Veil.Extract.VeilMultiExecM.modifyGetThen 12 then
     let args := rs.getAppArgs
@@ -596,6 +600,8 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
     let st := args[11]!
     if let .lam sName _ fBody _ := f then
       if fBody.isAppOfArity ``Prod.mk 4 then
+        let p0 ← mkAppOptM `Veil.Extract.foldMultiExec_modifyGetThen
+          #[none, none, none, none, some τ, none, none, none, some instSub, some f, some k, some rd, some st, some l, some acc, some onS, some onF]
         let getVal ← mkAppOptM ``getFrom #[τ, σ, instSub, st]
         return ← withLetDecl sName τ getVal fun sFV => do
           let prodExpr := fBody.instantiate1 sFV
@@ -608,7 +614,7 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
             let (res, prf) ← pushFoldMultiExec κ κᵣ σ α β rs' l acc onS onF
             let res' ← mkLetFVars #[sFV, st'FV] res (usedLetOnly := false) (generalizeNondepLet := false)
             let prf' ← mkLetFVars #[sFV, st'FV] prf (usedLetOnly := false) (generalizeNondepLet := false)
-            return (res', prf')
+            return (res', ← mkEqTrans p0 prf')
   -- 5. `MonadFlatMap'.opMap xs f rd st` -> `xs.foldl (fun acc x => foldMultiExec (f x rd st) ...) acc`
   if rs.isAppOfArity ``MonadFlatMap'.opMap 8 then
     let args := rs.getAppArgs
@@ -696,13 +702,17 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
     -- 6e. `(pure x) >>= k` -> `k x rd st`
     if mx.isAppOfArity ``Pure.pure 4 then
       let x := mx.getAppArgs[3]!
+      let p0 ← mkAppM `Veil.Extract.foldMultiExec_pure_bind #[x, k, rd, st, l, acc, onS, onF]
       let nextRs := mkApp2 (k.beta #[x]) rd st
-      return ← pushFoldMultiExec κ κᵣ σ α β nextRs l acc onS onF
+      let (res, p1) ← pushFoldMultiExec κ κᵣ σ α β nextRs l acc onS onF
+      return (res, ← mkEqTrans p0 p1)
     -- 6f. `(liftM TsilT.empty) >>= k` -> `acc`
     if mx.isAppOf ``liftM then
       let mArgs := mx.getAppArgs
       if mArgs.size > 0 && mArgs.back!.isAppOf `Veil.Extract.TsilT.empty then
-        return (acc, ← mkEqRefl acc)
+        let p0 ← mkAppOptM `Veil.Extract.foldMultiExec_empty_bind
+          #[some κ, some κᵣ, none, some σ, some args[2]!, some α, some β, some k, some rd, some st, some l, some acc, some onS, some onF]
+        return (acc, p0)
     -- 6g. `(opMap xs f) >>= k` -> `xs.foldl (fun acc x => foldMultiExec ((f x >>= k) rd st) ...) acc`
     if mx.isAppOfArity ``MonadFlatMap'.opMap 6 then
       let opArgs := mx.getAppArgs
@@ -744,6 +754,8 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
       let τ := gArgs[4]!
       let instSub := gArgs[6]!
       let k1 := gArgs[7]!
+      let p0 ← mkAppOptM `Veil.Extract.foldMultiExec_getThen_bind
+        #[none, none, none, none, some τ, none, none, none, some instSub, some k1, some k, some rd, some st, some l, some acc, some onS, some onF]
       let getVal ← mkAppOptM ``getFrom #[τ, σ, instSub, st]
       let xName := match k1 with | .lam n _ _ _ => n | _ => `x
       return ← withLetDecl xName τ getVal fun xFV => do
@@ -751,7 +763,7 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
         let (res, prf) ← pushFoldMultiExec κ κᵣ σ α β rs' l acc onS onF
         let res' ← mkLetFVars #[xFV] res (usedLetOnly := false) (generalizeNondepLet := false)
         let prf' ← mkLetFVars #[xFV] prf (usedLetOnly := false) (generalizeNondepLet := false)
-        return (res', prf')
+        return (res', ← mkEqTrans p0 prf')
     -- 6j. `readThen k1 >>= k2` -> `let x := readFrom rd; (k1 x >>= k2) rd st`
     if mx.isAppOfArity `Veil.Extract.VeilMultiExecM.readThen 8 then
       let rArgs := mx.getAppArgs
@@ -759,6 +771,8 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
       let ρ' := rArgs[4]!
       let instSub := rArgs[6]!
       let k1 := rArgs[7]!
+      let p0 ← mkAppOptM `Veil.Extract.foldMultiExec_readThen_bind
+        #[none, none, some ρ, none, some ρ', none, none, none, some instSub, some k1, some k, some rd, some st, some l, some acc, some onS, some onF]
       let readVal ← mkAppOptM ``readFrom #[ρ', ρ, instSub, rd]
       let xName := match k1 with | .lam n _ _ _ => n | _ => `x
       return ← withLetDecl xName ρ' readVal fun xFV => do
@@ -766,7 +780,7 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
         let (res, prf) ← pushFoldMultiExec κ κᵣ σ α β rs' l acc onS onF
         let res' ← mkLetFVars #[xFV] res (usedLetOnly := false) (generalizeNondepLet := false)
         let prf' ← mkLetFVars #[xFV] prf (usedLetOnly := false) (generalizeNondepLet := false)
-        return (res', prf')
+        return (res', ← mkEqTrans p0 prf')
     -- 6k. `modifyGetThen f k1 >>= k2` when `f = fun s => (a, s')`
     if mx.isAppOfArity `Veil.Extract.VeilMultiExecM.modifyGetThen 10 then
       let mArgs := mx.getAppArgs
@@ -776,6 +790,8 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
       let k1 := mArgs[9]!
       if let .lam sName _ fBody _ := f then
         if fBody.isAppOfArity ``Prod.mk 4 then
+          let p0 ← mkAppOptM `Veil.Extract.foldMultiExec_modifyGetThen_bind
+            #[none, none, none, none, some τ, none, none, none, none, some instSub, some f, some k1, some k, some rd, some st, some l, some acc, some onS, some onF]
           let getVal ← mkAppOptM ``getFrom #[τ, σ, instSub, st]
           return ← withLetDecl sName τ getVal fun sFV => do
             let prodExpr := fBody.instantiate1 sFV
@@ -788,7 +804,7 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
               let (res, prf) ← pushFoldMultiExec κ κᵣ σ α β rs' l acc onS onF
               let res' ← mkLetFVars #[sFV, st'FV] res (usedLetOnly := false) (generalizeNondepLet := false)
               let prf' ← mkLetFVars #[sFV, st'FV] prf (usedLetOnly := false) (generalizeNondepLet := false)
-              return (res', prf')
+              return (res', ← mkEqTrans p0 prf')
     -- 6l. `MonadFlatMapGo.go (modifyGet f) >>= k2` when `f = fun s => (a, s')`
     if mx.isAppOfArity ``MonadFlatMapGo.go 5 then
       let inner := mx.getAppArgs[4]!.headBeta
@@ -1617,6 +1633,74 @@ theorem foldMultiExec_opMap {κ κᵣ ρ σ τ α β : Type}
     foldMultiExec (MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κᵣ Int ρ σ) xs f rd st) l acc onS onF =
       xs.foldl (fun acc x => foldMultiExec (f x rd st) l acc onS onF) acc :=
   foldMultiExec_flatMap xs (fun x => f x rd st) l acc onS onF
+
+theorem foldMultiExec_pure_bind {κ κᵣ ρ σ γ α β : Type}
+    (x : γ) (k : γ → Veil.VeilMultiExecM κᵣ Int ρ σ Unit)
+    (rd : ρ) (st : σ) (l : κ) (acc : FoldAcc α β)
+    (onS : Nat → α → κ → σ → α) (onF : β → Veil.FailedTransition κ Int σ → β) :
+    foldMultiExec (((pure x : Veil.VeilMultiExecM κᵣ Int ρ σ γ) >>= k) rd st) l acc onS onF =
+      foldMultiExec (k x rd st) l acc onS onF :=
+  rfl
+
+theorem foldMultiExec_empty_bind {κ κᵣ ρ σ γ α β : Type}
+    (k : γ → Veil.VeilMultiExecM κᵣ Int ρ σ Unit)
+    (rd : ρ) (st : σ) (l : κ) (acc : FoldAcc α β)
+    (onS : Nat → α → κ → σ → α) (onF : β → Veil.FailedTransition κ Int σ → β) :
+    foldMultiExec (((liftM (TsilT.empty : TsilT (PeDivM (List κᵣ)) γ) : Veil.VeilMultiExecM κᵣ Int ρ σ γ) >>= k) rd st)
+      l acc onS onF = acc :=
+  rfl
+
+theorem foldMultiExec_getThen {κ κᵣ ρ σ τ α β : Type} [IsSubStateOf τ σ]
+    (k : τ → Veil.VeilMultiExecM κᵣ Int ρ σ Unit)
+    (rd : ρ) (st : σ) (l : κ) (acc : FoldAcc α β)
+    (onS : Nat → α → κ → σ → α) (onF : β → Veil.FailedTransition κ Int σ → β) :
+    foldMultiExec (VeilMultiExecM.getThen k rd st) l acc onS onF =
+      foldMultiExec (k (getFrom st) rd st) l acc onS onF :=
+  rfl
+
+theorem foldMultiExec_readThen {κ κᵣ ρ σ ρ' α β : Type} [IsSubReaderOf ρ' ρ]
+    (k : ρ' → Veil.VeilMultiExecM κᵣ Int ρ σ Unit)
+    (rd : ρ) (st : σ) (l : κ) (acc : FoldAcc α β)
+    (onS : Nat → α → κ → σ → α) (onF : β → Veil.FailedTransition κ Int σ → β) :
+    foldMultiExec (VeilMultiExecM.readThen k rd st) l acc onS onF =
+      foldMultiExec (k (readFrom rd) rd st) l acc onS onF :=
+  rfl
+
+theorem foldMultiExec_modifyGetThen {κ κᵣ ρ σ τ γ α β : Type} [IsSubStateOf τ σ]
+    (f : τ → γ × τ) (k : γ → Veil.VeilMultiExecM κᵣ Int ρ σ Unit)
+    (rd : ρ) (st : σ) (l : κ) (acc : FoldAcc α β)
+    (onS : Nat → α → κ → σ → α) (onF : β → Veil.FailedTransition κ Int σ → β) :
+    foldMultiExec (VeilMultiExecM.modifyGetThen f k rd st) l acc onS onF =
+      foldMultiExec (match f (getFrom st) with | (a, x') => k a rd (setIn x' st)) l acc onS onF :=
+  rfl
+
+theorem foldMultiExec_getThen_bind {κ κᵣ ρ σ τ γ α β : Type} [IsSubStateOf τ σ]
+    (k1 : τ → Veil.VeilMultiExecM κᵣ Int ρ σ γ)
+    (k2 : γ → Veil.VeilMultiExecM κᵣ Int ρ σ Unit)
+    (rd : ρ) (st : σ) (l : κ) (acc : FoldAcc α β)
+    (onS : Nat → α → κ → σ → α) (onF : β → Veil.FailedTransition κ Int σ → β) :
+    foldMultiExec ((VeilMultiExecM.getThen k1 >>= k2) rd st) l acc onS onF =
+      foldMultiExec ((k1 (getFrom st) >>= k2) rd st) l acc onS onF :=
+  rfl
+
+theorem foldMultiExec_readThen_bind {κ κᵣ ρ σ ρ' γ α β : Type} [IsSubReaderOf ρ' ρ]
+    (k1 : ρ' → Veil.VeilMultiExecM κᵣ Int ρ σ γ)
+    (k2 : γ → Veil.VeilMultiExecM κᵣ Int ρ σ Unit)
+    (rd : ρ) (st : σ) (l : κ) (acc : FoldAcc α β)
+    (onS : Nat → α → κ → σ → α) (onF : β → Veil.FailedTransition κ Int σ → β) :
+    foldMultiExec ((VeilMultiExecM.readThen k1 >>= k2) rd st) l acc onS onF =
+      foldMultiExec ((k1 (readFrom rd) >>= k2) rd st) l acc onS onF :=
+  rfl
+
+theorem foldMultiExec_modifyGetThen_bind {κ κᵣ ρ σ τ δ γ α β : Type} [IsSubStateOf τ σ]
+    (f : τ → δ × τ)
+    (k1 : δ → Veil.VeilMultiExecM κᵣ Int ρ σ γ)
+    (k2 : γ → Veil.VeilMultiExecM κᵣ Int ρ σ Unit)
+    (rd : ρ) (st : σ) (l : κ) (acc : FoldAcc α β)
+    (onS : Nat → α → κ → σ → α) (onF : β → Veil.FailedTransition κ Int σ → β) :
+    foldMultiExec ((VeilMultiExecM.modifyGetThen f k1 >>= k2) rd st) l acc onS onF =
+      foldMultiExec (match f (getFrom st) with | (a, x') => (k1 a >>= k2) rd (setIn x' st)) l acc onS onF :=
+  rfl
 
 theorem foldMultiExec_bind_assoc {κ κᵣ ρ σ α₁ α₂ α β : Type}
     (m : Veil.VeilMultiExecM κᵣ Int ρ σ α₁)

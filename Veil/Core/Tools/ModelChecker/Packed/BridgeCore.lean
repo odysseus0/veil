@@ -9,6 +9,8 @@ public meta import Veil.Core.Tools.ModelChecker.Packed.Layout
 public meta import Veil.Core.Tools.ModelChecker.Packed.DeriveStateAccess
 public import Veil.Core.Tools.ModelChecker.Packed.Engine
 public import Veil.Core.Tools.ModelChecker.Packed.Runner
+public import Veil.Core.Tools.ModelChecker.Packed.Simulation
+public meta import Veil.Core.Tools.ModelChecker.Packed.ProveRefinement
 
 /-!
 # Automatic Zero-Rewrite Bridge from Unmodified Veil Modules to Universal `PackedK` (`K ≥ 1`)
@@ -455,8 +457,12 @@ def packModelCore
   -- `PackedK` via `StateAccess`, extract via Loom, and stream-fold via `streamFoldMultiExec`.
   let nBefore2 := (← get).messages.toList.length
   let (theoryTy, actLabelTy,
-       initPackedVal, initPackedTy, nextFoldPackedVal, nextFoldPackedTy,
-       checkInvVal, checkInvTy, checkTermPair?) ← liftTermElabM <|
+       initPackedVal, initPackedValSA, initPackedTy,
+       nextExtractedVal, nextExtractedTy, armExtractedSAs,
+       nextFoldPackedVal, nextFoldPackedTy, nextFoldEqLam,
+       indName, indInfo, indParamArgs,
+       checkInvVal, checkInvValSA, checkInvTy, checkTermPair?,
+       invExpr, availInsts) ← liftTermElabM <|
     Term.withoutErrToSorry <|
     withOptions (fun opts =>
       if Meta.synthInstance.maxSize.get opts < 4096 then Meta.synthInstance.maxSize.set opts 4096 else opts) do
@@ -505,7 +511,7 @@ def packModelCore
       let availInsts := initExprNoLet.getAppArgs ++ nextFoldExprNoLet.getAppArgs
 
       -- Compile `initializer.ext` directly onto `PackedK` (fallback to retargeting `initExpr` if non-standard)
-      let initPackedVal ← withAvailableSortInsts ctx availInsts 0 do
+      let initPackedValSA ← withAvailableSortInsts ctx availInsts 0 do
         let initHead? := initExprNoLet.getAppFn.constName?
         if let some initHead := initHead? then
           if initHead.isStr && initHead.getString! == "extracted" then
@@ -513,7 +519,7 @@ def packModelCore
             if (← getEnv).contains extName then
               return ← compileExtActionToPacked ctx theoryTy extName initSortExprs availInsts #[]
         zetaReduce (← retargetExpr ctx (← zetaReduce initExpr))
-      let initPackedTy ← inferType initPackedVal
+      let initPackedTy ← inferType initPackedValSA
 
       -- Unfold `NextAct.fold` one step (even under abstracted `{α β}` lambdas) to inspect
       -- `Label.casesOn l arm_0 ... arm_m`, then compile each arm's `<act>.ext` directly onto
@@ -524,7 +530,7 @@ def packModelCore
             | some e => zetaReduce e.headBeta
             | none => zetaReduce innerBody
           mkLambdaFVars outerXs innerUnfolded
-      let (actLabelTy, nextFoldPackedVal) ←
+      let (actLabelTy, nextFoldPackedVal, nextExtractedVal, armExtractedSAs, nextFoldEqLam, indName, indInfo, indParamArgs) ←
         lambdaTelescope nextFoldUnfolded fun xs body => do
           -- Expected binders: `{α β} (l : @& Label) (rd : @& Theory) (st : @& State) (acc : FoldAcc α β) onS onF`
           let body := body.consumeMData
@@ -552,12 +558,16 @@ def packModelCore
             let indName := casesName.getPrefix
             let some (.inductInfo indInfo) := (← getEnv).find? indName
               | throwError "{indName} is not an inductive type"
+            let indParamArgs := casesArgs[:indInfo.numParams].toArray
             let firstMinor := indInfo.numParams + indInfo.numIndices + 2 -- motive + major
             let mut newCasesArgs := casesArgs
+            let mut armExtractedSAs : Array Expr := #[]
+            let mut armEqPrfs : Array Expr := #[]
+            let mut armIdx : Nat := 0
             -- Update motive from `fun _ => FoldAcc α β` (unchanged, independent of `State`)
             for mIdx in [firstMinor : casesArgs.size] do
               let minor := casesArgs[mIdx]!
-              let newMinor ← lambdaTelescope minor fun paramFVars armBody => do
+              let (newMinor, armExtLam, armEqLam) ← lambdaTelescope minor fun paramFVars armBody => do
                 let armBody := armBody.consumeMData
                 let armHead? := armBody.getAppFn.constName?
                 let some armHead := armHead?
@@ -575,30 +585,68 @@ def packModelCore
                   throwError "model contains assertions in {extName}; falling back to generic engine"
                 let foldCall ← mkAppM ``Veil.Extract.foldMultiExec
                   #[mkApp2 actExtracted rdFVar stPackedFVar, lFVar, accFVar, onSPackedFVar, onFPackedFVar]
-                let (streamed, _) ← Veil.Extract.streamFoldMultiExec foldCall
-                mkLambdaFVars paramFVars streamed
+                let (streamed, streamPrf) ← Veil.Extract.streamFoldMultiExec foldCall
+                let ctorName := indInfo.ctors[armIdx]!
+                let ctorApp := mkAppN (mkConst ctorName) (indParamArgs ++ paramFVars)
+                let symPrf := (← mkEqSymm streamPrf).replaceFVar lFVar ctorApp
+                pure (← mkLambdaFVars paramFVars streamed,
+                      ← mkLambdaFVars paramFVars actExtracted,
+                      ← mkLambdaFVars paramFVars symPrf)
               newCasesArgs := newCasesArgs.set! mIdx newMinor
+              armExtractedSAs := armExtractedSAs.push armExtLam
+              armEqPrfs := armEqPrfs.push armEqLam
+              armIdx := armIdx + 1
             let newBody := mkAppN casesFn newCasesArgs
             let newLam ← mkLambdaFVars
               #[αFVar, βFVar, lFVar, rdFVar, stPackedFVar, accFVar, onSPackedFVar, onFPackedFVar] newBody
-            pure (actLabelTy, makeTypeLambdasImplicit newLam)
+            -- Build `nextExtractedPacked : ActLabel → VeilMultiExecM Veil.Choice Int Theory PackedK Unit`
+            let execTy := mkAppN (mkConst ``Veil.VeilMultiExecM [Level.zero, Level.zero])
+              #[mkConst ``Veil.Choice, mkConst ``Int, theoryTy, ctx.packedTy, mkConst ``Unit]
+            let nextExtVal ← withLocalDeclD `l actLabelTy fun lExt => do
+              let extMotive ← mkLambdaFVars #[lExt] execTy
+              let extCases := mkAppN (mkConst casesName [Level.one]) (indParamArgs ++ #[extMotive, lExt] ++ armExtractedSAs)
+              mkLambdaFVars #[lExt] extCases
+            -- Build `nextFoldEqLam : ∀ {α β} l rd st acc onS onF, nextFold l rd st acc onS onF = foldMultiExec (nextExt l rd st) l acc onS onF`
+            let eqMotive ← withLocalDeclD `lM actLabelTy fun lM => do
+              let lhs := mkAppN casesFn (newCasesArgs.map (·.replaceFVar lFVar lM))
+              let extL := nextExtVal.beta #[lM]
+              let rhs ← mkAppM ``Veil.Extract.foldMultiExec
+                #[mkApp2 extL rdFVar stPackedFVar, lM, accFVar, onSPackedFVar, onFPackedFVar]
+              mkLambdaFVars #[lM] (← mkEq lhs rhs)
+            let eqBody := mkAppN (mkConst casesName [Level.zero]) (indParamArgs ++ #[eqMotive, lFVar] ++ armEqPrfs)
+            let eqLam ← mkLambdaFVars
+              #[αFVar, βFVar, lFVar, rdFVar, stPackedFVar, accFVar, onSPackedFVar, onFPackedFVar] eqBody
+            pure (actLabelTy, makeTypeLambdasImplicit newLam, nextExtVal, armExtractedSAs,
+                  makeTypeLambdasImplicit eqLam, indName, indInfo, indParamArgs)
 
       let nextFoldPackedTy ← inferType nextFoldPackedVal
+      let nextExtractedTy ← inferType nextExtractedVal
 
-      if rejectAssertions && (exprHasAssertion initPackedVal || exprHasAssertion nextFoldPackedVal) then
+      if rejectAssertions && (exprHasAssertion initPackedValSA || exprHasAssertion nextFoldPackedVal) then
         throwError "model contains assertions; falling back to generic engine"
 
-      let (checkInvVal, checkInvTy) ← compilePackedPredExpr ctx theoryTy invExpr
+      let (checkInvValSA, checkInvTy) ← compilePackedPredExpr ctx theoryTy invExpr
       let checkTermPair? ← termExpr?.mapM (compilePackedPredExpr ctx theoryTy)
       -- Unfold `StateAccess.{getField,setField}` + `saFullName` on known field constructors so LCNF
       -- sees concrete `packedGet`/`packedSet` calls instead of dependent `lcAny` matches.
-      let initPackedVal ← unfoldPackedSA saFullName initPackedVal
-      let nextFoldPackedVal ← unfoldPackedSA saFullName nextFoldPackedVal
-      let checkInvVal ← unfoldPackedSA saFullName checkInvVal
+      let substLs (e : Expr) : Expr := e.replaceFVar lsFVar logSwitchFalse
+      let initPackedVal := substLs (← unfoldPackedSA saFullName initPackedValSA)
+      let initPackedValSA := substLs initPackedValSA
+      let nextExtractedVal := substLs nextExtractedVal
+      let armExtractedSAs := armExtractedSAs.map substLs
+      let nextFoldPackedVal := substLs (← unfoldPackedSA saFullName nextFoldPackedVal)
+      let nextFoldEqLam := substLs nextFoldEqLam
+      let checkInvVal := substLs (← unfoldPackedSA saFullName checkInvValSA)
+      let checkInvValSA := substLs checkInvValSA
       let checkTermPair? ← checkTermPair?.mapM fun (v, t) => do
-        pure (← unfoldPackedSA saFullName v, t)
-      pure (theoryTy, actLabelTy, initPackedVal, initPackedTy, nextFoldPackedVal, nextFoldPackedTy,
-            checkInvVal, checkInvTy, checkTermPair?)
+        pure (substLs (← unfoldPackedSA saFullName v), t)
+      pure (theoryTy, actLabelTy,
+            initPackedVal, initPackedValSA, initPackedTy,
+            nextExtractedVal, nextExtractedTy, armExtractedSAs,
+            nextFoldPackedVal, nextFoldPackedTy, nextFoldEqLam,
+            indName, indInfo, indParamArgs,
+            checkInvVal, checkInvValSA, checkInvTy, checkTermPair?,
+            invExpr, availInsts.map substLs)
   if ((← get).messages.toList.drop nBefore2).any (·.severity == .error) then
     throwError "elaboration error while retargeting packed actions"
 
@@ -607,11 +655,13 @@ def packModelCore
   let mkDeclName (rel : Name) : CommandElabM Name := do
     let env ← getEnv
     return if isPrivate then mkPrivateName env (currNs ++ rel) else currNs ++ rel
-  let addDef (rel : Name) (ty val : Expr) (inlineAttr : Bool) : CommandElabM Unit := do
+  let withWideRecDepth {α : Type} (m : TermElabM α) : TermElabM α :=
+    withTheReader Core.Context (fun c => { c with maxRecDepth := max c.maxRecDepth 8192 }) m
+  let addDef (rel : Name) (ty val : Expr) (inlineAttr : Bool) (compile : Bool := true) : CommandElabM Name := do
     let name ← mkDeclName rel
     let isPublic := (← getScope).isPublic
     let nBefore := (← get).messages.toList.length
-    liftTermElabM do
+    liftTermElabM <| withWideRecDepth do
       let val ← instantiateMVars val
       let ty ← instantiateMVars ty
       if val.hasFVar then throwError "free vars in {name}"
@@ -619,29 +669,91 @@ def packModelCore
       Meta.check val
       let decl := Declaration.defnDecl { name, levelParams := [], «type» := ty, value := val, hints := .abbrev, «safety» := .safe }
       addDecl decl (forceExpose := isPublic)
-      compileDecl decl
-      if inlineAttr then
-        match Compiler.setInlineAttribute (← getEnv) name .inline with
-        | .ok env => setEnv env
-        | .error msg => throwError "{msg}"
-    let newMsgs := (← get).messages.toList.drop nBefore
-    let mut errs : List String := []
-    for m in newMsgs do
-      if m.severity == .error then errs := errs ++ [← m.data.toString]
-    if !errs.isEmpty then
-      throwError "failed to compile {name}:\n{"\n".intercalate errs}"
-    if Lean.isNoncomputable (← getEnv) name then
-      throwError "packed definition {name} is noncomputable; falling back to generic engine"
+      if compile then
+        compileDecl decl
+        if inlineAttr then
+          match Compiler.setInlineAttribute (← getEnv) name .inline with
+          | .ok env => setEnv env
+          | .error msg => throwError "{msg}"
+    if compile then
+      let newMsgs := (← get).messages.toList.drop nBefore
+      let mut errs : List String := []
+      for m in newMsgs do
+        if m.severity == .error then errs := errs ++ [← m.data.toString]
+      if !errs.isEmpty then
+        throwError "failed to compile {name}:\n{"\n".intercalate errs}"
+      if Lean.isNoncomputable (← getEnv) name then
+        throwError "packed definition {name} is noncomputable; falling back to generic engine"
+    return name
+  let addThm (rel : Name) (ty val : Expr) (asInst : Bool := false) : CommandElabM Name := do
+    let name ← mkDeclName rel
+    let isPublic := (← getScope).isPublic
+    liftTermElabM <| withWideRecDepth do
+      let val ← instantiateMVars val
+      let ty ← instantiateMVars ty
+      if val.hasFVar then throwError "free vars in theorem {name}"
+      if val.hasSorry then throwError "sorry in theorem {name}"
+      Meta.check val
+      let decl := Declaration.thmDecl { name, levelParams := [], «type» := ty, value := val }
+      addDecl decl (forceExpose := isPublic)
+      if asInst then
+        addInstance name AttributeKind.global (eval_prio default)
+    return name
 
   let initRelName := baseName ++ `initPacked
+  let initSARelName := baseName ++ `initPackedSA
+  let nextExtractedRelName := baseName ++ `nextExtractedPacked
   let nextFoldRelName := baseName ++ `nextFoldPacked
   let checkInvRelName := baseName ++ `checkInvPacked
+  let checkInvSARelName := baseName ++ `checkInvPackedSA
   let checkTermRelName? := checkTermPair?.map fun _ => baseName ++ `checkTermPacked
-  addDef initRelName initPackedTy initPackedVal false
-  addDef nextFoldRelName nextFoldPackedTy nextFoldPackedVal true
-  addDef checkInvRelName checkInvTy checkInvVal true
+  let initFullName ← addDef initRelName initPackedTy initPackedVal false
+  let initSAFullName ← addDef initSARelName initPackedTy initPackedValSA false (compile := false)
+  let nextExtractedFullName ← addDef nextExtractedRelName nextExtractedTy nextExtractedVal false (compile := false)
+  let nextFoldFullName ← addDef nextFoldRelName nextFoldPackedTy nextFoldPackedVal true
+  let checkInvFullName ← addDef checkInvRelName checkInvTy checkInvVal true
+  let checkInvSAFullName ← addDef checkInvSARelName checkInvTy checkInvValSA false (compile := false)
   if let (some tRel, some (tVal, tTy)) := (checkTermRelName?, checkTermPair?) then
-    addDef tRel tTy tVal true
+    let _ ← addDef tRel tTy tVal true
+
+  -- Emit `initPacked_eq` and `checkInvPacked_eq` on free `st : PackedK` so proofs never unfold `encodePacked`.
+  let initEqFullName ← do
+    let (ty, val) ← liftTermElabM <| withWideRecDepth do
+      withLocalDeclD `rd theoryTy fun rd =>
+      withLocalDeclD `st (mkConst ``PackedK) fun st => do
+        let lhs := mkApp2 (mkConst initFullName) rd st
+        let rhs := mkApp2 (mkConst initSAFullName) rd st
+        pure (← mkForallFVars #[rd, st] (← mkEq lhs rhs), ← mkLambdaFVars #[rd, st] (← mkEqRefl rhs))
+    addThm (baseName ++ `initPacked_eq) ty val
+  let checkInvEqFullName ← do
+    let (ty, val) ← liftTermElabM <| withWideRecDepth do
+      withLocalDeclD `th theoryTy fun th =>
+      withLocalDeclD `st (mkConst ``PackedK) fun st => do
+        let lhs := mkApp2 (mkConst checkInvFullName) th st
+        let rhs := mkApp2 (mkConst checkInvSAFullName) th st
+        pure (← mkForallFVars #[th, st] (← mkEq lhs rhs), ← mkLambdaFVars #[th, st] (← mkEqRefl rhs))
+    addThm (baseName ++ `checkInvPacked_eq) ty val
+
+  -- Emit `nextFoldPacked_eq` directly from `streamFoldMultiExec`'s kernel proof.
+  let nextFoldEqFullName ← do
+    let eqTy ← liftTermElabM <| withWideRecDepth do
+      withLocalDecl `α .implicit (mkSort Level.one) fun α =>
+      withLocalDecl `β .implicit (mkSort Level.one) fun β =>
+      withLocalDeclD `l actLabelTy fun l =>
+      withLocalDeclD `rd theoryTy fun rd =>
+      withLocalDeclD `st (mkConst ``PackedK) fun st => do
+        let accTy := mkApp2 (mkConst ``Veil.Extract.FoldAcc) α β
+        let onSTy ← mkArrow (mkConst ``Nat) (← mkArrow α (← mkArrow actLabelTy (← mkArrow (mkConst ``PackedK) α)))
+        let failTy ← mkAppM ``Veil.FailedTransition #[actLabelTy, mkConst ``Int, mkConst ``PackedK]
+        let onFTy ← mkArrow β (← mkArrow failTy β)
+        withLocalDeclD `acc accTy fun acc =>
+        withLocalDeclD `onS onSTy fun onS =>
+        withLocalDeclD `onF onFTy fun onF => do
+          let lhs := mkAppN (mkConst nextFoldFullName) #[α, β, l, rd, st, acc, onS, onF]
+          let rhs ← mkAppM ``Veil.Extract.foldMultiExec
+            #[mkApp3 (mkConst nextExtractedFullName) l rd st, l, acc, onS, onF]
+          mkForallFVars #[α, β, l, rd, st, acc, onS, onF] (← mkEq lhs rhs)
+    addThm (baseName ++ `nextFoldPacked_eq) eqTy nextFoldEqLam
 
   -- Step 4: Emit `decodePacked`, `encodePacked`, `Ctx`, `findStepLabel`, `PackedKModel`, `reconstructTrace`.
   let kLit := Syntax.mkNumLit (toString layout.numWords)
@@ -714,6 +826,42 @@ def packModelCore
     def $(mkIdent (baseName ++ `reconstructTrace)):ident (ctx : $ctxId) (res : Veil.ModelChecker.Packed.PackedResult) :
         Option (Veil.ModelChecker.Trace $theoryTyStx $stateStx $actLabelTyStx) :=
       $(mkCIdent ``reconstructPackedKTrace) ctx.th ctx $(mkIdent decodeRelName) $(mkIdent findLabelRelName) res))
+
+  -- Step 5: Emit per-model kernel-checked `encodePacked` laws, `LawfulPackedKModel Ctx`,
+  -- `PackedKRefinement`, and `safety_of_packed` (strictly 3 axioms, zero `sorry`).
+  let pmInstFullName ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo (mkIdent (baseName ++ `instPackedModel))
+  let fieldNames := fieldArities.map (·.1.name)
+  let encLaws ← emitEncodeLaws baseName layout.numWords labelConstName stateConstName
+    labelTy domExpr codExpr stateTy saFullName encodeFullName fieldNames availInsts
+    (fun rel ty val => addThm rel ty val false)
+
+  let (lawfulTy, lawfulVal) ← liftTermElabM <| withWideRecDepth <|
+    withOptions (fun opts =>
+      if Meta.synthInstance.maxSize.get opts < 4096 then Meta.synthInstance.maxSize.set opts 4096 else opts) do
+      buildLawfulPackedKModelProof layout.numWords (mkConst ctxFullName) actLabelTy theoryTy
+        ctxFullName pmInstFullName saFullName encodeFullName encLaws.wordsSizeName
+        initFullName initSAFullName initEqFullName
+        nextExtractedFullName nextFoldFullName nextFoldEqFullName
+        initPackedValSA armExtractedSAs indName indInfo indParamArgs
+  let lawfulInstFullName ← addThm (baseName ++ `instLawfulPackedModel) lawfulTy lawfulVal (asInst := !quiet)
+
+  let refRes? ← liftTermElabM <| withWideRecDepth <|
+    withOptions (fun opts =>
+      if Meta.synthInstance.maxSize.get opts < 4096 then Meta.synthInstance.maxSize.set opts 4096 else opts) do
+      buildRefinementAndSafetyProofs stateConstName labelConstName
+        labelTy domExpr codExpr stateTy theoryTy actLabelTy (mkConst ctxFullName) invExpr
+        ctxFullName pmInstFullName saFullName encodeFullName
+        initFullName initSAFullName initEqFullName
+        nextExtractedFullName nextFoldFullName nextFoldEqFullName
+        checkInvFullName checkInvSAFullName checkInvEqFullName
+        encLaws initPackedValSA armExtractedSAs checkInvValSA
+        indName indInfo indParamArgs availInsts
+  if let some (refTy, refVal, sysLam, ctxLam) := refRes? then
+    let refFullName ← addDef (baseName ++ `refinement) refTy refVal false (compile := false)
+    let (safeTy, safeVal) ← liftTermElabM <| withWideRecDepth do
+      buildSafetyOfPackedProof theoryTy (mkConst ctxFullName) invExpr
+        pmInstFullName lawfulInstFullName refFullName sysLam ctxLam
+    let _ ← addThm (baseName ++ `safety_of_packed) safeTy safeVal false
 
   if !quiet then
     logInfo m!"[veil_pack_model] derived {baseName} : PackedKModel (K={layout.numWords}) ({layout.totalBits} bits, kernel-checked)"

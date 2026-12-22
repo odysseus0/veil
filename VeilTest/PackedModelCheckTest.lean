@@ -1129,7 +1129,7 @@ end AssertFallbackMC
 namespace VeilTest.PackedAxiomAudit
 
 open Veil Veil.ModelChecker.Packed
-open scoped Veil TwoPhaseCommit GermanCacheCoherence DiningPhilosophers AWSDnsRace BcastByz PaxosFirstOrderMC SCPExecMC
+open scoped Veil TwoPhaseCommit GermanCacheCoherence DiningPhilosophers AWSDnsRace BcastByz PaxosFirstOrderMC SCPExecMC NonZeroDefaultMC OptionFlatPackedMC
 
 abbrev RMSt := TwoPhaseCommit.RMStateType_IndT
 abbrev TMSt := TwoPhaseCommit.TMStateType_IndT
@@ -1481,7 +1481,61 @@ example : Veil.LawfulStateAccess
 /-- info: 'VeilTest.PackedAxiomAudit.AuditSCP4Wide.instStateAccess.lawful' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms AuditSCP4Wide.instStateAccess.lawful
+
+-- Kernel-checked `LawfulPackedKModel` + `PackedKRefinement` + `safety_of_packed` on wide K=7 `AuditSCP4Wide`
+example : LawfulPackedKModel AuditSCP4Wide.Ctx := inferInstance
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditSCP4Wide.instLawfulPackedModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditSCP4Wide.instLawfulPackedModel
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditSCP4Wide.refinement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditSCP4Wide.refinement
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditSCP4Wide.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditSCP4Wide.safety_of_packed
 end AuditSCP4
+
+-- Non-zero default & `Option FlatPkt` per-model audits
+/--
+info: [veil_pack] derived AuditNonZeroDefault.instStateAccess : StateAccess ... PackedK (K=1) (3 bits)
+---
+info: [veil_pack_model] derived AuditNonZeroDefault : PackedKModel (K=1) (3 bits, kernel-checked)
+-/
+#guard_msgs in
+#veil_pack_model AuditNonZeroDefault
+  (label := NonZeroDefaultMC.State.Label)
+  (dom := NonZeroDefaultMC.State.Label.toDomain)
+  (cod := NonZeroDefaultMC.State.Label.toCodomain)
+  (state := NonZeroDefaultMC.State NonZeroDefaultMC.FieldConcreteType)
+  (init := NonZeroDefaultMC.initializer.ext.extracted
+             NonZeroDefaultMC.Theory
+             (NonZeroDefaultMC.State NonZeroDefaultMC.FieldConcreteType))
+  (nextFold := NonZeroDefaultMC.NextAct.fold
+                 NonZeroDefaultMC.Theory
+                 (NonZeroDefaultMC.State NonZeroDefaultMC.FieldConcreteType))
+  (inv := fun th st => NonZeroDefaultMC.never_fired th st)
+
+/--
+info: [veil_pack] derived AuditOptionFlat.instStateAccess : StateAccess ... PackedK (K=1) (8 bits)
+---
+info: [veil_pack_model] derived AuditOptionFlat : PackedKModel (K=1) (8 bits, kernel-checked)
+-/
+#guard_msgs in
+#veil_pack_model AuditOptionFlat
+  (label := OptionFlatPackedMC.State.Label)
+  (dom := OptionFlatPackedMC.State.Label.toDomain)
+  (cod := OptionFlatPackedMC.State.Label.toCodomain)
+  (state := OptionFlatPackedMC.State OptionFlatPackedMC.FieldConcreteType)
+  (init := OptionFlatPackedMC.initializer.ext.extracted
+             OptionFlatPackedMC.Theory
+             (OptionFlatPackedMC.State OptionFlatPackedMC.FieldConcreteType))
+  (nextFold := OptionFlatPackedMC.NextAct.fold
+                 OptionFlatPackedMC.Theory
+                 (OptionFlatPackedMC.State OptionFlatPackedMC.FieldConcreteType))
+  (inv := fun th st => OptionFlatPackedMC.all_some_ok th st)
 
 -- 6. Kernel-checked `LawfulStateAccess` instance & 3-axiom verification on Tpc3, German22, Dining5, PaxosFirstOrder, Tpc32, Dining30
 example : Veil.LawfulStateAccess
@@ -1537,6 +1591,141 @@ example : Veil.LawfulStateAccess
 /-- info: 'VeilTest.PackedAxiomAudit.AuditDining30.instStateAccess.lawful' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms AuditDining30.instStateAccess.lawful
+
+-- 6b. Per-model kernel-checked `LawfulPackedKModel` + `PackedKRefinement` + `safety_of_packed`
+--     (binding exact emitted `PackedKModel` to exact Veil `EnumerableTransitionSystem`, strictly 3 axioms)
+example : LawfulPackedKModel AuditTpc3.Ctx := inferInstance
+example : LawfulPackedKModel AuditGerman22.Ctx := inferInstance
+example : LawfulPackedKModel AuditDining5.Ctx := inferInstance
+example : LawfulPackedKModel AuditAwsBuggy.Ctx := inferInstance
+example : LawfulPackedKModel AuditGerman55.Ctx := inferInstance
+example : LawfulPackedKModel AuditTpc32.Ctx := inferInstance
+example : LawfulPackedKModel AuditDining20.Ctx := inferInstance
+example : LawfulPackedKModel AuditDining30.Ctx := inferInstance
+example : LawfulPackedKModel AuditBcastByz4.Ctx := inferInstance
+example : LawfulPackedKModel AuditPaxosFol3.Ctx := inferInstance
+example : LawfulPackedKModel AuditNonZeroDefault.Ctx := inferInstance
+example : LawfulPackedKModel AuditOptionFlat.Ctx := inferInstance
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditTpc3.instLawfulPackedModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditTpc3.instLawfulPackedModel
+/-- info: 'VeilTest.PackedAxiomAudit.AuditTpc3.refinement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditTpc3.refinement
+/-- info: 'VeilTest.PackedAxiomAudit.AuditTpc3.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditTpc3.safety_of_packed
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditGerman22.instLawfulPackedModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditGerman22.instLawfulPackedModel
+/-- info: 'VeilTest.PackedAxiomAudit.AuditGerman22.refinement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditGerman22.refinement
+/-- info: 'VeilTest.PackedAxiomAudit.AuditGerman22.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditGerman22.safety_of_packed
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining5.instLawfulPackedModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditDining5.instLawfulPackedModel
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining5.refinement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditDining5.refinement
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining5.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditDining5.safety_of_packed
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditAwsBuggy.instLawfulPackedModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditAwsBuggy.instLawfulPackedModel
+/-- info: 'VeilTest.PackedAxiomAudit.AuditAwsBuggy.refinement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditAwsBuggy.refinement
+/-- info: 'VeilTest.PackedAxiomAudit.AuditAwsBuggy.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditAwsBuggy.safety_of_packed
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditGerman55.instLawfulPackedModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditGerman55.instLawfulPackedModel
+/-- info: 'VeilTest.PackedAxiomAudit.AuditGerman55.refinement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditGerman55.refinement
+/-- info: 'VeilTest.PackedAxiomAudit.AuditGerman55.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditGerman55.safety_of_packed
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditTpc32.instLawfulPackedModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditTpc32.instLawfulPackedModel
+/-- info: 'VeilTest.PackedAxiomAudit.AuditTpc32.refinement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditTpc32.refinement
+/-- info: 'VeilTest.PackedAxiomAudit.AuditTpc32.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditTpc32.safety_of_packed
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining20.instLawfulPackedModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditDining20.instLawfulPackedModel
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining20.refinement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditDining20.refinement
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining20.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditDining20.safety_of_packed
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining30.instLawfulPackedModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditDining30.instLawfulPackedModel
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining30.refinement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditDining30.refinement
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining30.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditDining30.safety_of_packed
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditBcastByz4.instLawfulPackedModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditBcastByz4.instLawfulPackedModel
+/-- info: 'VeilTest.PackedAxiomAudit.AuditBcastByz4.refinement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditBcastByz4.refinement
+/-- info: 'VeilTest.PackedAxiomAudit.AuditBcastByz4.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditBcastByz4.safety_of_packed
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditPaxosFol3.instLawfulPackedModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditPaxosFol3.instLawfulPackedModel
+/-- info: 'VeilTest.PackedAxiomAudit.AuditPaxosFol3.refinement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditPaxosFol3.refinement
+/-- info: 'VeilTest.PackedAxiomAudit.AuditPaxosFol3.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditPaxosFol3.safety_of_packed
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditNonZeroDefault.instLawfulPackedModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditNonZeroDefault.instLawfulPackedModel
+/-- info: 'VeilTest.PackedAxiomAudit.AuditNonZeroDefault.refinement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditNonZeroDefault.refinement
+/-- info: 'VeilTest.PackedAxiomAudit.AuditNonZeroDefault.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditNonZeroDefault.safety_of_packed
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditOptionFlat.instLawfulPackedModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditOptionFlat.instLawfulPackedModel
+/-- info: 'VeilTest.PackedAxiomAudit.AuditOptionFlat.refinement' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditOptionFlat.refinement
+/-- info: 'VeilTest.PackedAxiomAudit.AuditOptionFlat.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditOptionFlat.safety_of_packed
 
 -- 7. End-to-end soundness theorem chain & `FlatPackedKSet` / `BitCodec.option` 3-axiom audits
 /-- info: 'Veil.ModelChecker.Packed.BitCodec.option' depends on axioms: [propext, Classical.choice, Quot.sound] -/
@@ -1627,7 +1816,7 @@ instance : PackedKModel ChainCtx where
     let acc := if x + 1 < ctx.bound then emit acc ⟨#[x + 1]⟩ else acc
     if x + 2 < ctx.bound then emit acc ⟨#[x + 2]⟩ else acc
 
-/-- info: engine contracts OK (capped=true, maxLevels=capped, cancelled=true, seq=40, promoted=40) -/
+/-- info: engine contracts OK (capped=true, maxLevels=capped, cancelled=true, seq=40, promoted=40, directSeq=40, directCancel=true) -/
 #guard_msgs in
 #eval show IO Unit from do
   let ctx : ChainCtx := ⟨40⟩
@@ -1658,7 +1847,21 @@ instance : PackedKModel ChainCtx where
     throw <| IO.userError s!"seq below threshold failed: safe={rSeq.safe} capped={rSeq.capped} states={rSeq.states}"
   unless rPar.safe && !rPar.capped && rPar.states == 40 do
     throw <| IO.userError s!"par promotion failed: safe={rPar.safe} capped={rPar.capped} states={rPar.states}"
-  IO.println s!"engine contracts OK (capped={rCap.capped}, maxLevels=capped, cancelled={rCan.cancelled}, seq={rSeq.states}, promoted={rPar.states})"
+  -- 5. Single-threaded `runPackedKForModelCheck` (`parallelCfg := none`) executes pure `runPackedKSeq` directly
+  let tokFresh ← IO.CancelToken.new
+  let emptyParams : Veil.ModelChecker.SearchParameters Unit Unit :=
+    { invariants := [], earlyTerminationConditions := [] }
+  let emptyPick : Unit → Veil.ModelChecker.PickSource Unit Unit := fun _ =>
+    { initStates := [], tr := fun _ => ⟨[], []⟩ }
+  let directStates ← runPackedKForModelCheck () ctx (fun _ => ()) (fun _ => ⟨#[0]⟩)
+    (fun _ _ _ => some ()) emptyPick emptyParams none 0 tokFresh fun
+    | .noViolationFound n .exploredAllReachableStates => pure n
+    | _ => throw <| IO.userError "direct sequential runPackedKForModelCheck did not return exploredAllReachableStates"
+  let directCancelled ← runPackedKForModelCheck () ctx (fun _ => ()) (fun _ => ⟨#[0]⟩)
+    (fun _ _ _ => some ()) emptyPick emptyParams none 0 tok fun
+    | .cancelled => pure true
+    | _ => throw <| IO.userError "cancelled sequential runPackedKForModelCheck did not return .cancelled"
+  IO.println s!"engine contracts OK (capped={rCap.capped}, maxLevels=capped, cancelled={rCan.cancelled}, seq={rSeq.states}, promoted={rPar.states}, directSeq={directStates}, directCancel={directCancelled})"
 end EngineContracts
 
 -- Verify `#veil_pack_model` rejects assertion-bearing models by default (`rejectAssertions := true`)

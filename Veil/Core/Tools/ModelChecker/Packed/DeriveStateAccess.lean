@@ -168,14 +168,19 @@ def derivePackedStateAccess (instName : Name) (layout : StateBitLayout) (labelCo
     ensureBitCodecForType codTy (isLocal := isLocalBitCodec)
 
   let fId := mkIdent `f; let wId := mkIdent `w; let faId := mkIdent `fa; let vId := mkIdent `v
+  let v0Id := mkIdent `v0; let hszId := mkIdent `hsz
   let gId := mkIdent `g; let decId := mkIdent `dec; let hfgId := mkIdent `hfg
   let haggId := mkIdent `hagg; let hdisjId := mkIdent `hdisj
+  let kLit := Syntax.mkNumLit (toString layout.numWords)
   let mut getAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
   let mut setAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
   let mut chunksAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
   let mut sameCases : Array (TSyntax `tactic) := #[]
   let mut aggCases : Array (TSyntax `tactic) := #[]
   let mut otherCases : Array (TSyntax `tactic) := #[]
+  let mut szCases : Array (TSyntax `tactic) := #[]
+  let mut cwCases : Array (TSyntax `tactic) := #[]
+  let mut absCases : Array (TSyntax `tactic) := #[]
   let mut checkConjs : Array Term := #[]
 
   for (fl, _, _, codStxI) in fieldInfo do
@@ -189,7 +194,7 @@ def derivePackedStateAccess (instName : Name) (layout : StateBitLayout) (labelCo
       Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) == $cardLit))
 
     let ctorShortId := mkIdent fl.name
-    let (getRhs, setRhs, fieldChunksRhs, sameTac, aggTac, otherTac) ←
+    let (getRhs, setRhs, fieldChunksRhs, sameTac, aggTac, otherTac, szTac, cwTac, absTac) ←
       if fl.isChunked then
         let epcLit := Syntax.mkNumLit (toString fl.elemsPerChunk)
         if fl.chunks.size == 2 then
@@ -223,11 +228,38 @@ def derivePackedStateAccess (instName : Name) (layout : StateBitLayout) (labelCo
                 $haggId
                 (by simp [Veil.ModelChecker.Packed.validChunked2, Veil.ModelChecker.Packed.chunkDisjoint, hc, hw] <;> decide)
                 (by simp [hc, hw]; exact $hdisjId))
+          let szT ← `(tactic|
+            case $ctorShortId:ident =>
+              exact Veil.ModelChecker.Packed.packedSetChunked2_words_size $kLit
+                ($l0 : USize) ($l1 : USize) ($o0 : UInt64) ($o1 : UInt64) ($epcLit : UInt64) $faId $vId $wId
+                (Veil.ModelChecker.Packed.usize_toNat_lt_of_lt (by decide) (by decide))
+                (Veil.ModelChecker.Packed.usize_toNat_lt_of_lt (by decide) (by decide)) $hszId)
+          let cwT ← `(tactic|
+            case $ctorShortId:ident =>
+              have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+              have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+              have h := Veil.ModelChecker.Packed.packedSetChunked2_isChunkWriter $kLit
+                ($l0 : USize) ($l1 : USize) ($o0 : UInt64) ($o1 : UInt64) ($epcLit : UInt64) $faId $vId
+                (by decide)
+                (Veil.ModelChecker.Packed.usize_toNat_lt_of_lt (by decide) (by decide))
+                (Veil.ModelChecker.Packed.usize_toNat_lt_of_lt (by decide) (by decide))
+                (by simp [Veil.ModelChecker.Packed.validChunked2, Veil.ModelChecker.Packed.chunkDisjoint, hc, hw] <;> decide)
+              simp [hc, hw] at h
+              exact h)
+          let absT ← `(tactic|
+            case $ctorShortId:ident =>
+              have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+              have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+              exact Veil.ModelChecker.Packed.packedSetChunked2_allNone_absorb $kLit
+                ($l0 : USize) ($l1 : USize) ($o0 : UInt64) ($o1 : UInt64) ($epcLit : UInt64) $decId $faId $vId $v0Id $wId
+                (Veil.ModelChecker.Packed.usize_toNat_lt_of_lt (by decide) (by decide))
+                (Veil.ModelChecker.Packed.usize_toNat_lt_of_lt (by decide) (by decide)) $hszId
+                (by simp [Veil.ModelChecker.Packed.validChunked2, Veil.ModelChecker.Packed.chunkDisjoint, hc, hw] <;> decide))
           pure (
             ← `(Veil.ModelChecker.Packed.packedGetChunked2 ($l0 : USize) ($l1 : USize) ($o0 : UInt64) ($o1 : UInt64) ($epcLit : UInt64) $wId),
             ← `(Veil.ModelChecker.Packed.packedSetChunked2 ($l0 : USize) ($l1 : USize) ($o0 : UInt64) ($o1 : UInt64) ($epcLit : UInt64) $faId $vId $wId),
             ← `([($l0, $o0, $w0Lit), ($l1, $o1, $w1Lit)]),
-            sameT, aggT, otherT)
+            sameT, aggT, otherT, szT, cwT, absT)
         else
           let chunksId := mkIdent (instName ++ (`_chunks ++ fl.name))
           let locLits : Array Term := fl.chunks.map fun ch =>
@@ -256,11 +288,34 @@ def derivePackedStateAccess (instName : Name) (layout : StateBitLayout) (labelCo
               exact Veil.ModelChecker.Packed.packedGetChunked_eq_of_agreesOutside
                 $chunksId ($epcLit : UInt64)
                 $haggId (by rw [hc, hw]; decide) (by simp [hc, hw]; exact $hdisjId))
+          let szT ← `(tactic|
+            case $ctorShortId:ident =>
+              have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+              have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+              exact Veil.ModelChecker.Packed.packedSetChunked_words_size $kLit
+                $chunksId ($epcLit : UInt64) $faId $vId $wId
+                (by rw [hc, hw]; decide) (by decide) $hszId)
+          let cwT ← `(tactic|
+            case $ctorShortId:ident =>
+              have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+              have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+              have h := Veil.ModelChecker.Packed.packedSetChunked_isChunkWriter $kLit
+                $chunksId ($epcLit : UInt64) $faId $vId
+                (by decide) (by rw [hc, hw]; decide) (by decide)
+              simp [hc, hw] at h
+              exact h)
+          let absT ← `(tactic|
+            case $ctorShortId:ident =>
+              have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+              have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+              exact Veil.ModelChecker.Packed.packedSetChunked_allNone_absorb $kLit
+                $chunksId ($epcLit : UInt64) $decId $faId $vId $v0Id $wId
+                (by rw [hc, hw]; decide) (by decide) $hszId)
           pure (
             ← `(Veil.ModelChecker.Packed.packedGetChunked $chunksId ($epcLit : UInt64) $wId),
             ← `(Veil.ModelChecker.Packed.packedSetChunked $chunksId ($epcLit : UInt64) $faId $vId $wId),
             ← `(Veil.ModelChecker.Packed.chunkEntries $chunksId $epcLit $cardLit $widthLit),
-            sameT, aggT, otherT)
+            sameT, aggT, otherT, szT, cwT, absT)
       else
         let laneLit := Syntax.mkNumLit (toString fl.wordIdx)
         let offLit := Syntax.mkNumLit (toString fl.bitOff)
@@ -287,11 +342,34 @@ def derivePackedStateAccess (instName : Name) (layout : StateBitLayout) (labelCo
             exact Veil.ModelChecker.Packed.packedGet_eq_of_agreesOutside
               ($laneLit : USize) ($offLit : UInt64)
               $haggId (by rw [hc, hw]; decide) (by simp [hc, hw]; exact $hdisjId))
+        let szT ← `(tactic|
+          case $ctorShortId:ident =>
+            exact Veil.ModelChecker.Packed.packedSet_words_size $kLit
+              ($laneLit : USize) ($offLit : UInt64) $faId $vId $wId
+              (Veil.ModelChecker.Packed.usize_toNat_lt_of_lt (by decide) (by decide)) $hszId)
+        let cwT ← `(tactic|
+          case $ctorShortId:ident =>
+            have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+            have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+            have h := Veil.ModelChecker.Packed.packedSet_isChunkWriter $kLit
+              ($laneLit : USize) ($offLit : UInt64) $faId $vId
+              (by decide)
+              (Veil.ModelChecker.Packed.usize_toNat_lt_of_lt (by decide) (by decide))
+              (by rw [hc, hw]; decide)
+            simp [hc, hw] at h
+            exact h)
+        let absT ← `(tactic|
+          case $ctorShortId:ident =>
+            have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+            have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+            exact Veil.ModelChecker.Packed.packedSet_allNone_absorb $kLit
+              ($laneLit : USize) ($offLit : UInt64) $decId $faId $vId $v0Id $wId
+              (Veil.ModelChecker.Packed.usize_toNat_lt_of_lt (by decide) (by decide)) $hszId (by rw [hc, hw]; decide))
         pure (
           ← `(Veil.ModelChecker.Packed.packedGet ($laneLit : USize) ($offLit : UInt64) $wId),
           ← `(Veil.ModelChecker.Packed.packedSet ($laneLit : USize) ($offLit : UInt64) $faId $vId $wId),
           ← `([($laneLit, $offLit, $totLit)]),
-          sameT, aggT, otherT)
+          sameT, aggT, otherT, szT, cwT, absT)
 
     getAlts := getAlts.push ⟨(← `(Lean.Parser.Term.matchAltExpr| | $ctorId:ident => $getRhs)).raw⟩
     setAlts := setAlts.push ⟨(← `(Lean.Parser.Term.matchAltExpr| | $ctorId:ident => $setRhs)).raw⟩
@@ -299,6 +377,9 @@ def derivePackedStateAccess (instName : Name) (layout : StateBitLayout) (labelCo
     sameCases := sameCases.push sameTac
     aggCases := aggCases.push aggTac
     otherCases := otherCases.push otherTac
+    szCases := szCases.push szTac
+    cwCases := cwCases.push cwTac
+    absCases := absCases.push absTac
 
   -- Kernel-checked codec width & domain cardinality assertion across all fields
   let mut allChecks := checkConjs[0]!
@@ -321,10 +402,15 @@ def derivePackedStateAccess (instName : Name) (layout : StateBitLayout) (labelCo
 
   -- Auto-emit kernel-checked `LawfulStateAccess Dom Cod PackedK` (strictly 3 axioms, O(N) proof size)
   let chunksFnId := mkIdent (instName ++ `_fieldChunks)
+  let chunksDisjId := mkIdent (instName ++ `_chunksDisjoint_ne)
   let labelId := mkIdent labelConstName
   elabCommandChecked (← `(command|
     @[reducible] def $chunksFnId:ident ($fId:ident : $labelId) : List (Nat × Nat × Nat) :=
       match $fId:ident with $chunksAlts:matchAlt*))
+  elabCommandChecked (← `(command|
+    theorem $chunksDisjId:ident ($fId:ident $gId:ident : $labelId) ($hfgId:ident : $fId ≠ $gId) :
+        Veil.ModelChecker.Packed.chunksDisjoint ($chunksFnId $fId) ($chunksFnId $gId) = true := by
+      cases $fId:ident <;> cases $gId:ident <;> (first | exact absurd rfl $hfgId | decide)))
 
   let lawfulId := mkIdent (instName ++ `lawful)
   let sameProof : Term ← `(by cases $fId:ident; $[$sameCases:tactic]*)
@@ -333,8 +419,8 @@ def derivePackedStateAccess (instName : Name) (layout : StateBitLayout) (labelCo
         (@Veil.StateAccess.setField _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId $fId $faId $vId $wId) := by
       cases $fId:ident
       $[$aggCases:tactic]*
-    have $hdisjId:ident : Veil.ModelChecker.Packed.chunksDisjoint ($chunksFnId $fId) ($chunksFnId $gId) = true := by
-      cases $fId:ident <;> cases $gId:ident <;> (first | exact absurd rfl $hfgId | decide)
+    have $hdisjId:ident : Veil.ModelChecker.Packed.chunksDisjoint ($chunksFnId $fId) ($chunksFnId $gId) = true :=
+      $chunksDisjId $fId $gId $hfgId
     cases $gId:ident
     $[$otherCases:tactic]*)
   let lawfulBody : Term ← `(@Veil.LawfulStateAccess.mk _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId
@@ -349,6 +435,62 @@ def derivePackedStateAccess (instName : Name) (layout : StateBitLayout) (labelCo
       theorem $lawfulId:ident :
           @Veil.LawfulStateAccess _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId := $lawfulBody)
   elabCommandChecked lawfulCmd
+
+  -- Auto-emit kernel-checked `setField` size preservation, `IsChunkWriter`, `allNonePat` absorption,
+  -- and disjoint-field commutativity for `LawfulPackedKModel` and `PackedKRefinement` proofs.
+  let setSzId := mkIdent (instName ++ `setField_words_size)
+  elabCommandChecked (← `(command|
+    theorem $setSzId:ident ($fId:ident : $labelId)
+        ($faId:ident : Veil.FieldUpdatePat ($domStx $fId))
+        ($vId:ident : Veil.CanonicalField ($domStx $fId) ($codStx $fId))
+        ($wId:ident : Veil.ModelChecker.Packed.PackedK)
+        ($hszId:ident : ($wId).words.size = $kLit) :
+        (@Veil.StateAccess.setField _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId $fId $faId $vId $wId).words.size = $kLit := by
+      cases $fId:ident
+      $[$szCases:tactic]*))
+
+  let setCwId := mkIdent (instName ++ `setField_isChunkWriter)
+  elabCommandChecked (← `(command|
+    theorem $setCwId:ident ($fId:ident : $labelId)
+        ($faId:ident : Veil.FieldUpdatePat ($domStx $fId))
+        ($vId:ident : Veil.CanonicalField ($domStx $fId) ($codStx $fId)) :
+        Veil.ModelChecker.Packed.IsChunkWriter ($chunksFnId $fId) $kLit
+          (@Veil.StateAccess.setField _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId $fId $faId $vId) := by
+      cases $fId:ident
+      $[$cwCases:tactic]*))
+
+  let setAbsId := mkIdent (instName ++ `setField_absorb)
+  elabCommandChecked (← `(command|
+    theorem $setAbsId:ident ($fId:ident : $labelId)
+        ($decId:ident : Veil.IteratedProd (($domStx $fId).map DecidableEq))
+        ($faId:ident : Veil.FieldUpdatePat ($domStx $fId))
+        ($vId:ident $v0Id:ident : Veil.CanonicalField ($domStx $fId) ($codStx $fId))
+        ($wId:ident : Veil.ModelChecker.Packed.PackedK)
+        ($hszId:ident : ($wId).words.size = $kLit) :
+        @Veil.StateAccess.setField _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId $fId $faId $vId
+          (@Veil.StateAccess.setField _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId $fId
+            (Veil.ModelChecker.Packed.allNonePat ($domStx $fId)) $v0Id $wId) =
+        @Veil.StateAccess.setField _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId $fId
+          (Veil.ModelChecker.Packed.allNonePat ($domStx $fId)) (($v0Id).set $decId $faId $vId) $wId := by
+      cases $fId:ident
+      $[$absCases:tactic]*))
+
+  let fa2Id := mkIdent `fa2; let v2Id := mkIdent `v2; let hvalId := mkIdent `hval
+  let setCommId := mkIdent (instName ++ `setField_comm)
+  elabCommandChecked (← `(command|
+    theorem $setCommId:ident ($fId:ident $gId:ident : $labelId) ($hfgId:ident : $fId ≠ $gId)
+        ($faId:ident : Veil.FieldUpdatePat ($domStx $fId))
+        ($vId:ident : Veil.CanonicalField ($domStx $fId) ($codStx $fId))
+        ($fa2Id:ident : Veil.FieldUpdatePat ($domStx $gId))
+        ($v2Id:ident : Veil.CanonicalField ($domStx $gId) ($codStx $gId))
+        ($wId:ident : Veil.ModelChecker.Packed.PackedK)
+        ($hvalId:ident : ($wId).ValidWords $kLit) :
+        @Veil.StateAccess.setField _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId $fId $faId $vId
+          (@Veil.StateAccess.setField _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId $gId $fa2Id $v2Id $wId) =
+        @Veil.StateAccess.setField _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId $gId $fa2Id $v2Id
+          (@Veil.StateAccess.setField _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId $fId $faId $vId $wId) := by
+      exact Veil.ModelChecker.Packed.IsChunkWriter.comm (by decide)
+        ($setCwId $fId $faId $vId) ($setCwId $gId $fa2Id $v2Id) ($chunksDisjId $fId $gId $hfgId) $hvalId))
 
   if !quiet then
     logInfo m!"[veil_pack] derived {instName} : StateAccess ... PackedK (K={layout.numWords}) ({layout.totalBits} bits)"

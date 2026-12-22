@@ -316,6 +316,85 @@ theorem BitCodec.getAt_setAt_other {α β : Type} [c1 : BitCodec α] [c2 : BitCo
   unfold BitCodec.getAt BitCodec.setAt BitCodec.mask
   rw [getSlice_setSlice_other w off1 off2 (c1.encode a) c1.width c2.width c1.hwidth c2.hwidth hfit1 hfit2 hdisj]
 
+theorem setSlice_getLsbD (w off val : UInt64) (width : Nat)
+    (hwidth : width ≤ 62) (hfit : off.toNat + width ≤ 62) (i : Nat) (hi : i < 64) :
+    let m := ((1 : UInt64) <<< width.toUInt64) - 1
+    (setSlice w off m val).toBitVec.getLsbD i =
+      if off.toNat ≤ i ∧ i < off.toNat + width then val.toBitVec.getLsbD (i - off.toNat)
+      else w.toBitVec.getLsbD i := by
+  intro m
+  have hoff : off.toNat < 64 := by omega
+  have hmod : off.toNat % 64 = off.toNat := Nat.mod_eq_of_lt hoff
+  simp [setSlice, hmod]
+  by_cases hlo : i < off.toNat
+  · have hnot : ¬ (off.toNat ≤ i ∧ i < off.toNat + width) := by omega
+    simp [hi, hlo, hnot]
+  · have hge : off.toNat ≤ i := Nat.le_of_not_lt hlo
+    have hdiff : i - off.toNat < 64 := by omega
+    rw [maskOf_getLsbD width hwidth (i - off.toNat) hdiff]
+    by_cases hhi : i < off.toNat + width
+    · have hlt : i - off.toNat < width := by omega
+      simp [hi, hlo, hge, hhi, hlt]
+    · have hnotlt : ¬ (i - off.toNat < width) := by omega
+      simp [hi, hlo, hge, hhi, hnotlt]
+
+theorem setSlice_setSlice_same (w off v1 v2 : UInt64) (width : Nat)
+    (hwidth : width ≤ 62) (hfit : off.toNat + width ≤ 62) :
+    let m := ((1 : UInt64) <<< width.toUInt64) - 1
+    setSlice (setSlice w off m v1) off m v2 = setSlice w off m v2 := by
+  intro m
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [setSlice_getLsbD _ off v2 width hwidth hfit i hi,
+      setSlice_getLsbD w off v2 width hwidth hfit i hi,
+      setSlice_getLsbD w off v1 width hwidth hfit i hi]
+  by_cases h : off.toNat ≤ i ∧ i < off.toNat + width <;> simp [h]
+
+theorem setSlice_setSlice_comm (w off1 off2 v1 v2 : UInt64) (w1 w2 : Nat)
+    (hw1 : w1 ≤ 62) (hw2 : w2 ≤ 62)
+    (hfit1 : off1.toNat + w1 ≤ 62) (hfit2 : off2.toNat + w2 ≤ 62)
+    (hdisj : off1.toNat + w1 ≤ off2.toNat ∨ off2.toNat + w2 ≤ off1.toNat) :
+    let m1 := ((1 : UInt64) <<< w1.toUInt64) - 1
+    let m2 := ((1 : UInt64) <<< w2.toUInt64) - 1
+    setSlice (setSlice w off1 m1 v1) off2 m2 v2 = setSlice (setSlice w off2 m2 v2) off1 m1 v1 := by
+  intro m1 m2
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [setSlice_getLsbD _ off2 v2 w2 hw2 hfit2 i hi,
+      setSlice_getLsbD w off1 v1 w1 hw1 hfit1 i hi,
+      setSlice_getLsbD _ off1 v1 w1 hw1 hfit1 i hi,
+      setSlice_getLsbD w off2 v2 w2 hw2 hfit2 i hi]
+  by_cases h1 : off1.toNat ≤ i ∧ i < off1.toNat + w1 <;>
+    by_cases h2 : off2.toNat ≤ i ∧ i < off2.toNat + w2
+  · omega
+  · simp [h1, h2]
+  · simp [h1, h2]
+  · simp [h1, h2]
+
+theorem BitCodec.setAt_getLsbD {α : Type} [c : BitCodec α] (w off : UInt64) (a : α)
+    (hfit : off.toNat + c.width ≤ 62) (i : Nat) (hi : i < 64) :
+    (BitCodec.setAt (α := α) w off a).toBitVec.getLsbD i =
+      if off.toNat ≤ i ∧ i < off.toNat + c.width then (c.encode a).toBitVec.getLsbD (i - off.toNat)
+      else w.toBitVec.getLsbD i :=
+  setSlice_getLsbD w off (c.encode a) c.width c.hwidth hfit i hi
+
+theorem BitCodec.setAt_setAt_same {α : Type} [c : BitCodec α] (w off : UInt64) (a1 a2 : α)
+    (hfit : off.toNat + c.width ≤ 62) :
+    BitCodec.setAt (α := α) (BitCodec.setAt (α := α) w off a1) off a2 =
+      BitCodec.setAt (α := α) w off a2 :=
+  setSlice_setSlice_same w off (c.encode a1) (c.encode a2) c.width c.hwidth hfit
+
+theorem BitCodec.setAt_setAt_comm {α β : Type} [c1 : BitCodec α] [c2 : BitCodec β]
+    (w off1 off2 : UInt64) (a1 : α) (a2 : β)
+    (hfit1 : off1.toNat + c1.width ≤ 62) (hfit2 : off2.toNat + c2.width ≤ 62)
+    (hdisj : off1.toNat + c1.width ≤ off2.toNat ∨ off2.toNat + c2.width ≤ off1.toNat) :
+    BitCodec.setAt (α := β) (BitCodec.setAt (α := α) w off1 a1) off2 a2 =
+      BitCodec.setAt (α := α) (BitCodec.setAt (α := β) w off2 a2) off1 a1 :=
+  setSlice_setSlice_comm w off1 off2 (c1.encode a1) (c2.encode a2) c1.width c2.width
+    c1.hwidth c2.hwidth hfit1 hfit2 hdisj
+
 /-! ## Finite-Set Codomain `BitCodec` Instances (`BitVecAsFinset`, `ArrayAsFinset`, `OrdList`, `OrdArray`) -/
 
 /-- O(1) `BitCodec` for `Veil.BitVecAsFinset D` (`card D ≤ 62`), storing its `card D`-bit mask. -/

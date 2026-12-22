@@ -142,11 +142,30 @@ def run : CoreM Unit := do
       ``Veil.ModelChecker.Packed.packedGetChunked_packedSetChunked_same,
       ``Veil.ModelChecker.Packed.packedSetChunked_agreesOutside,
       ``Veil.ModelChecker.Packed.packedGetChunked_eq_of_agreesOutside,
+      ``Veil.ModelChecker.Packed.packedSet_words_size,
+      ``Veil.ModelChecker.Packed.packedSet_allNone_absorb,
+      ``Veil.ModelChecker.Packed.packedSetChunked2_words_size,
+      ``Veil.ModelChecker.Packed.packedSetChunked2_allNone_absorb,
+      ``Veil.ModelChecker.Packed.packedSetChunked_words_size,
+      ``Veil.ModelChecker.Packed.packedSetChunked_allNone_absorb,
+      ``Veil.ModelChecker.Packed.IsChunkWriter.comm,
+      ``Veil.ModelChecker.Packed.IsChunkWriter.preserves_valid,
       ``Veil.ModelChecker.Packed.PackedK.getWord,
-      ``Veil.ModelChecker.Packed.PackedK.modifyWord
+      ``Veil.ModelChecker.Packed.PackedK.modifyWord,
+      ``Veil.ModelChecker.Packed.PackedK.zero_validWords,
+      ``Veil.ModelChecker.Packed.PackedK.modifyWord_validWords,
+      ``Veil.ModelChecker.Packed.PackedK.ext_of_valid
     ],
     mustBeClean "packedSim Packed.PackedKRefinement.safety    " [
       ``Veil.ModelChecker.Packed.PackedKRefinement.safety_of_packed,
+      ``Veil.ModelChecker.Packed.PackedKRefinement.safety_of_enumerable,
+      ``Veil.ModelChecker.Packed.mkLawfulPackedKModel,
+      ``Veil.ModelChecker.Packed.mkPackedKRefinement,
+      ``Veil.ModelChecker.Packed.simRes_modifyGet_refl,
+      ``Veil.ModelChecker.Packed.simRes_opMap,
+      ``Veil.ModelChecker.Packed.simRes_bind,
+      ``Veil.ModelChecker.Packed.allOkSize_modifyGet_refl,
+      ``Veil.ModelChecker.Packed.allOkSize_bind,
       ``Veil.StateAccess.setField_preserves_rel
     ],
     mustBeDirty "CONTROL   VeilTest.TrustAudit.checkFairTraced" [``VeilTest.TrustAudit.checkFairTraced]

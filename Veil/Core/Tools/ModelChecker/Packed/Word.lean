@@ -179,6 +179,86 @@ theorem modifyWord_size_of_lt (p : PackedK) (lane : USize) (f : UInt64 → UInt6
     (p.modifyWord lane f).words.size = p.words.size := by
   simp [modifyWord, h]
 
+/-- Well-sized `K`-word `PackedK` state whose lanes all hold `UInt64`-range `Nat`s (`< 2^64`). -/
+def ValidWords (K : Nat) (p : PackedK) : Prop :=
+  p.words.size = K ∧ ∀ (i : Nat) (hi : i < p.words.size), p.words[i] < 2 ^ 64
+
+theorem zero_validWords (K : Nat) : (PackedK.zero K).ValidWords K := by
+  refine ⟨by simp [zero], fun i hi => ?_⟩
+  simp [zero]
+
+theorem modifyWord_validWords {K : Nat} {p : PackedK} (hp : p.ValidWords K)
+    (lane : USize) (f : UInt64 → UInt64) (h : lane.toNat < K) :
+    (p.modifyWord lane f).ValidWords K := by
+  have hlt : lane.toNat < p.words.size := hp.1 ▸ h
+  refine ⟨by rw [modifyWord_size_of_lt p lane f hlt, hp.1], fun i hi => ?_⟩
+  unfold modifyWord at hi ⊢
+  simp only [hlt, ↓reduceDIte, Array.uset, Array.size_set] at hi ⊢
+  by_cases heq : lane.toNat = i
+  · subst heq
+    simp only [Array.getElem_set_self]
+    exact UInt64.toNat_lt_size _
+  · simp only [Array.getElem_set, heq, ↓reduceIte]
+    exact hp.2 i hi
+
+theorem modifyWord_modifyWord_same (p : PackedK) (lane : USize) (f1 f2 : UInt64 → UInt64)
+    (h : lane.toNat < p.words.size) :
+    (p.modifyWord lane f1).modifyWord lane f2 = p.modifyWord lane (fun w => f2 (f1 w)) := by
+  unfold modifyWord
+  simp only [h, ↓reduceDIte, Array.uset, Array.uget, Array.size_set, Array.getElem_set_self,
+    nat_toUInt64_of_toNat]
+  congr 1
+  apply Array.ext
+  · simp
+  · intro i hi1 hi2
+    by_cases heq : lane.toNat = i
+    · subst heq; simp
+    · simp [Array.getElem_set, heq]
+
+theorem modifyWord_modifyWord_comm (p : PackedK) (l1 l2 : USize) (f1 f2 : UInt64 → UInt64)
+    (h1 : l1.toNat < p.words.size) (h2 : l2.toNat < p.words.size) (hne : l1 ≠ l2) :
+    (p.modifyWord l1 f1).modifyWord l2 f2 = (p.modifyWord l2 f2).modifyWord l1 f1 := by
+  have hneNat : l1.toNat ≠ l2.toNat := fun heq => hne (USize.toNat_inj.mp heq)
+  unfold modifyWord
+  simp only [h1, h2, ↓reduceDIte, Array.uset, Array.uget, Array.size_set]
+  congr 1
+  apply Array.ext
+  · simp
+  · intro i hi1 hi2
+    by_cases heq2 : l2.toNat = i
+    · subst heq2
+      simp [Array.getElem_set, hneNat, Ne.symm hneNat]
+    · by_cases heq1 : l1.toNat = i
+      · subst heq1
+        simp [Array.getElem_set, heq2]
+      · simp [Array.getElem_set, heq1, heq2]
+
+theorem ext_of_valid {K : Nat} {p1 p2 : PackedK} (hK : K < 2 ^ 32)
+    (h1 : p1.ValidWords K) (h2 : p2.ValidWords K)
+    (hbits : ∀ (lane : Nat), lane < K → ∀ (bit : Nat), bit < 64 →
+      (p1.getWord lane.toUSize).toBitVec.getLsbD bit =
+      (p2.getWord lane.toUSize).toBitVec.getLsbD bit) :
+    p1 = p2 := by
+  rcases p1 with ⟨w1⟩; rcases p2 with ⟨w2⟩
+  congr 1
+  apply Array.ext
+  · exact h1.1.trans h2.1.symm
+  · intro i hi1 hi2
+    have hiK : i < K := h1.1 ▸ hi1
+    have hi32 : i < 2 ^ 32 := Nat.lt_trans hiK hK
+    have hbits32 : 32 ≤ System.Platform.numBits := by cases System.Platform.numBits_eq <;> omega
+    have hiUS : i.toUSize.toNat = i := by
+      have hlt : i < 2 ^ System.Platform.numBits :=
+        Nat.lt_of_lt_of_le hi32 (Nat.pow_le_pow_right (by decide) hbits32)
+      rw [Nat.toUSize, USize.toNat_ofNat', Nat.mod_eq_of_lt hlt]
+    have hEqU : PackedK.getWord ⟨w1⟩ i.toUSize = PackedK.getWord ⟨w2⟩ i.toUSize :=
+      UInt64.eq_of_toBitVec_eq (BitVec.eq_of_getLsbD_eq (fun b hb => hbits i hiK b hb))
+    unfold PackedK.getWord at hEqU
+    simp only [hiUS, hi1, hi2, ↓reduceDIte, Array.uget] at hEqU
+    have hEqNat := congrArg UInt64.toNat hEqU
+    simp [Nat.toUInt64, Nat.mod_eq_of_lt (h1.2 i hi1), Nat.mod_eq_of_lt (h2.2 i hi2)] at hEqNat
+    exact hEqNat
+
 /-- Encode all `K` words into a single deterministic `Nat` fingerprint (violation path only). -/
 def toFpNat (p : @& PackedK) : Nat :=
   p.words.foldr (fun w acc => (acc <<< 64) + w) 0
