@@ -28,7 +28,9 @@ open Lean Elab Command Meta
 private meta def isFieldRepresentationOp : Expr → Bool
   | .const n _ =>
     n == ``Veil.FieldRepresentation.setSingle || n == ``Veil.FieldRepresentation.get ||
-      (n matches .str _ "instFieldRepresentation")
+      n == ``Veil.StateAccess.getField || n == ``Veil.StateAccess.setField ||
+      (n matches .str _ "instFieldRepresentation") ||
+      (n matches .str _ "instStateAccessState")
   | _ => false
 
 /-- Fail if the body of an extracted definition still goes through `FieldRepresentation`. -/

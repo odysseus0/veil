@@ -31,7 +31,7 @@ attribute [wpSimp, actSimp, nextSimp, invSimp] StateAccess.getField StateAccess.
 
 /-- Functional correctness laws for a whole-state representation `σ`, matching
     `LawfulFieldRepresentation.get_setSingle` verbatim. -/
-class LawfulStateAccess {Label : Type} [DecidableEq Label]
+class LawfulStateAccess {Label : Type}
     (Dom : Label → List Type) (Cod : Label → Type) (σ : Type)
     [inst : StateAccess Dom Cod σ] where
   getField_setField_same :
@@ -54,7 +54,7 @@ def Rel {Label : Type} (Dom : Label → List Type) (Cod : Label → Type) {σ₁
 
 /-- Any `setField` update preserves observational equivalence `Rel` between ANY two
     lawful whole-state representations — proved once for all Veil models and actions. -/
-theorem setField_preserves_rel {Label : Type} [DecidableEq Label]
+theorem setField_preserves_rel {Label : Type}
     {Dom : Label → List Type} {Cod : Label → Type} {σ₁ σ₂ : Type}
     [i₁ : StateAccess Dom Cod σ₁] [LawfulStateAccess Dom Cod σ₁]
     [i₂ : StateAccess Dom Cod σ₂] [LawfulStateAccess Dom Cod σ₂]

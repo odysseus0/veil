@@ -807,7 +807,7 @@ private structure ExecutionCallCommandContext (Config : Type) where
 private def elabExecutionCommand {α : Type} (cmdName : String) (traceClass : Name)
     (kind : TraceDisplay.ResultKind) (elabConfig : Syntax → CommandElabM α)
     (assumptionsHoldByIndex : Nat)
-    (mkCall : ExecutionCallCommandContext α → CommandElabM (Term × Option ModelChecker.ParallelConfig))
+    (mkCall : ExecutionCallCommandContext α → CommandElabM (Term × Option ModelChecker.ParallelConfig × Bool))
     : CommandElab := fun stx => withStreamingInfo stx do
   -- Use dynamic trace class name for detailed profiling
   withTraceNode traceClass (fun _ => return s!"#{cmdName}") do
@@ -831,16 +831,19 @@ private def elabExecutionCommand {α : Type} (cmdName : String) (traceClass : Na
     mod.ensureExecutableModelCheckerDefinitions
     let extractMs := (← IO.monoMsNow) - extractStartMs
     let executable ← mod.toExecutableModule
-    let (callExpr, parallelCfg) ← mkCall {
+    let (callExpr, parallelCfg, isPacked) ← mkCall {
       executable
       config := cfg
       instantiation := ← `(__veil_instantiation% $instTerm)
       «theory» := theoryTerm
     }
+    -- Packed mode does not collect per-action counts, so clear `allActionLabels` to avoid
+    -- false "Never enabled" warnings in the VS Code infoview.
+    let actionLabels := if isPacked then [] else executable.actionLabels.toList
     let initialProgress : ModelChecker.Concrete.ProgressDetails := match kind with
       | .simulate => .simulation {}
-      | _ => .modelCheck { allActionLabels := executable.actionLabels.toList }
-    ExecutionWorkflow.run { name := cmdName, actionLabels := executable.actionLabels.toList } kind mod stx
+      | _ => .modelCheck { allActionLabels := actionLabels }
+    ExecutionWorkflow.run { name := cmdName, actionLabels } kind mod stx
       mode callExpr initialProgress parallelCfg extractMs
 
 /-- Shared elaboration of the build commands, which build the binary of an execution command for
@@ -928,11 +931,8 @@ private def tryMkPackedModelCheckerCall (em : ExecutableModule) (commandCfg : Mo
           | none => Meta.whnfR (← instantiateMVars proj)
         Veil.ModelChecker.Packed.delabClean val
 
-    -- Build a unique prefix per `#model_check` invocation so repeated checks never collide
-    let posTag := match (← getRef).getPos? with
-      | some p => toString p.byteIdx
-      | none => "0"
-    let baseName := Name.mkSimple s!"_veil_packed_{posTag}"
+    -- Build a hygienic unique prefix per `#model_check` invocation (even inside macros)
+    let baseName ← liftCoreM <| mkFreshUserName `_veil_packed
 
     let labelStx : Term := mkIdentWithModName em (structureFieldLabelTypeName stateName)
     let domStx : Term ← `($(mkIdentWithModName em (fieldLabelToDomainName stateName)) $sortArgs*)
@@ -1008,10 +1008,10 @@ def elabModelCheck : CommandElab :=
       | true, _ => pure none
       | false, some cfg => pure (some cfg)
       | false, none => pure (some { numSubTasks := ← getNumCores, thresholdToParallel := defaultThresholdToParallel })
-    let callExpr ← match ← tryMkPackedModelCheckerCall ecctx.executable commandCfg ecctx.instantiation ecctx.theory with
-      | some packedCall => pure packedCall
-      | none => mkModelCheckerCall ecctx.executable config commandCfg.fingerprintType commandCfg.seenSet ecctx.instantiation ecctx.theory
-    return (callExpr, parallelCfg)
+    let (callExpr, isPacked) ← match ← tryMkPackedModelCheckerCall ecctx.executable commandCfg ecctx.instantiation ecctx.theory with
+      | some packedCall => pure (packedCall, true)
+      | none => pure (← mkModelCheckerCall ecctx.executable config commandCfg.fingerprintType commandCfg.seenSet ecctx.instantiation ecctx.theory, false)
+    return (callExpr, parallelCfg, isPacked)
 
 /-- Resolve simulation bounds from command syntax and options, and choose a seed. -/
 private def elabSimulateCommandConfig (cfgStx : Syntax)
@@ -1030,7 +1030,7 @@ private def elabSimulateCommandConfig (cfgStx : Syntax)
 def elabSimulate : CommandElab :=
   elabExecutionCommand "simulate" `veil.perf.elaborator.simulate .simulate
     (fun stx => elabSimulateCommandConfig stx[4]) 5 fun ecctx => do
-    return (← mkSimulateCall ecctx.executable ecctx.instantiation ecctx.theory ecctx.config, none)
+    return (← mkSimulateCall ecctx.executable ecctx.instantiation ecctx.theory ecctx.config, none, false)
 
 /-- `route` as a term. -/
 private def routeTerm (route : LivenessMC.Route) : Term :=

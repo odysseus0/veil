@@ -165,16 +165,8 @@ private def bindUserFacingField (shadowed : NameSet) (fieldName : Name)
   else
     mapLetDecl fieldName ty value (kind := .implDetail) fun _ => k
 
-/-- The *concrete* value of mutable `field` in the current state: a projection
-of the newest `currentStateBindingName` binding, which `openStateAround`
-introduces for every statement. Lean resolves the dotted identifier
-`__veil_state.field` as that local followed by the projection `.field`. -/
-def currentStateField (field : Name) : Ident :=
-  mkIdent (currentStateBindingName ++ field)
-
-/-- Elaborate the logical value of mutable `field` in the current state, by
-applying its `FieldRepresentation.get` operation to the concrete value.
-Returns the field's declared type and the value. -/
+/-- Elaborate the logical value of mutable `field` in the current state via
+`Veil.StateAccess.getField`. Returns the field's declared type and the value. -/
 private def elabStateFieldView (mod : Module) (field : StateComponent) : DoElabM (Expr × Expr) := do
   let declaredTy ← Term.elabType (← field.typeStx)
   let sorts ← mod.uninterpretedParamIdents
@@ -192,14 +184,14 @@ unless a user declaration shadows it. For example, opening a state with
 mutable `X` around `k` produces:
 
     let __veil_state ← get
-    let X := fieldRepresentation.get __veil_state.X  -- omitted when shadowed
+    let X := Veil.StateAccess.getField State.Label.X __veil_state  -- omitted when shadowed
     k
 
-Nothing else depends on the field views: a write reads the concrete value it
-updates as `__veil_state.X` (`currentStateField`), and `veil_exact_state`
-rebuilds the current state from the same projections. State openings are
-rebuilt around every statement, and the newer `__veil_state` and views shadow
-the previous ones.
+Nothing else depends on the field views: a write updates state through
+`modify (Veil.StateAccess.setField State.Label.X pattern replacement)`, and
+`veil_exact_state` rebuilds the current state directly from `__veil_state`.
+State openings are rebuilt around every statement, and the newer `__veil_state`
+and views shadow the previous ones.
 
 An immutable theory field is bound twice: under its implementation-detail
 name `__veil_X`, which `veil_exact_theory` finds even when a user declaration

@@ -11,11 +11,12 @@ public import Veil.Util.SortedArray
 /-!
 # Uniform `cvc5` `QF_LIA` Bit-Layout Solver for Finite-Domain Veil States
 
-Inspects any concrete Veil `State` structure type in `MetaM`, splits wide fields (`totalBits > 62`,
-`elemBits ≤ 62`) into non-straddling `≤ 62`-bit chunks, and solves an optimal minimum-lane
-`QF_LIA` bin-packing problem (`K ∈ 1..maxWords`, default `32` = `1,984` bits) via Veil's bundled
-in-process `cvc5` FFI. Solver output is checked by a 5-line Lean validator (`validatePacking`)
-and converted to per-word bit offsets by a 3-line prefix sum (`assignBitOffsets`).
+Computes exact `(domCard, elemBits)` directly from Veil's `(State.Label.toDomain, State.Label.toCodomain)`
+specification (with `computeStateBitLayout` retained for struct-only diagnostics), splits wide fields
+(`totalBits > 62`, `elemBits ≤ 62`) into non-straddling `≤ 62`-bit chunks, and solves an optimal
+minimum-lane `QF_LIA` bin-packing problem (`K ∈ 1..maxWords`, default `32` = `1,984` bits) via Veil's
+bundled in-process `cvc5` FFI. Solver output is checked by `validatePacking` and converted to per-word
+bit offsets by `assignBitOffsets`.
 
 Strictly `meta` (compile-time only): zero runtime dependencies, zero extra axioms.
 -/
@@ -67,13 +68,21 @@ structure StateBitLayout where
   fields     : Array FieldBitLayout
   deriving Repr, Inhabited
 
+/-- Extract elements of a closed `List Type` expression (e.g. `State.Label.toDomain f`). -/
+partial def listExprToArray? (e : Expr) : MetaM (Option (Array Expr)) := do
+  let e ← whnf e
+  if e.isAppOf ``List.nil then return some #[]
+  if let some (_, hd, tl) := e.app3? ``List.cons then
+    return (← listExprToArray? tl).map (#[hd] ++ ·)
+  return none
+
 /-- Minimum bits to represent `card` distinct values (`0 .. card-1`). -/
 def bitsForCard (card : Nat) : Nat :=
   if card <= 1 then 1 else Nat.log2 (card - 1) + 1
 
 /-- Compute `(card, bits)` for a concrete finite value type (`Bool`, `Fin n`, `Unit`, `Option`,
     finite set codomains `BitVecAsFinset`/`ArrayAsFinset`/`OrdList`/`OrdArray`, nullary enum
-    inductive, or flat structure of finite types). Returns `none` if unbounded. -/
+    inductive, or flat structure of finite types). Returns `none` if unbounded or `bits > 62`. -/
 partial def analyzeFiniteType (ty : Expr) : MetaM (Option FiniteTypeLayout) := do
   let tyR ← withTransparency .reducible <| whnf ty
   if let some name := tyR.getAppFn.constName? then
@@ -93,12 +102,14 @@ partial def analyzeFiniteType (ty : Expr) : MetaM (Option FiniteTypeLayout) := d
     return none
   if let some a := ty.app1? ``Option then
     let some la ← analyzeFiniteType a | return none
-    let c := la.card + 1
-    return some { card := c, bits := bitsForCard c }
+    -- Matches `BitCodec.option`: `none ↦ 0`, `some a ↦ encode a + 1` in `la.bits + 1` bits.
+    let bits := la.bits + 1
+    return if bits <= 62 then some { card := la.card + 1, bits } else none
   if let some (a, b) := ty.app2? ``Prod then
     let some la ← analyzeFiniteType a | return none
     let some lb ← analyzeFiniteType b | return none
-    return some { card := la.card * lb.card, bits := la.bits + lb.bits }
+    let bits := la.bits + lb.bits
+    return if bits <= 62 then some { card := la.card * lb.card, bits } else none
   let some name := ty.getAppFn.constName? | return none
   let env ← getEnv
   let some (.inductInfo ind) := env.find? name | return none
@@ -110,6 +121,7 @@ partial def analyzeFiniteType (ty : Expr) : MetaM (Option FiniteTypeLayout) := d
     return some { card := k, bits := bitsForCard k }
   if isStructure env name then
     let fields := getStructureFieldsFlattened env name (includeSubobjectFields := false)
+    if fields.isEmpty then return none
     return ← withLocalDeclD `_s ty fun s => do
       let mut totalCard := 1
       let mut totalBits := 0
@@ -119,10 +131,10 @@ partial def analyzeFiniteType (ty : Expr) : MetaM (Option FiniteTypeLayout) := d
         let some lf ← analyzeFiniteType fTy | return none
         totalCard := totalCard * lf.card
         totalBits := totalBits + lf.bits
-      return some { card := totalCard, bits := totalBits }
+      return if totalBits > 0 && totalBits <= 62 then some { card := totalCard, bits := totalBits } else none
   return none
 
-/-- Analyze a concrete Veil state field type. Returns `(domCard, elemBits)` or `none`. -/
+/-- Analyze a concrete Veil state field type (fallback when `(toDomain, toCodomain)` are unavailable). -/
 def analyzeFieldType (ty : Expr) : MetaM (Option (Nat × Nat)) := do
   let ty ← withTransparency .reducible <| whnf ty
   let args := ty.getAppArgs
@@ -193,7 +205,6 @@ private def solveForK (k : Nat) (widths : Array Nat) (order : Array Nat) : IO (O
         for b in [a + 1 : k] do
           solver.assertFormula (← tm.mkTerm .NOT #[← tm.mkTerm .AND #[row[a]!, row[b]!]])
       xs := xs.push row
-    -- Exact propositional Restricted Growth String symmetry breaking in descending-width order.
     if n > 0 then
       solver.assertFormula xs[order[0]!]![0]!
       if k > 1 && n > 1 then
@@ -205,7 +216,6 @@ private def solveForK (k : Nat) (widths : Array Nat) (order : Array Nat) : IO (O
             else
               let prevOr ← mkOrTerm tm <| (Array.range r).map fun q => xs[order[q]!]![lane - 1]!
               solver.assertFormula (← tm.mkTerm .IMPLIES #[xs[idxR]![lane]!, prevOr])
-    -- Capacity: `∑_i ite(x[i][lane], w_i, 0) ≤ 62` for each lane.
     for lane in [:k] do
       let mut terms : Array cvc5.Term := Array.mkEmpty n
       for i in [:n] do
@@ -245,29 +255,14 @@ def solveBitPacking (widths : Array Nat) (maxWords : Nat := 32) : MetaM (Option 
         return some (k, assign)
   return none
 
-/-- Compute a minimum-lane 62-bit packed layout for concrete Veil `State` type `stateTy`
-    (`K ∈ 1..maxWords`, default `32` = `1,984` bits). Wide fields (`elemBits ≤ 62`,
-    `domCard * elemBits > 62`) are split into non-straddling `≤ 62`-bit chunks of
-    `elemsPerChunk = 62 / elemBits` elements and packed by the same `cvc5` solver. -/
-def computeStateBitLayout (stateTy : Expr) (maxWords : Nat := 32) : MetaM (Option StateBitLayout) := do
-  let stateTy ← whnf stateTy
-  let some structName := stateTy.getAppFn.constName? | return none
-  let env ← getEnv
-  if !isStructure env structName then return none
-  let fieldNames := getStructureFieldsFlattened env structName (includeSubobjectFields := false)
-  let fieldSpecs? ← withLocalDeclD `_st stateTy fun dummy => do
-    let mut specs : Array (Name × Nat × Nat × Nat) := Array.mkEmpty fieldNames.size
-    for fname in fieldNames do
-      let fTy ← instantiateMVars (← inferType (← mkProjection dummy fname))
-      let some (domCard, elemBits) ← analyzeFieldType fTy | return none
-      if elemBits == 0 || elemBits > 62 then return none
-      specs := specs.push (fname, domCard, elemBits, domCard * elemBits)
-    return some specs
-  let some specs := fieldSpecs? | return none
+/-- Pack pre-computed `(fieldName, domCard, elemBits, totalBits)` field specs into 62-bit lanes. -/
+def packFieldSpecs (structName : Name) (specs : Array (Name × Nat × Nat × Nat))
+    (maxWords : Nat := 32) : MetaM (Option StateBitLayout) := do
   let mut itemWidths : Array Nat := Array.mkEmpty specs.size
   let mut itemElemMeta : Array (Nat × Nat × Nat) := Array.mkEmpty specs.size
   let mut fieldRanges : Array (Nat × Nat × Nat) := Array.mkEmpty specs.size
   for (_, domCard, elemBits, fBits) in specs do
+    if domCard == 0 || elemBits == 0 || elemBits > 62 then return none
     let startIdx := itemWidths.size
     if fBits <= 62 then
       itemWidths := itemWidths.push fBits
@@ -275,6 +270,7 @@ def computeStateBitLayout (stateTy : Expr) (maxWords : Nat := 32) : MetaM (Optio
       fieldRanges := fieldRanges.push (startIdx, 1, domCard)
     else
       let epc := 62 / elemBits
+      if epc == 0 then return none
       let nChunks := (domCard + epc - 1) / epc
       for c in [:nChunks] do
         let eStart := c * epc
@@ -302,5 +298,46 @@ def computeStateBitLayout (stateTy : Expr) (maxWords : Nat := 32) : MetaM (Optio
       domCard, elemBits, totalBits := fBits, elemsPerChunk := epc, chunks
     }
   return some { structName, numWords, totalBits, fields := layouts }
+
+/-- Compute the packed bit layout directly from Veil's `(State.Label.toDomain, State.Label.toCodomain)`
+    specification. Correctly distinguishes `individual s : BitVecAsFinset (Fin 64)` (domain `[]`,
+    codomain 64-bit finset → infeasible) from `relation r : Fin 64 → Bool` (domain `[Fin 64]`,
+    codomain `Bool` → 64×1b chunked), and supports every `FieldRepresentation` including `CanonicalField`. -/
+def computeStateBitLayoutFromSpec (structName labelConstName : Name) (domExpr codExpr : Expr)
+    (fieldNames : Array Name) (maxWords : Nat := 32) : MetaM (Option StateBitLayout) := do
+  let mut specs : Array (Name × Nat × Nat × Nat) := Array.mkEmpty fieldNames.size
+  for fname in fieldNames do
+    let ctor := mkConst (labelConstName ++ fname)
+    let some domList ← listExprToArray? (mkApp domExpr ctor) | return none
+    let mut domCard := 1
+    for dTy in domList do
+      let some ld ← analyzeFiniteType dTy | return none
+      if ld.card == 0 then return none
+      domCard := domCard * ld.card
+    let codTy ← instantiateMVars (mkApp codExpr ctor)
+    let some lv ← analyzeFiniteType codTy | return none
+    if lv.bits == 0 || lv.bits > 62 then return none
+    specs := specs.push (fname, domCard, lv.bits, domCard * lv.bits)
+  packFieldSpecs structName specs maxWords
+
+/-- Compute a minimum-lane 62-bit packed layout directly from a concrete Veil `State` structure type
+    (`K ∈ 1..maxWords`, default `32` = `1,984` bits). Prefer `computeStateBitLayoutFromSpec` when
+    `(toDomain, toCodomain)` are available. -/
+def computeStateBitLayout (stateTy : Expr) (maxWords : Nat := 32) : MetaM (Option StateBitLayout) := do
+  let stateTy ← whnf stateTy
+  let some structName := stateTy.getAppFn.constName? | return none
+  let env ← getEnv
+  if !isStructure env structName then return none
+  let fieldNames := getStructureFieldsFlattened env structName (includeSubobjectFields := false)
+  let fieldSpecs? ← withLocalDeclD `_st stateTy fun dummy => do
+    let mut specs : Array (Name × Nat × Nat × Nat) := Array.mkEmpty fieldNames.size
+    for fname in fieldNames do
+      let fTy ← instantiateMVars (← inferType (← mkProjection dummy fname))
+      let some (domCard, elemBits) ← analyzeFieldType fTy | return none
+      if elemBits == 0 || elemBits > 62 then return none
+      specs := specs.push (fname, domCard, elemBits, domCard * elemBits)
+    return some specs
+  let some specs := fieldSpecs? | return none
+  packFieldSpecs structName specs maxWords
 
 end Veil.ModelChecker.Packed

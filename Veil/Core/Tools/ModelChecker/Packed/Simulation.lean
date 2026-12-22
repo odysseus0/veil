@@ -4,26 +4,16 @@ public import Veil.Core.Tools.ModelChecker.TransitionSystem
 public import Veil.Core.Tools.ModelChecker.Packed.Engine
 
 /-!
-# Isabelle-Style Data Refinement & Simulation Theorems for Packed BFS
+# End-to-End Soundness & Refinement Theorem for Packed BFS (`PackedK`, all `K ≥ 1`)
 
 Pure Lean 4, zero `unsafe`, zero `sorry`, strictly 3 axioms (`propext`, `Classical.choice`, `Quot.sound`).
-Connects any `PackedKModel` (for all `K ≥ 1`) to Veil's `RelationalTransitionSystem.reachable`
-via a forward simulation (`encode`, `init_ok`, `step_ok`, `inv_ok`).
+Connects `runPackedKSeq` directly to Veil's `RelationalTransitionSystem.reachable` via forward
+simulation (`PackedKRefinement`) and the kernel-checked BFS invariant theorem `runPackedKSeq_sound`.
 -/
 
 @[expose] public section
 
 namespace Veil.ModelChecker.Packed
-
-/-- Reachability of the packed `K`-word transition system. -/
-inductive PackedK.reachable {Ctx : Type} [PackedKModel Ctx] (ctx : Ctx) : PackedK → Prop where
-  | init {p : PackedK} :
-      p ∈ (PackedKModel.initStates ctx).toList →
-      PackedK.reachable ctx p
-  | step {p p' : PackedK} :
-      PackedK.reachable ctx p →
-      p' ∈ (PackedKModel.expand (fun acc x => acc.push x) ctx p #[]).toList →
-      PackedK.reachable ctx p'
 
 /-- Forward simulation witness from a Veil `RelationalTransitionSystem` to a `PackedKModel`. -/
 structure PackedKRefinement {ρ σ l Ctx : Type} [PackedKModel Ctx]
@@ -44,14 +34,19 @@ theorem PackedKRefinement.reachable_sound {ρ σ l Ctx : Type} [PackedKModel Ctx
   | init s _ hinit => exact PackedK.reachable.init (ref.init_ok s hinit)
   | step s s' _ hnext ih => exact PackedK.reachable.step ih (ref.step_ok s s' hnext)
 
-/-- Safety transfer: if all reachable packed states satisfy `checkInv`, then all reachable
-    abstract Veil states satisfy `inv`. -/
-theorem PackedKRefinement.safety_of_packed {ρ σ l Ctx : Type} [PackedKModel Ctx]
+/-- **End-to-end safety theorem**: if `runPackedKSeq` terminates cleanly (`safe = true` and
+    `capped = false`, i.e. empty frontier) on a lawful `PackedKModel` simulating `sys`, then
+    every reachable abstract Veil state satisfies `inv`. -/
+theorem PackedKRefinement.safety_of_packed {ρ σ l Ctx : Type}
+    [PackedKModel Ctx] [LawfulPackedKModel Ctx]
     {sys : Veil.RelationalTransitionSystem ρ σ l} {th : ρ} {ctx : Ctx} {inv : σ → Prop}
     (ref : PackedKRefinement sys th ctx inv)
-    (hpacked : ∀ p, PackedK.reachable ctx p → PackedKModel.checkInv ctx p = true) :
+    (maxStates initPow2 maxLevels : Nat)
+    (hsafe : (runPackedKSeq ctx maxStates initPow2 maxLevels).safe = true)
+    (huncapped : (runPackedKSeq ctx maxStates initPow2 maxLevels).capped = false) :
     ∀ s, sys.reachable th s → inv s := by
   intro s hreach
-  exact ref.inv_ok s (hpacked (ref.encode s) (ref.reachable_sound s hreach))
+  exact ref.inv_ok s (runPackedKSeq_sound ctx maxStates initPow2 maxLevels hsafe huncapped
+    (ref.encode s) (ref.reachable_sound s hreach))
 
 end Veil.ModelChecker.Packed

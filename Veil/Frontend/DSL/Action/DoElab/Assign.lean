@@ -360,13 +360,12 @@ can safely appear in several generated positions.
 The target's arguments are split at the component's arity into domain
 coordinates and a codomain residue, from which the two halves of the update
 are built: `mkAssignmentPattern` (which entries change) and
-`mkAssignmentReplacement` (the value they receive). The field's new value,
-`(fieldRepresentation _).setSingle pattern replacement __veil_state.f`, is
-computed from the concrete value of `f` in the state the statement executes in
-(`currentStateField`) and bound once as an
-implementation-detail `let`, so the write itself stays a trivial structure
-update the WP simplifier can digest (via `VeilM.wp_modify`/`wp_modify'`):
-`modify fun st => { st with f := __veil_bind_f }`.
+`mkAssignmentReplacement` (the value they receive). The write is emitted as
+`modify (Veil.StateAccess.setField State.Label.f pattern replacement)`, which
+unfolds via `instStateAccessState` (tagged `@[wpSimp, actSimp, nextSimp, invSimp]`)
+to `{ st with f := (fieldRepresentation f).setSingle pattern replacement st.f }`
+for WP/VC proofs and concrete extraction, while remaining polymorphic over
+alternative `StateAccess` carriers such as `PackedK`.
 
 The statement produces no value (its write is a `modify`, which returns
 `PUnit`), and the returned expression is the entire remaining block: the
@@ -510,8 +509,9 @@ private def elabLocalReassignArrow (stx : DoElem) (dec : DoElemCont) : DoElabM E
 /- NOTE: `lhs ← rhs` means `lhs := (← rhs)`. The RHS and its
 arguments, like a type ascription on the target, are elaborated under this
 statement's opening, that is, on the pre-call state. The target's
-index terms (e.g., `a` in `r a ← f x`), as well as the concrete value the written value is built
-from (`currentStateField`), are compiled under a fresh opening of the post-call state (`withArrowResult`),
+index terms (e.g., `a` in `r a ← f x`) and the state update itself
+(`modify (Veil.StateAccess.setField …)`) are compiled under a fresh opening
+of the post-call state (`withArrowResult`),
 since the call may have modified the component or a component an index
 depends on. This is the order Lean's lifting of `(← rhs)` out of a statement
 produces, and Ivy's: `a(i) := f(x)` is `local tmp { call tmp := f(x); a(i) := tmp }`. -/

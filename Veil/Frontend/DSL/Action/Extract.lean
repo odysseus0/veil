@@ -7,6 +7,7 @@ public import Veil.Core.Tools.ModelChecker.TransitionSystem
 public import Veil.Frontend.DSL.Action.Semantics.WP
 
 public import Veil.Frontend.DSL.State.Types
+public import Veil.Frontend.DSL.State.StateAccess
 
 public section
 
@@ -45,6 +46,34 @@ private def getLocalDSimpTargets (a b : Expr) : Array Name := Id.run do
   if let some nm := a.getAppFn.constName? then res := res.push nm
   if let some nm := b.getAppFn.constName? then res := res.push nm
   pure res
+
+private def isStateAccessStateInst (inst : Expr) : Option Name :=
+  match inst.getAppFn.constName? with
+  | some (n@(.str _ "instStateAccessState")) => some n
+  | _ => none
+
+dsimproc_decl simpStateAccess (_) := fun e => do
+  let fn := e.getAppFn
+  if fn.isConstOf ``Veil.StateAccess.getField then
+    let args := e.getAppArgs
+    if args.size == 7 then
+      let some instName := isStateAccessStateInst args[4]! | return .continue
+      let res ← Veil.Simp.dsimp #[``Veil.StateAccess.getField, instName] {} e
+      return .visit res.expr
+  else if fn.isConstOf ``Veil.StateAccess.setField then
+    let args := e.getAppArgs
+    if args.size == 8 then
+      let some instName := isStateAccessStateInst args[4]! | return .continue
+      let body ← withLocalDeclD `st args[3]! fun st => do
+        let app := mkApp e st
+        let res ← Veil.Simp.dsimp #[``Veil.StateAccess.setField, instName] {} app
+        mkLambdaFVars #[st] res.expr
+      return .visit body
+    else if args.size == 9 then
+      let some instName := isStateAccessStateInst args[4]! | return .continue
+      let res ← Veil.Simp.dsimp #[``Veil.StateAccess.setField, instName] {} e
+      return .visit res.expr
+  return .continue
 
 dsimproc_decl simpFieldRepresentationGet (Veil.FieldRepresentation.get _) := fun e => do
   let_expr FieldRepresentation.get a b c inst d := e | return .done e
@@ -202,7 +231,8 @@ scoped elab "veil_dsimp_decidable_instances_before_extraction" : tactic => withM
     if ltype.getForallBody.isAppOfArity ``Decidable 1 then
       targets := targets.push (mkIdent ldecl.userName)
   if targets.isEmpty then return
-  let simps := #[``Preprocessing.simpFieldRepresentationSetSingle, ``Preprocessing.simpFieldRepresentationGet].map Lean.mkIdent
+  let simps := #[``Preprocessing.simpStateAccess, ``Preprocessing.simpFieldRepresentationSetSingle,
+    ``Preprocessing.simpFieldRepresentationGet].map Lean.mkIdent
   evalTactic <| ← `(tactic| dsimp -$(mkIdent `failIfUnchanged) only [$[$simps:ident],*] at $targets:ident* )
 
 /-- `veil_dsimp_field_reads% t` simplifies the field reads in `t`, instance
@@ -217,7 +247,8 @@ the representation of field `f` and go through its generic `get` every time
 the condition is checked. -/
 macro (name := dsimpFieldReadsStx) "veil_dsimp_field_reads% " t:term : term =>
   `(veil_dsimp% -$(mkIdent `zeta) +$(mkIdent `instances)
-    [$(mkIdent ``Preprocessing.simpFieldRepresentationGet)] $t)
+    [$(mkIdent ``Preprocessing.simpStateAccess),
+     $(mkIdent ``Preprocessing.simpFieldRepresentationGet)] $t)
 
 open Tactic in
 /--
@@ -273,7 +304,8 @@ where
   -- `+instances`: the `Decidable` instances synthesized inside the action (e.g.
   -- for `require` on a ghost relation) read fields too
   `(veil_dsimp% -$(mkIdent `zeta) -$(mkIdent `failIfUnchanged) +$(mkIdent `instances)
-    [$(mkIdent ``Preprocessing.simpFieldRepresentationSetSingle),
+    [$(mkIdent ``Preprocessing.simpStateAccess),
+    $(mkIdent ``Preprocessing.simpFieldRepresentationSetSingle),
     $(mkIdent ``Preprocessing.simpFieldRepresentationGet),
     $(mkIdent `Veil.VeilM.returnUnit),
     $[$extraDsimpsForSpecialize:ident],*]
@@ -571,11 +603,12 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
           let aVal := pArgs[2]!
           let x'Val := pArgs[3]!
           let newSt ← mkAppOptM ``setIn #[τ, σ, instSub, x'Val, st]
-          let rs' := mkApp2 (k.beta #[aVal]) rd newSt
-          let (res, prf) ← pushFoldMultiExec κ κᵣ σ α β rs' l acc onS onF
-          let res' ← mkLetFVars #[sFV] res (usedLetOnly := false) (generalizeNondepLet := false)
-          let prf' ← mkLetFVars #[sFV] prf (usedLetOnly := false) (generalizeNondepLet := false)
-          return (res', prf')
+          withLetDecl `st' σ newSt fun st'FV => do
+            let rs' := mkApp2 (k.beta #[aVal]) rd st'FV
+            let (res, prf) ← pushFoldMultiExec κ κᵣ σ α β rs' l acc onS onF
+            let res' ← mkLetFVars #[sFV, st'FV] res (usedLetOnly := false) (generalizeNondepLet := false)
+            let prf' ← mkLetFVars #[sFV, st'FV] prf (usedLetOnly := false) (generalizeNondepLet := false)
+            return (res', prf')
   -- 5. `MonadFlatMap'.opMap xs f rd st` -> `xs.foldl (fun acc x => foldMultiExec (f x rd st) ...) acc`
   if rs.isAppOfArity ``MonadFlatMap'.opMap 8 then
     let args := rs.getAppArgs
@@ -688,6 +721,96 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
       let p01 ← mkEqTrans p0 p1
       let (finalRes, p2) ← simplifyFoldl xs g' acc
       return (finalRes, ← mkEqTrans p01 p2)
+    -- 6h. `(m1 >>= k1) >>= k2` -> `m1 >>= fun x => k1 x >>= k2`
+    if mx.isAppOfArity ``Bind.bind 6 then
+      let bArgs := mx.getAppArgs
+      let m1 := bArgs[4]!
+      let k1 := bArgs[5]!
+      try
+        let p0 ← mkAppM `Veil.Extract.foldMultiExec_bind_assoc #[m1, k1, k, rd, st, l, acc, onS, onF]
+        let α1 := bArgs[2]!
+        let k12 ← withLocalDeclD `x α1 fun xFV => do
+          let inner ← mkAppM ``Bind.bind #[k1.beta #[xFV], k]
+          mkLambdaFVars #[xFV] inner
+        let nextRs ← mkAppM ``Bind.bind #[m1, k12]
+        let nextRs := mkApp2 nextRs rd st
+        let (res, p1) ← pushFoldMultiExec κ κᵣ σ α β nextRs l acc onS onF
+        return (res, ← mkEqTrans p0 p1)
+      catch _ =>
+        pure ()
+    -- 6i. `getThen k1 >>= k2` -> `let x := getFrom st; (k1 x >>= k2) rd st`
+    if mx.isAppOfArity `Veil.Extract.VeilMultiExecM.getThen 8 then
+      let gArgs := mx.getAppArgs
+      let τ := gArgs[4]!
+      let instSub := gArgs[6]!
+      let k1 := gArgs[7]!
+      let getVal ← mkAppOptM ``getFrom #[τ, σ, instSub, st]
+      let xName := match k1 with | .lam n _ _ _ => n | _ => `x
+      return ← withLetDecl xName τ getVal fun xFV => do
+        let rs' := mkAppN rs.getAppFn (args.set! 4 (k1.beta #[xFV]))
+        let (res, prf) ← pushFoldMultiExec κ κᵣ σ α β rs' l acc onS onF
+        let res' ← mkLetFVars #[xFV] res (usedLetOnly := false) (generalizeNondepLet := false)
+        let prf' ← mkLetFVars #[xFV] prf (usedLetOnly := false) (generalizeNondepLet := false)
+        return (res', prf')
+    -- 6j. `readThen k1 >>= k2` -> `let x := readFrom rd; (k1 x >>= k2) rd st`
+    if mx.isAppOfArity `Veil.Extract.VeilMultiExecM.readThen 8 then
+      let rArgs := mx.getAppArgs
+      let ρ := rArgs[2]!
+      let ρ' := rArgs[4]!
+      let instSub := rArgs[6]!
+      let k1 := rArgs[7]!
+      let readVal ← mkAppOptM ``readFrom #[ρ', ρ, instSub, rd]
+      let xName := match k1 with | .lam n _ _ _ => n | _ => `x
+      return ← withLetDecl xName ρ' readVal fun xFV => do
+        let rs' := mkAppN rs.getAppFn (args.set! 4 (k1.beta #[xFV]))
+        let (res, prf) ← pushFoldMultiExec κ κᵣ σ α β rs' l acc onS onF
+        let res' ← mkLetFVars #[xFV] res (usedLetOnly := false) (generalizeNondepLet := false)
+        let prf' ← mkLetFVars #[xFV] prf (usedLetOnly := false) (generalizeNondepLet := false)
+        return (res', prf')
+    -- 6k. `modifyGetThen f k1 >>= k2` when `f = fun s => (a, s')`
+    if mx.isAppOfArity `Veil.Extract.VeilMultiExecM.modifyGetThen 10 then
+      let mArgs := mx.getAppArgs
+      let τ := mArgs[4]!
+      let instSub := mArgs[7]!
+      let f := mArgs[8]!
+      let k1 := mArgs[9]!
+      if let .lam sName _ fBody _ := f then
+        if fBody.isAppOfArity ``Prod.mk 4 then
+          let getVal ← mkAppOptM ``getFrom #[τ, σ, instSub, st]
+          return ← withLetDecl sName τ getVal fun sFV => do
+            let prodExpr := fBody.instantiate1 sFV
+            let pArgs := prodExpr.getAppArgs
+            let aVal := pArgs[2]!
+            let x'Val := pArgs[3]!
+            let newSt ← mkAppOptM ``setIn #[τ, σ, instSub, x'Val, st]
+            withLetDecl `st' σ newSt fun st'FV => do
+              let rs' := mkAppN rs.getAppFn ((args.set! 4 (k1.beta #[aVal])).set! 7 st'FV)
+              let (res, prf) ← pushFoldMultiExec κ κᵣ σ α β rs' l acc onS onF
+              let res' ← mkLetFVars #[sFV, st'FV] res (usedLetOnly := false) (generalizeNondepLet := false)
+              let prf' ← mkLetFVars #[sFV, st'FV] prf (usedLetOnly := false) (generalizeNondepLet := false)
+              return (res', prf')
+    -- 6l. `MonadFlatMapGo.go (modifyGet f) >>= k2` when `f = fun s => (a, s')`
+    if mx.isAppOfArity ``MonadFlatMapGo.go 5 then
+      let inner := mx.getAppArgs[4]!.headBeta
+      if inner.isAppOfArity ``MonadState.modifyGet 5 then
+        let mgArgs := inner.getAppArgs
+        let f := mgArgs[4]!
+        if let .lam sName sTy fBody _ := f then
+          if fBody.isAppOfArity ``Prod.mk 4 then
+            if let .some instSub ← trySynthInstance (← mkAppM ``IsSubStateOf #[sTy, σ]) then
+              let getVal ← mkAppOptM ``getFrom #[sTy, σ, instSub, st]
+              return ← withLetDecl sName sTy getVal fun sFV => do
+                let prodExpr := fBody.instantiate1 sFV
+                let pArgs := prodExpr.getAppArgs
+                let aVal := pArgs[2]!
+                let x'Val := pArgs[3]!
+                let newSt ← mkAppOptM ``setIn #[sTy, σ, instSub, x'Val, st]
+                withLetDecl `st' σ newSt fun st'FV => do
+                  let nextRs := mkApp2 (k.beta #[aVal]) rd st'FV
+                  let (res, prf) ← pushFoldMultiExec κ κᵣ σ α β nextRs l acc onS onF
+                  let res' ← mkLetFVars #[sFV, st'FV] res (usedLetOnly := false) (generalizeNondepLet := false)
+                  let prf' ← mkLetFVars #[sFV, st'FV] prf (usedLetOnly := false) (generalizeNondepLet := false)
+                  return (res', prf')
   -- 7. Top-level `ite` / `dite` (bare or applied to `rd st`)
   if rs.isAppOfArity ``ite 5 then
     let iArgs := rs.getAppArgs
@@ -769,7 +892,7 @@ private partial def pushFoldMultiExec (κ κᵣ σ α β rs l acc onS onF : Expr
   let orig := mkFold rs acc
   return (orig, ← mkEqRefl orig)
 
-private def streamFoldMultiExec (e : Expr) : MetaM (Expr × Expr) := do
+def streamFoldMultiExec (e : Expr) : MetaM (Expr × Expr) := do
   if e.isAppOfArity `Veil.Extract.foldMultiExec 10 then
     let args := e.getAppArgs
     pushFoldMultiExec args[0]! args[1]! args[2]! args[3]! args[4]!
@@ -1096,6 +1219,18 @@ depend on its binder. -/
 
 @[multiExtractSimp] theorem readThen_const [IsSubReaderOf ρ' ρ]
     (k : VeilMultiExecM κ ε ρ σ α) : readThen (ρ' := ρ') (fun _ => k) = k := rfl
+
+theorem getThen_bind [IsSubStateOf τ σ]
+    (k1 : τ → VeilMultiExecM κ ε ρ σ β) (k2 : β → VeilMultiExecM κ ε ρ σ α) :
+    (getThen k1 >>= k2) = getThen (fun x => k1 x >>= k2) := rfl
+
+theorem readThen_bind [IsSubReaderOf ρ' ρ]
+    (k1 : ρ' → VeilMultiExecM κ ε ρ σ β) (k2 : β → VeilMultiExecM κ ε ρ σ α) :
+    (readThen k1 >>= k2) = readThen (fun x => k1 x >>= k2) := rfl
+
+theorem modifyGetThen_bind [IsSubStateOf τ σ] (f : τ → β × τ)
+    (k1 : β → VeilMultiExecM κ ε ρ σ γ) (k2 : γ → VeilMultiExecM κ ε ρ σ α) :
+    (modifyGetThen f k1 >>= k2) = modifyGetThen f (fun x => k1 x >>= k2) := rfl
 
 -- Using `let` to avoid duplicating the expression in `k`
 @[multiExtractSimp] theorem pure_bind (x : β) (k : β → VeilMultiExecM κ ε ρ σ α) :
@@ -1482,6 +1617,16 @@ theorem foldMultiExec_opMap {κ κᵣ ρ σ τ α β : Type}
     foldMultiExec (MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κᵣ Int ρ σ) xs f rd st) l acc onS onF =
       xs.foldl (fun acc x => foldMultiExec (f x rd st) l acc onS onF) acc :=
   foldMultiExec_flatMap xs (fun x => f x rd st) l acc onS onF
+
+theorem foldMultiExec_bind_assoc {κ κᵣ ρ σ α₁ α₂ α β : Type}
+    (m : Veil.VeilMultiExecM κᵣ Int ρ σ α₁)
+    (f : α₁ → Veil.VeilMultiExecM κᵣ Int ρ σ α₂)
+    (g : α₂ → Veil.VeilMultiExecM κᵣ Int ρ σ Unit)
+    (rd : ρ) (st : σ) (l : κ) (acc : FoldAcc α β)
+    (onS : Nat → α → κ → σ → α) (onF : β → Veil.FailedTransition κ Int σ → β) :
+    foldMultiExec (((m >>= f) >>= g) rd st) l acc onS onF =
+      foldMultiExec ((m >>= fun x => f x >>= g) rd st) l acc onS onF := by
+  rw [bind_assoc]
 
 theorem foldMultiExec_opMap_bind {κ κᵣ ρ σ τ γ α β : Type}
     (xs : List τ) (f : τ → Veil.VeilMultiExecM κᵣ Int ρ σ γ)

@@ -2,6 +2,7 @@ module
 
 public import Veil
 public meta import Veil.Core.Tools.ModelChecker.Packed.Bridge
+public import Veil.Core.Tools.ModelChecker.Packed.Simulation
 public import Examples.TLA.TwoPhaseCommit
 public import Examples.TLA.German
 public import Examples.LivenessMC.TLAPlus.DiningPhilosophers
@@ -849,6 +850,280 @@ set_option veil.modelChecker.packed false in
 
 end SCPExecMC
 
+-- 4g. [P0 #1] Non-zero `Inhabited.default` regression: unassigned `cfg 1` keeps `armed := true`
+veil module NonZeroDefaultMC
+
+@[veil_decl] structure Cfg where
+  armed : Bool := true
+
+function cfg : Fin 2 → Cfg
+individual fired : Bool
+
+#gen_state
+
+after_init {
+  -- Leave `cfg 1` unassigned so it inherits `Inhabited.default` (`armed := true`)
+  cfg ⟨0, by decide⟩ := { armed := false }
+  fired := false
+}
+
+action fire (i : Fin 2) {
+  require (cfg i).armed
+  fired := true
+}
+
+safety [never_fired] ¬ fired
+
+#gen_spec
+
+/--
+trace: [veil.packed] auto-dispatched #model_check to PackedK (K=1) (3 bits)
+---
+error: ❌ Violation: safety_failure (violates: never_fired)
+  State 0 (via init):
+    cfg = {0 ↦ { armed := false }}
+    fired = false
+  State 1 (via fire(i=1)):
+    cfg = {0 ↦ { armed := false }}
+    fired = true
+-/
+#guard_msgs in
+set_option trace.veil.packed true in
+#model_check interpreted {} {} (sequential := true)
+
+/--
+error: ❌ Violation: safety_failure (violates: never_fired)
+  State 0 (via init):
+    cfg = {0 ↦ { armed := false }}
+    fired = false
+  State 1 (via fire(i=1)):
+    cfg = {0 ↦ { armed := false }}
+    fired = true
+-/
+#guard_msgs in
+#model_check compiled {} {} (sequential := true)
+
+/--
+error: ❌ Violation: safety_failure (violates: never_fired)
+  State 0 (via init):
+    cfg = {0 ↦ { armed := false }}
+    fired = false
+  State 1 (via fire(i=1)):
+    cfg = {0 ↦ { armed := false }}
+    fired = true
+-/
+#guard_msgs in
+set_option veil.modelChecker.packed false in
+#model_check interpreted {} {} (sequential := true)
+
+end NonZeroDefaultMC
+
+-- 4h. [P0 #2] `BitCodec.option` over flat struct auto-dispatches cleanly to `PackedK`
+veil module OptionFlatPackedMC
+
+@[veil_decl] structure FlatPkt where
+  tag : Fin 4
+  ok  : Bool
+
+function slot : Fin 2 → Option FlatPkt
+
+#gen_state
+
+after_init {
+  slot I := none
+}
+
+action put (i : Fin 2) (t : Fin 4) {
+  require slot i = none
+  slot i := some { tag := t, ok := true }
+}
+
+action drop (i : Fin 2) {
+  require (slot i).isSome
+  slot i := none
+}
+
+invariant [all_some_ok] ∀ i p, slot i = some p → p.ok
+
+#gen_spec
+
+/--
+trace: [veil.packed] auto-dispatched #model_check to PackedK (K=1) (8 bits)
+---
+info: ✅ No violation (explored 25 states)
+-/
+#guard_msgs in
+set_option trace.veil.packed true in
+#model_check interpreted {} {} (sequential := true)
+
+/-- info: ✅ No violation (explored 25 states) -/
+#guard_msgs in
+set_option veil.modelChecker.packed false in
+#model_check interpreted {} {} (sequential := true)
+
+end OptionFlatPackedMC
+
+-- 4i. [P0 #2] `Option RawPacket` (no `FinEncodable`) rolls back cleanly with ZERO `sorry` errors
+public inductive RawPacket
+  | p0
+  | p1
+deriving DecidableEq, Repr, Inhabited, Hashable, Lean.ToJson
+
+veil module OptionRawFallbackMC
+
+function slot : Fin 2 → Option RawPacket
+
+#gen_state
+
+after_init {
+  slot I := none
+}
+
+action put (i : Fin 2) {
+  require slot i = none
+  slot i := some RawPacket.p0
+}
+
+invariant [never_p1] ∀ i, slot i ≠ some RawPacket.p1
+
+#gen_spec
+
+/-- info: ✅ No violation (explored 4 states) -/
+#guard_msgs in
+#model_check interpreted {} {} (sequential := true)
+
+end OptionRawFallbackMC
+
+-- 4j. [P0 #2 & P1 #5] `individual s : BitVecAsFinset (Fin 64)` (> 62b element) falls back with ZERO `sorry`
+veil module WideIndividualFinsetFallbackMC
+
+individual s : Veil.BitVecAsFinset (Fin 64)
+
+#gen_state
+
+after_init {
+  s := Veil.BitVecAsFinset.empty
+}
+
+action add0 {
+  s := s.insert ⟨0, by decide⟩
+}
+
+invariant [bounded] s.card ≤ 1
+
+#gen_spec
+
+/--
+trace: [veil.packed] packed auto-dispatch falling back to generic engine: state type is unbounded or infeasible for packed layout; use generic engine
+---
+info: ✅ No violation (explored 2 states)
+-/
+#guard_msgs in
+set_option trace.veil.packed true in
+#model_check interpreted {} {} (sequential := true)
+
+end WideIndividualFinsetFallbackMC
+
+-- 4k. [P1 #5] `CanonicalField` auto-dispatches cleanly to `PackedK` via `(toDomain, toCodomain)`
+veil module CanonicalFieldPackedMC
+
+type node
+relation r : node → Bool
+function f : node → Fin 3
+
+veil_set_field_representation relation Veil.CanonicalField
+veil_set_field_representation function Veil.CanonicalField
+
+#gen_state
+
+after_init {
+  r N := false
+  f N := 0
+}
+
+action bump (n : node) {
+  r n := true
+  f n := if f n = 2 then 0 else f n + 1
+}
+
+invariant [safe] ∀ n, f n ≠ 0 → r n
+
+#gen_spec
+
+/--
+trace: [veil.packed] auto-dispatched #model_check to PackedK (K=1) (6 bits)
+---
+info: ✅ No violation (explored 16 states)
+-/
+#guard_msgs in
+set_option trace.veil.packed true in
+#model_check interpreted { node := Fin 2 } {} (sequential := true)
+
+/-- info: ✅ No violation (explored 16 states) -/
+#guard_msgs in
+set_option veil.modelChecker.packed false in
+#model_check interpreted { node := Fin 2 } {} (sequential := true)
+
+end CanonicalFieldPackedMC
+
+-- 4l. [P1 #6] Macro hygiene (`mkFreshUserName` prevents `_veil_packed_*` collision on macro-expanded `#model_check`s)
+veil module MacroHygieneMC
+
+individual x : Fin 3
+
+#gen_state
+
+after_init { x := 0 }
+action inc { require x < 2; x := x + 1 }
+invariant x ≤ 2
+
+#gen_spec
+
+macro "double_packed_mc" : command => `(
+  #model_check interpreted {} {} (sequential := true)
+  #model_check interpreted {} {} (sequential := true)
+)
+
+/--
+info: ✅ No violation (explored 3 states)
+---
+info: ✅ No violation (explored 3 states)
+-/
+#guard_msgs in
+double_packed_mc
+
+end MacroHygieneMC
+
+-- 4m. [P1 #6] `assert`-bearing action falls back cleanly in `#model_check` and is rejected by default in `#veil_pack_model`
+veil module AssertFallbackMC
+
+individual x : Fin 3
+
+#gen_state
+
+after_init { x := 0 }
+
+action guardedAssert {
+  require x = 0
+  assert x = 0
+  x := 1
+}
+
+invariant true
+
+#gen_spec
+
+/--
+trace: [veil.packed] packed auto-dispatch falling back to generic engine: model contains assertions in AssertFallbackMC.guardedAssert.ext; falling back to generic engine
+---
+info: ✅ No violation (explored 2 states)
+-/
+#guard_msgs in
+set_option trace.veil.packed true in
+#model_check interpreted {} {} (sequential := true)
+
+end AssertFallbackMC
+
 -- 5. Axiom audit on generated packed model defs for unmodified Veil modules
 @[expose] public section
 namespace VeilTest.PackedAxiomAudit
@@ -1196,7 +1471,166 @@ info: [veil_pack_model] derived AuditSCP4Wide : PackedKModel (K=7) (376 bits, ke
 /-- info: 'VeilTest.PackedAxiomAudit.AuditSCP4Wide.checkInvPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms AuditSCP4Wide.checkInvPacked
+
+-- Kernel-checked `LawfulStateAccess` instance synthesis & 3-axiom audit on wide K=7 `AuditSCP4Wide`
+example : Veil.LawfulStateAccess
+    (SCPExecMC.State.Label.toDomain (Fin 2) (Fin 4) (Veil.MinQuorum (Fin 4)) (Fin 2))
+    (SCPExecMC.State.Label.toCodomain (Fin 2) (Fin 4) (Veil.MinQuorum (Fin 4)) (Fin 2))
+    PackedK := inferInstance
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditSCP4Wide.instStateAccess.lawful' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditSCP4Wide.instStateAccess.lawful
 end AuditSCP4
+
+-- 6. Kernel-checked `LawfulStateAccess` instance & 3-axiom verification on Tpc3, German22, Dining5, PaxosFirstOrder, Tpc32, Dining30
+example : Veil.LawfulStateAccess
+    (TwoPhaseCommit.State.Label.toDomain (Fin 3) RMSt TMSt)
+    (TwoPhaseCommit.State.Label.toCodomain (Fin 3) RMSt TMSt)
+    PackedK := inferInstance
+
+example : Veil.LawfulStateAccess
+    (GermanCacheCoherence.State.Label.toDomain GCache GMsg (Fin 2) (Fin 2))
+    (GermanCacheCoherence.State.Label.toCodomain GCache GMsg (Fin 2) (Fin 2))
+    PackedK := inferInstance
+
+example : Veil.LawfulStateAccess
+    (DiningPhilosophers.State.Label.toDomain (Fin 5) DPc)
+    (DiningPhilosophers.State.Label.toCodomain (Fin 5) DPc)
+    PackedK := inferInstance
+
+example : Veil.LawfulStateAccess
+    (PaxosFirstOrderMC.State.Label.toDomain (Fin 3) (Fin 2) (Veil.MinQuorum (Fin 3)) (Fin 2))
+    (PaxosFirstOrderMC.State.Label.toCodomain (Fin 3) (Fin 2) (Veil.MinQuorum (Fin 3)) (Fin 2))
+    PackedK := inferInstance
+
+example : Veil.LawfulStateAccess
+    (TwoPhaseCommit.State.Label.toDomain (Fin 32) RMSt TMSt)
+    (TwoPhaseCommit.State.Label.toCodomain (Fin 32) RMSt TMSt)
+    PackedK := inferInstance
+
+example : Veil.LawfulStateAccess
+    (DiningPhilosophers.State.Label.toDomain (Fin 30) DPc)
+    (DiningPhilosophers.State.Label.toCodomain (Fin 30) DPc)
+    PackedK := inferInstance
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditTpc3.instStateAccess.lawful' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditTpc3.instStateAccess.lawful
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditGerman22.instStateAccess.lawful' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditGerman22.instStateAccess.lawful
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining5.instStateAccess.lawful' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditDining5.instStateAccess.lawful
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditPaxosFol3.instStateAccess.lawful' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditPaxosFol3.instStateAccess.lawful
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditTpc32.instStateAccess.lawful' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditTpc32.instStateAccess.lawful
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining30.instStateAccess.lawful' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms AuditDining30.instStateAccess.lawful
+
+-- 7. End-to-end soundness theorem chain & `FlatPackedKSet` / `BitCodec.option` 3-axiom audits
+/-- info: 'Veil.ModelChecker.Packed.BitCodec.option' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Veil.ModelChecker.Packed.BitCodec.option
+
+/-- info: 'Veil.ModelChecker.Packed.FlatPackedKSet.contains_empty' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Veil.ModelChecker.Packed.FlatPackedKSet.contains_empty
+
+/-- info: 'Veil.ModelChecker.Packed.FlatPackedKSet.contains_insert_self' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Veil.ModelChecker.Packed.FlatPackedKSet.contains_insert_self
+
+/-- info: 'Veil.ModelChecker.Packed.FlatPackedKSet.contains_insert_of_contains' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Veil.ModelChecker.Packed.FlatPackedKSet.contains_insert_of_contains
+
+/-- info: 'Veil.ModelChecker.Packed.runPackedKSeq_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Veil.ModelChecker.Packed.runPackedKSeq_sound
+
+/-- info: 'Veil.ModelChecker.Packed.PackedKRefinement.safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Veil.ModelChecker.Packed.PackedKRefinement.safety_of_packed
+
+-- 8. [P0 #3] `res.capped`, `maxLevels` exhaustion, `cancelToken`, and `thresholdToParallel` contracts
+meta section EngineContracts
+structure ChainCtx where
+  bound : Nat
+
+instance : PackedKModel ChainCtx where
+  numWords := 1
+  initStates _ := #[⟨#[0]⟩]
+  checkInv _ _ := true
+  checkTerm _ _ := true
+  expand emit ctx p acc :=
+    let x := (p.getWord 0).toNat
+    let acc := if x + 1 < ctx.bound then emit acc ⟨#[x + 1]⟩ else acc
+    if x + 2 < ctx.bound then emit acc ⟨#[x + 2]⟩ else acc
+
+/-- info: engine contracts OK (capped=true, maxLevels=capped, cancelled=true, seq=40, promoted=40) -/
+#guard_msgs in
+#eval show IO Unit from do
+  let ctx : ChainCtx := ⟨40⟩
+  -- 1. Hitting `maxStates` sets `capped = true` and maps to `.earlyTermination (.reachedStateBound _)`
+  let rCap := runPackedKSeq ctx (maxStates := 5)
+  unless rCap.safe && rCap.capped do
+    throw <| IO.userError s!"expected safe=true capped=true on maxStates=5, got safe={rCap.safe} capped={rCap.capped}"
+  match packedResultToNoViolation (ρ := Unit) (σ := Unit) (κ := Unit) rCap with
+  | .noViolationFound _ (.earlyTermination (.reachedStateBound _)) => pure ()
+  | _ => throw <| IO.userError "packedResultToNoViolation returned exploredAllReachableStates on capped result!"
+  -- 2. Exhausting `maxLevels` on non-empty frontier MUST set `capped = true` (NEVER false-safe!)
+  let rLvl := runPackedKSeq ctx (maxStates := 0) (maxLevels := 2)
+  unless rLvl.safe && rLvl.capped do
+    throw <| IO.userError s!"expected safe=true capped=true on maxLevels=2, got safe={rLvl.safe} capped={rLvl.capped}"
+  -- 3. Cancellation via `shouldStop` returns `cancelled = true` and maps to `.cancelled`
+  let tok ← IO.CancelToken.new
+  tok.set
+  let rCan ← runPackedKIO ctx 0 (some { numSubTasks := 4, thresholdToParallel := 1 }) tok.isSet
+  unless rCan.cancelled do
+    throw <| IO.userError "expected cancelled=true when cancelToken is set"
+  match packedResultToNoViolation (ρ := Unit) (σ := Unit) (κ := Unit) rCan with
+  | .cancelled => pure ()
+  | _ => throw <| IO.userError "packedResultToNoViolation did not return .cancelled"
+  -- 4. `thresholdToParallel`: stay sequential when below threshold, promote to parallel when crossed
+  let rSeq ← runPackedKIO ctx 0 (some { numSubTasks := 8, thresholdToParallel := 1000 })
+  let rPar ← runPackedKIO ctx 0 (some { numSubTasks := 8, thresholdToParallel := 2 })
+  unless rSeq.safe && !rSeq.capped && rSeq.states == 40 do
+    throw <| IO.userError s!"seq below threshold failed: safe={rSeq.safe} capped={rSeq.capped} states={rSeq.states}"
+  unless rPar.safe && !rPar.capped && rPar.states == 40 do
+    throw <| IO.userError s!"par promotion failed: safe={rPar.safe} capped={rPar.capped} states={rPar.states}"
+  IO.println s!"engine contracts OK (capped={rCap.capped}, maxLevels=capped, cancelled={rCan.cancelled}, seq={rSeq.states}, promoted={rPar.states})"
+end EngineContracts
+
+-- Verify `#veil_pack_model` rejects assertion-bearing models by default (`rejectAssertions := true`)
+/--
+info: [veil_pack] derived RejectAssertAudit.instStateAccess : StateAccess ... PackedK (K=1) (2 bits)
+---
+error: model contains assertions in AssertFallbackMC.guardedAssert.ext; falling back to generic engine
+-/
+#guard_msgs in
+#veil_pack_model RejectAssertAudit
+  (label := AssertFallbackMC.State.Label)
+  (dom := AssertFallbackMC.State.Label.toDomain)
+  (cod := AssertFallbackMC.State.Label.toCodomain)
+  (state := AssertFallbackMC.State AssertFallbackMC.FieldConcreteType)
+  (init := AssertFallbackMC.initializer.ext.extracted
+             AssertFallbackMC.Theory
+             (AssertFallbackMC.State AssertFallbackMC.FieldConcreteType))
+  (nextFold := AssertFallbackMC.NextAct.fold
+                 AssertFallbackMC.Theory
+                 (AssertFallbackMC.State AssertFallbackMC.FieldConcreteType))
+  (inv := fun _ _ => True)
 
 end VeilTest.PackedAxiomAudit
 end

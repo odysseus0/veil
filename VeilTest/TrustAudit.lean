@@ -98,14 +98,28 @@ def run : CoreM Unit := do
     mustBeClean "dijkstra  Lasso.modelCheckDijkstraOfStep    " [``Lasso.modelCheckDijkstraOfStep],
     mustBeClean "ndfs      Lasso.modelCheckNDFSOfStep        " [``Lasso.modelCheckNDFSOfStep],
     mustBeClean "interned  Veil.LivenessMC.checkFairInterned  " [``Veil.LivenessMC.checkFairInterned],
-    mustBeClean "packedKS  Packed.runPackedKSeq               " [``Veil.ModelChecker.Packed.runPackedKSeq],
-    mustBeClean "packedKP  Packed.runPackedKPar               " [``Veil.ModelChecker.Packed.runPackedKPar],
+    mustBeClean "packedKS  Packed.runPackedKSeq               " [
+      ``Veil.ModelChecker.Packed.runPackedKSeq,
+      ``Veil.ModelChecker.Packed.runPackedKSeq_sound
+    ],
+    mustBeClean "packedKP  Packed.runPackedKPar/IO            " [
+      ``Veil.ModelChecker.Packed.runPackedKPar,
+      ``Veil.ModelChecker.Packed.runPackedKIO
+    ],
     mustBeClean "packedTr  Packed.reconstructPackedK/Runner   " [
       ``Veil.ModelChecker.Packed.reconstructPackedKPath,
       ``Veil.ModelChecker.Packed.reconstructPackedKTrace,
+      ``Veil.ModelChecker.Packed.packedResultToNoViolation,
       ``Veil.ModelChecker.Packed.runPackedKForModelCheck
     ],
+    mustBeClean "packedSet Packed.FlatPackedKSet proofs       " [
+      ``Veil.ModelChecker.Packed.FlatPackedKSet.contains_empty,
+      ``Veil.ModelChecker.Packed.FlatPackedKSet.contains_insert_self,
+      ``Veil.ModelChecker.Packed.FlatPackedKSet.contains_insert_of_contains,
+      ``Veil.ModelChecker.Packed.FlatPackedKSet.of_contains_insert
+    ],
     mustBeClean "packedOps Packed.BitCodec/PackedStateAccess  " [
+      ``Veil.ModelChecker.Packed.BitCodec.option,
       ``Veil.ModelChecker.Packed.BitCodec.ofEquiv,
       ``Veil.ModelChecker.Packed.BitCodec.prod,
       ``Veil.ModelChecker.Packed.BitCodec.ofBitVecAsFinset,
@@ -119,6 +133,15 @@ def run : CoreM Unit := do
       ``Veil.ModelChecker.Packed.packedSetChunked2,
       ``Veil.ModelChecker.Packed.packedGetChunked,
       ``Veil.ModelChecker.Packed.packedSetChunked,
+      ``Veil.ModelChecker.Packed.packedGet_packedSet_same,
+      ``Veil.ModelChecker.Packed.packedSet_agreesOutside,
+      ``Veil.ModelChecker.Packed.packedGet_eq_of_agreesOutside,
+      ``Veil.ModelChecker.Packed.packedGetChunked2_packedSetChunked2_same,
+      ``Veil.ModelChecker.Packed.packedSetChunked2_agreesOutside,
+      ``Veil.ModelChecker.Packed.packedGetChunked2_eq_of_agreesOutside,
+      ``Veil.ModelChecker.Packed.packedGetChunked_packedSetChunked_same,
+      ``Veil.ModelChecker.Packed.packedSetChunked_agreesOutside,
+      ``Veil.ModelChecker.Packed.packedGetChunked_eq_of_agreesOutside,
       ``Veil.ModelChecker.Packed.PackedK.getWord,
       ``Veil.ModelChecker.Packed.PackedK.modifyWord
     ],

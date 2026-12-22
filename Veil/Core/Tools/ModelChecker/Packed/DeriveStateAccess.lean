@@ -8,11 +8,17 @@ public import Veil.Core.Tools.ModelChecker.Packed.PackedStateAccess
 public meta import Veil.Core.Tools.ModelChecker.Packed.Layout
 
 /-!
-# Automatic `StateAccess` Derivation for Universal `PackedK` (`K ≥ 1`)
+# Automatic `StateAccess` & `LawfulStateAccess` Derivation for Universal `PackedK` (`K ≥ 1`)
 
-Auto-derives O(1) `BitCodec` instances for all codomain types (enums, `Fin n`, finite-set codomains,
-and arbitrary N-field flat data structures via nested `BitCodec.prod` + `BitCodec.ofEquiv`) and
-emits a single `@[inline]` `StateAccess Dom Cod PackedK` for all `K = 1..32`.
+Auto-derives O(1) proved 3-axiom `BitCodec` instances for all codomain types (enums, `Fin n`,
+`Option α`, finite-set codomains, and arbitrary N-field flat data structures via nested
+`BitCodec.prod` + `BitCodec.ofEquiv`), verifies `BitCodec.width == fl.elemBits` and
+`FinDomain.card == fl.domCard` in the Lean kernel via `by decide`, and emits BOTH:
+1. `@[inline]` `Veil.StateAccess Dom Cod PackedK` (all `K = 1..32`), and
+2. Kernel-checked `Veil.LawfulStateAccess Dom Cod PackedK` (strictly 3 axioms, zero `sorry`).
+
+All commands elaborate through `elabCommandChecked`, which throws on any elaboration error or
+`sorry` warning so `#model_check` auto-dispatch always rolls back cleanly to generic Veil.
 -/
 
 public meta section
@@ -21,12 +27,21 @@ open Lean Meta Elab Command
 
 namespace Veil.ModelChecker.Packed
 
-private partial def listExprToArray? (e : Expr) : MetaM (Option (Array Expr)) := do
-  let e ← whnf e
-  if e.isAppOf ``List.nil then return some #[]
-  if let some (_, hd, tl) := e.app3? ``List.cons then
-    return (← listExprToArray? tl).map (#[hd] ++ ·)
-  return none
+/-- Elaborate a generated command and throw on ANY new error message or `sorry` warning. -/
+def elabCommandChecked (cmd : Command) : CommandElabM Unit := do
+  let nBefore := (← get).messages.toList.length
+  elabCommand cmd
+  let newMsgs := (← get).messages.toList.drop nBefore
+  let mut errs : List String := []
+  for m in newMsgs do
+    if m.severity == .error then
+      errs := errs ++ [← m.data.toString]
+    else if m.severity == .warning then
+      let s ← m.data.toString
+      if (s.splitOn "sorry").length > 1 then
+        errs := errs ++ [s]
+  if !errs.isEmpty then
+    throwError "packed model command elaboration failed:\n{"\n".intercalate errs}"
 
 /-- Delaborate a closed type/sort expression cleanly into parenthesized fully-qualified syntax,
     bypassing Veil's `delabVeilTerm` (`veil_term%`) unexpander inside `veil module`. -/
@@ -87,7 +102,7 @@ partial def ensureBitCodecForType (ty : Expr) (isLocal : Bool := false) : Comman
       `(command| @[inline] local instance : Veil.ModelChecker.Packed.BitCodec $tyStx := $rhsStx)
     else
       `(command| @[inline] instance : Veil.ModelChecker.Packed.BitCodec $tyStx := $rhsStx)
-    elabCommand cmd
+    elabCommandChecked cmd
   -- Finite-set codomains
   if let some headName := ty.getAppFn.constName? then
     let args := ty.getAppArgs
@@ -96,6 +111,13 @@ partial def ensureBitCodecForType (ty : Expr) (isLocal : Bool := false) : Comman
         let (tyStx, elemStx) ← liftTermElabM do pure (← delabClean ty, ← delabClean args[0])
         emitInst tyStx (← `($(mkCIdent codecFn) $elemStx (by decide)))
         return
+  -- `Option α` via proved 3-axiom `BitCodec.option` (requires only `BitCodec α`, not `FinEncodable α`)
+  if let some innerTy := ty.app1? ``Option then
+    ensureBitCodecForType innerTy isLocal
+    let (tyStx, innerStx) ← liftTermElabM do pure (← delabClean ty, ← delabClean innerTy)
+    let innerInst ← `(inferInstanceAs (Veil.ModelChecker.Packed.BitCodec $innerStx))
+    emitInst tyStx (← `(Veil.ModelChecker.Packed.BitCodec.option $innerInst (by decide)))
+    return
   -- Arbitrary N-field (`N ≥ 1`) flat data structure via right-nested `BitCodec.prod` + `BitCodec.ofEquiv`
   if let some fields ← liftTermElabM <| inspectFlatDataStruct? ty then
     for (_, fTy) in fields do ensureBitCodecForType fTy isLocal
@@ -120,12 +142,14 @@ partial def ensureBitCodecForType (ty : Expr) (isLocal : Bool := false) : Comman
       (fun ⟨$[$holes],*⟩ => rfl))
     emitInst tyStx rhs
     return
-  -- Fallback: `BitCodec.ofFinEncodable` (`Fin n`, Veil enums, `Option`, etc.)
+  -- Fallback: `BitCodec.ofFinEncodable` (`Fin n`, Veil enums, etc.)
   let tyStx ← liftTermElabM <| delabClean ty
   emitInst tyStx (← `(Veil.ModelChecker.Packed.BitCodec.ofFinEncodable $tyStx (by decide)))
 
-/-- Emit `@[inline]` `StateAccess Dom Cod PackedK` for a pre-computed `StateBitLayout`,
-    auto-deriving all codomain `BitCodec`s. Returns `(field, arity)` pairs for `encode`/`decode`. -/
+/-- Emit `@[inline]` `StateAccess Dom Cod PackedK` AND kernel-checked `LawfulStateAccess Dom Cod PackedK`
+    for a pre-computed `StateBitLayout`, auto-deriving all codomain `BitCodec`s and verifying every
+    field's `BitCodec.width == fl.elemBits` and `FinDomain.card == fl.domCard` in the kernel.
+    Returns `(field, arity)` pairs for `encode`/`decode`. -/
 def derivePackedStateAccess (instName : Name) (layout : StateBitLayout) (labelConstName : Name)
     (domExpr codExpr : Expr) (domStx codStx : Term)
     (asInstance : Bool := true) (isLocalBitCodec : Bool := false) (quiet : Bool := false) :
@@ -138,40 +162,150 @@ def derivePackedStateAccess (instName : Name) (layout : StateBitLayout) (labelCo
       let some domList ← listExprToArray? (mkApp domExpr ctor)
         | throwError "could not determine domain arity for field {fl.name}"
       let codTy ← withTransparency .reducible <| whnf (← instantiateMVars (mkApp codExpr ctor))
-      pure (fl, domList.size, codTy)
-  for (_, _, codTy) in fieldInfo do
+      let codStxI ← delabClean codTy
+      pure (fl, domList.size, codTy, codStxI)
+  for (_, _, codTy, _) in fieldInfo do
     ensureBitCodecForType codTy (isLocal := isLocalBitCodec)
+
   let fId := mkIdent `f; let wId := mkIdent `w; let faId := mkIdent `fa; let vId := mkIdent `v
+  let gId := mkIdent `g; let decId := mkIdent `dec; let hfgId := mkIdent `hfg
+  let haggId := mkIdent `hagg; let hdisjId := mkIdent `hdisj
   let mut getAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
   let mut setAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
-  for (fl, _, _) in fieldInfo do
+  let mut chunksAlts : Array (TSyntax ``Lean.Parser.Term.matchAlt) := #[]
+  let mut sameCases : Array (TSyntax `tactic) := #[]
+  let mut aggCases : Array (TSyntax `tactic) := #[]
+  let mut otherCases : Array (TSyntax `tactic) := #[]
+  let mut checkConjs : Array Term := #[]
+
+  for (fl, _, _, codStxI) in fieldInfo do
     let ctorId := mkIdent (labelConstName ++ fl.name)
-    let (getRhs, setRhs) ←
+    let cardLit := Syntax.mkNumLit (toString fl.domCard)
+    let widthLit := Syntax.mkNumLit (toString fl.elemBits)
+    let totLit := Syntax.mkNumLit (toString fl.totalBits)
+    -- Kernel check that synthesized `BitCodec` width and `FinDomain` cardinality match the layout
+    checkConjs := checkConjs.push (← `(
+      Veil.ModelChecker.Packed.BitCodec.width $codStxI == $widthLit &&
+      Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) == $cardLit))
+
+    let ctorShortId := mkIdent fl.name
+    let (getRhs, setRhs, fieldChunksRhs, sameTac, aggTac, otherTac) ←
       if fl.isChunked then
         let epcLit := Syntax.mkNumLit (toString fl.elemsPerChunk)
         if fl.chunks.size == 2 then
           let (c0, c1) := (fl.chunks[0]!, fl.chunks[1]!)
           let (l0, l1) := (Syntax.mkNumLit (toString c0.wordIdx), Syntax.mkNumLit (toString c1.wordIdx))
           let (o0, o1) := (Syntax.mkNumLit (toString c0.bitOff), Syntax.mkNumLit (toString c1.bitOff))
+          let w0Lit := Syntax.mkNumLit (toString (fl.elemsPerChunk * fl.elemBits))
+          let w1Lit := Syntax.mkNumLit (toString ((fl.domCard - fl.elemsPerChunk) * fl.elemBits))
+          let sameT ← `(tactic|
+            case $ctorShortId:ident =>
+              have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+              have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+              exact Veil.ModelChecker.Packed.packedGetChunked2_packedSetChunked2_same
+                ($l0 : USize) ($l1 : USize) ($o0 : UInt64) ($o1 : UInt64) ($epcLit : UInt64) $decId $faId $vId $wId
+                (by simp [Veil.ModelChecker.Packed.validChunked2, Veil.ModelChecker.Packed.chunkDisjoint, hc, hw] <;> decide))
+          let aggT ← `(tactic|
+            case $ctorShortId:ident =>
+              have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+              have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+              have h := Veil.ModelChecker.Packed.packedSetChunked2_agreesOutside
+                ($l0 : USize) ($l1 : USize) ($o0 : UInt64) ($o1 : UInt64) ($epcLit : UInt64) $faId $vId $wId
+                (by simp [Veil.ModelChecker.Packed.validChunked2, Veil.ModelChecker.Packed.chunkDisjoint, hc, hw] <;> decide)
+              simp [hc, hw] at h
+              exact h)
+          let otherT ← `(tactic|
+            case $ctorShortId:ident =>
+              have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+              have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+              exact Veil.ModelChecker.Packed.packedGetChunked2_eq_of_agreesOutside
+                ($l0 : USize) ($l1 : USize) ($o0 : UInt64) ($o1 : UInt64) ($epcLit : UInt64)
+                $haggId
+                (by simp [Veil.ModelChecker.Packed.validChunked2, Veil.ModelChecker.Packed.chunkDisjoint, hc, hw] <;> decide)
+                (by simp [hc, hw]; exact $hdisjId))
           pure (
             ← `(Veil.ModelChecker.Packed.packedGetChunked2 ($l0 : USize) ($l1 : USize) ($o0 : UInt64) ($o1 : UInt64) ($epcLit : UInt64) $wId),
-            ← `(Veil.ModelChecker.Packed.packedSetChunked2 ($l0 : USize) ($l1 : USize) ($o0 : UInt64) ($o1 : UInt64) ($epcLit : UInt64) $faId $vId $wId))
+            ← `(Veil.ModelChecker.Packed.packedSetChunked2 ($l0 : USize) ($l1 : USize) ($o0 : UInt64) ($o1 : UInt64) ($epcLit : UInt64) $faId $vId $wId),
+            ← `([($l0, $o0, $w0Lit), ($l1, $o1, $w1Lit)]),
+            sameT, aggT, otherT)
         else
           let chunksId := mkIdent (instName ++ (`_chunks ++ fl.name))
           let locLits : Array Term := fl.chunks.map fun ch =>
             Syntax.mkNumLit (toString ((ch.wordIdx <<< 6) ||| ch.bitOff))
-          elabCommand (← `(command| def $chunksId:ident : Array Nat := #[$[$locLits],*]))
+          elabCommandChecked (← `(command| def $chunksId:ident : Array Nat := #[$[$locLits],*]))
+          let sameT ← `(tactic|
+            case $ctorShortId:ident =>
+              have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+              have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+              exact Veil.ModelChecker.Packed.packedGetChunked_packedSetChunked_same
+                $chunksId ($epcLit : UInt64) $decId $faId $vId $wId
+                (by rw [hc, hw]; decide))
+          let aggT ← `(tactic|
+            case $ctorShortId:ident =>
+              have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+              have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+              have h := Veil.ModelChecker.Packed.packedSetChunked_agreesOutside
+                $chunksId ($epcLit : UInt64) $faId $vId $wId
+                (by rw [hc, hw]; decide)
+              simp [hc, hw] at h
+              exact h)
+          let otherT ← `(tactic|
+            case $ctorShortId:ident =>
+              have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+              have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+              exact Veil.ModelChecker.Packed.packedGetChunked_eq_of_agreesOutside
+                $chunksId ($epcLit : UInt64)
+                $haggId (by rw [hc, hw]; decide) (by simp [hc, hw]; exact $hdisjId))
           pure (
             ← `(Veil.ModelChecker.Packed.packedGetChunked $chunksId ($epcLit : UInt64) $wId),
-            ← `(Veil.ModelChecker.Packed.packedSetChunked $chunksId ($epcLit : UInt64) $faId $vId $wId))
+            ← `(Veil.ModelChecker.Packed.packedSetChunked $chunksId ($epcLit : UInt64) $faId $vId $wId),
+            ← `(Veil.ModelChecker.Packed.chunkEntries $chunksId $epcLit $cardLit $widthLit),
+            sameT, aggT, otherT)
       else
         let laneLit := Syntax.mkNumLit (toString fl.wordIdx)
         let offLit := Syntax.mkNumLit (toString fl.bitOff)
+        let sameT ← `(tactic|
+          case $ctorShortId:ident =>
+            have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+            have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+            exact Veil.ModelChecker.Packed.packedGet_packedSet_same
+              ($laneLit : USize) ($offLit : UInt64) $decId $faId $vId $wId
+              (by rw [hc, hw]; decide))
+        let aggT ← `(tactic|
+          case $ctorShortId:ident =>
+            have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+            have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+            have h := Veil.ModelChecker.Packed.packedSet_agreesOutside
+              ($laneLit : USize) ($offLit : UInt64) $faId $vId $wId
+              (by rw [hc, hw]; decide)
+            simp [hc, hw] at h
+            exact h)
+        let otherT ← `(tactic|
+          case $ctorShortId:ident =>
+            have hc : Veil.ModelChecker.Packed.FinDomain.card ($domStx $ctorId) = $cardLit := by decide
+            have hw : Veil.ModelChecker.Packed.BitCodec.width $codStxI = $widthLit := by decide
+            exact Veil.ModelChecker.Packed.packedGet_eq_of_agreesOutside
+              ($laneLit : USize) ($offLit : UInt64)
+              $haggId (by rw [hc, hw]; decide) (by simp [hc, hw]; exact $hdisjId))
         pure (
           ← `(Veil.ModelChecker.Packed.packedGet ($laneLit : USize) ($offLit : UInt64) $wId),
-          ← `(Veil.ModelChecker.Packed.packedSet ($laneLit : USize) ($offLit : UInt64) $faId $vId $wId))
+          ← `(Veil.ModelChecker.Packed.packedSet ($laneLit : USize) ($offLit : UInt64) $faId $vId $wId),
+          ← `([($laneLit, $offLit, $totLit)]),
+          sameT, aggT, otherT)
+
     getAlts := getAlts.push ⟨(← `(Lean.Parser.Term.matchAltExpr| | $ctorId:ident => $getRhs)).raw⟩
     setAlts := setAlts.push ⟨(← `(Lean.Parser.Term.matchAltExpr| | $ctorId:ident => $setRhs)).raw⟩
+    chunksAlts := chunksAlts.push ⟨(← `(Lean.Parser.Term.matchAltExpr| | $ctorId:ident => $fieldChunksRhs)).raw⟩
+    sameCases := sameCases.push sameTac
+    aggCases := aggCases.push aggTac
+    otherCases := otherCases.push otherTac
+
+  -- Kernel-checked codec width & domain cardinality assertion across all fields
+  let mut allChecks := checkConjs[0]!
+  for i in [1 : checkConjs.size] do
+    allChecks ← `($allChecks && $(checkConjs[i]!))
+  elabCommandChecked (← `(command| example : ($allChecks) = true := by decide))
+
   let instId := mkIdent instName
   let cmd ← if asInstance then
     `(command|
@@ -183,9 +317,41 @@ def derivePackedStateAccess (instName : Name) (layout : StateBitLayout) (labelCo
       @[inline, instance_reducible] def $instId:ident : Veil.StateAccess $domStx $codStx Veil.ModelChecker.Packed.PackedK where
         $(mkIdent `getField):ident $fId:ident $wId:ident := match $fId:ident with $getAlts:matchAlt*
         $(mkIdent `setField):ident $fId:ident $faId:ident $vId:ident $wId:ident := match $fId:ident with $setAlts:matchAlt*)
-  elabCommand cmd
+  elabCommandChecked cmd
+
+  -- Auto-emit kernel-checked `LawfulStateAccess Dom Cod PackedK` (strictly 3 axioms, O(N) proof size)
+  let chunksFnId := mkIdent (instName ++ `_fieldChunks)
+  let labelId := mkIdent labelConstName
+  elabCommandChecked (← `(command|
+    @[reducible] def $chunksFnId:ident ($fId:ident : $labelId) : List (Nat × Nat × Nat) :=
+      match $fId:ident with $chunksAlts:matchAlt*))
+
+  let lawfulId := mkIdent (instName ++ `lawful)
+  let sameProof : Term ← `(by cases $fId:ident; $[$sameCases:tactic]*)
+  let otherProof : Term ← `(by
+    have $haggId:ident : Veil.ModelChecker.Packed.AgreesOutside ($chunksFnId $fId) $wId
+        (@Veil.StateAccess.setField _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId $fId $faId $vId $wId) := by
+      cases $fId:ident
+      $[$aggCases:tactic]*
+    have $hdisjId:ident : Veil.ModelChecker.Packed.chunksDisjoint ($chunksFnId $fId) ($chunksFnId $gId) = true := by
+      cases $fId:ident <;> cases $gId:ident <;> (first | exact absurd rfl $hfgId | decide)
+    cases $gId:ident
+    $[$otherCases:tactic]*)
+  let lawfulBody : Term ← `(@Veil.LawfulStateAccess.mk _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId
+    (fun $fId $decId $faId $vId $wId => $sameProof)
+    (fun $fId $gId $hfgId $faId $vId $wId => $otherProof))
+  let lawfulCmd ← if asInstance then
+    `(command|
+      instance $lawfulId:ident :
+          @Veil.LawfulStateAccess _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId := $lawfulBody)
+  else
+    `(command|
+      theorem $lawfulId:ident :
+          @Veil.LawfulStateAccess _ $domStx $codStx Veil.ModelChecker.Packed.PackedK $instId := $lawfulBody)
+  elabCommandChecked lawfulCmd
+
   if !quiet then
     logInfo m!"[veil_pack] derived {instName} : StateAccess ... PackedK (K={layout.numWords}) ({layout.totalBits} bits)"
-  return fieldInfo.map fun (fl, ar, _) => (fl, ar)
+  return fieldInfo.map fun (fl, ar, _, _) => (fl, ar)
 
 end Veil.ModelChecker.Packed

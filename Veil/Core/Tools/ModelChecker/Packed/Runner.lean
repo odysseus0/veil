@@ -98,6 +98,17 @@ def decodePathWithPicks {ρ σ κ Ctx : Type}
   if res.safe then none
   else decodePathToTrace th ctx decode findStepLabel (reconstructPackedKPath ctx ⟨res.violWords⟩ res.levels)
 
+/-- Convert a `PackedResult` into a `ModelCheckingResult`, ensuring `res.capped = true` NEVER
+    reports `.exploredAllReachableStates`. -/
+def packedResultToNoViolation {ρ σ κ : Type} (res : PackedResult) :
+    ModelCheckingResult ρ σ κ Nat :=
+  if res.cancelled then
+    .cancelled
+  else if res.capped then
+    .noViolationFound res.states (.earlyTermination (.reachedStateBound res.states))
+  else
+    .noViolationFound res.states .exploredAllReachableStates
+
 /-- Run a `PackedKModel` (any `K ≥ 1`) inside Veil's `#model_check` execution workflow,
     matching `Veil.ModelChecker.Concrete.findReachableThen`'s continuation signature verbatim. -/
 @[inline] def runPackedKForModelCheck
@@ -116,19 +127,26 @@ def decodePathWithPicks {ρ σ κ Ctx : Type}
   unless assumptionViolations.isEmpty do
     Concrete.setViolationFound progressInstanceId
     return ← finish (.foundViolation 0 (.assumptionFailure assumptionViolations) none {})
-  if ← cancelToken.isSet then
+  let shouldStop : IO Bool := do
+    if ← cancelToken.isSet then return true
+    Concrete.isCancelled progressInstanceId
+  if ← shouldStop then
     return ← finish .cancelled
-  let res ← match parallelCfg with
-    | some pcfg =>
-      if pcfg.numSubTasks > 1 then runPackedKPar ctx 0 11 (some cancelToken)
-      else pure (runPackedKSeq ctx 0 10)
-    | none => pure (runPackedKSeq ctx 0 10)
+  let maxStates := params.earlyTerminationConditions.foldl (init := 0) fun acc c =>
+    match c with
+    | .reachedStateBound n => if acc == 0 then n else min acc n
+    | _ => acc
+  let onProgress (lvl states queue : Nat) : IO Unit :=
+    Concrete.updateModelCheckProgress progressInstanceId lvl states states queue
+  let res ← runPackedKIO ctx maxStates parallelCfg shouldStop onProgress
   if res.cancelled then
     return ← finish .cancelled
   if res.safe then
-    return ← finish (.noViolationFound res.states .exploredAllReachableStates)
+    Concrete.updateModelCheckProgress progressInstanceId res.levels res.states res.states 0
+    return ← finish (packedResultToNoViolation res)
   else
     Concrete.setViolationFound progressInstanceId
+    Concrete.updateModelCheckProgress progressInstanceId res.levels res.states res.states 0
     let violP : PackedK := ⟨res.violWords⟩
     let kind : ViolationKind := match res.violKind with
       | some .deadlock => .deadlock
