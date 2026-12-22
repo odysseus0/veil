@@ -236,8 +236,8 @@ register_option veil.modelChecker.irOnly : Bool := {
 
 register_option veil.modelChecker.packed : Bool := {
   defValue := true
-  descr := "Automatically dispatch finite-domain `#model_check` invocations (≤ 124 bits) to the \
-  unboxed `Packed1`/`Packed2` BFS engine, falling back silently to the generic engine otherwise."
+  descr := "Automatically dispatch finite-domain `#model_check` invocations to the \
+  unboxed `Packed1`/`PackedK` BFS engine, falling back silently to the generic engine otherwise."
 }
 
 end Veil

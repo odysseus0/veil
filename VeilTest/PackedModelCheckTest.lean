@@ -200,14 +200,15 @@ invariant counter ≤ 3
 
 end UnboundedFallbackMC
 
--- 4b. Full `Packed4` (K = 4, 163 bits) end-to-end `#model_check` (SAFE + counterexample trace)
-veil module Packed4SafeMC
+-- 4b. Full `PackedK` (K = 5, 260 bits > 248b!) end-to-end `#model_check` (SAFE + counterexample trace)
+veil module PackedKSafeMC
 
 type slot
-function lane0 : slot → Fin 16
-function lane1 : slot → Fin 16
-function lane2 : slot → Fin 16
-function lane3 : slot → Fin 16
+function lane0 : slot → Fin 32
+function lane1 : slot → Fin 32
+function lane2 : slot → Fin 32
+function lane3 : slot → Fin 32
+function lane4 : slot → Fin 32
 individual phase : Fin 4
 
 #gen_state
@@ -217,6 +218,7 @@ after_init {
   lane1 S := 0
   lane2 S := 0
   lane3 S := 0
+  lane4 S := 0
   phase := 0
 }
 
@@ -228,14 +230,15 @@ action step (s : slot) {
     phase := 1
   else if phase = 1 then
     lane2 s := 3
+    lane3 s := 4
     phase := 2
   else
-    lane3 s := 4
+    lane4 s := 5
     phase := 3
 }
 
-invariant [lane3_matches_phase]
-  ∀ s : slot, lane3 s = 4 → phase = 3
+invariant [lane4_matches_phase]
+  ∀ s : slot, lane4 s = 5 → phase = 3
 
 #gen_spec
 
@@ -252,9 +255,9 @@ invariant [lane3_matches_phase]
 set_option veil.modelChecker.packed false in
 #model_check interpreted { slot := Fin 10 } {} (sequential := true)
 
-end Packed4SafeMC
+end PackedKSafeMC
 
-veil module Packed4ViolationMC
+veil module PackedKViolationMC
 
 type slot
 function lane0 : slot → Fin 16
@@ -357,7 +360,7 @@ error: ❌ Violation: safety_failure (violates: never_bad)
 #guard_msgs in
 #model_check compiled { slot := Fin 10 } {} (sequential := true)
 
-end Packed4ViolationMC
+end PackedKViolationMC
 
 -- 5. Axiom audit on generated packed model defs for unmodified Veil modules
 @[expose] public section
@@ -490,9 +493,9 @@ info: [veil_pack_model] derived AuditAwsBuggy : Packed1Model (61 bits, kernel-ch
 #print axioms AuditAwsBuggy.reconstructTrace
 
 /--
-info: [veil_pack] derived AuditGerman55.instStateAccess : StateAccess ... Packed4 (138 bits)
+info: [veil_pack] derived AuditGerman55.instStateAccess : StateAccess ... PackedK (K=3) (138 bits)
 ---
-info: [veil_pack_model] derived AuditGerman55 : Packed4Model (138 bits, kernel-checked)
+info: [veil_pack_model] derived AuditGerman55 : PackedKModel (K=3) (138 bits, kernel-checked)
 -/
 #guard_msgs in
 #veil_pack_model AuditGerman55

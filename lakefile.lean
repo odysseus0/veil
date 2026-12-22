@@ -142,21 +142,6 @@ lean_exe heldout_mc {
   buildType := .relWithDebInfo
 }
 
-lean_exe packed_spike {
-  root := `Benchmarks.PackedTpcSpike
-  buildType := .relWithDebInfo
-}
-
-lean_exe packed_german {
-  root := `Benchmarks.PackedGermanSpike
-  buildType := .relWithDebInfo
-}
-
-lean_exe state_access_tpc {
-  root := `Benchmarks.StateAccessTpc
-  buildType := .relWithDebInfo
-}
-
 lean_exe auto_packed_bench {
   root := `Benchmarks.AutoPackedBench
   buildType := .relWithDebInfo

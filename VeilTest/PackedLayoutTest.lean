@@ -24,7 +24,8 @@ elab "#veil_packed_layout" label:str sysExpr:term : command => do
     | some l =>
       let fieldStrs := l.fields.toList.map fun f =>
         s!"{f.name}@w{f.wordIdx}[{f.bitOff}..{f.bitOff + f.totalBits - 1}]({f.domCard}x{f.elemBits}b)"
-      logInfo m!"[PACKED] {label.getString}: Packed{l.reprWords} (K={l.numWords}, {l.totalBits} bits) | {String.intercalate ", " fieldStrs}"
+      let tag := if l.numWords == 1 then "Packed1" else s!"PackedK (K={l.numWords})"
+      logInfo m!"[PACKED] {label.getString}: {tag} ({l.totalBits} bits) | {String.intercalate ", " fieldStrs}"
     | none =>
       let stateTyW ← whnf stateTy
       let mut diag := s!"type={← ppExpr stateTyW}"
@@ -77,12 +78,26 @@ elab "#veil_packed_layout" label:str sysExpr:term : command => do
   if k4 != 4 || !validatePacking w4 k4 a4 then
     throwError "FAIL: expected K=4 for [36,36,36,30,25], got K={k4} ({a4})"
 
-  -- Infeasible (> 4 words needed even though total 200b <= 248b): `[40, 40, 40, 40, 40]`
-  if (← solveBitPacking #[40, 40, 40, 40, 40]).isSome then
-    throwError "FAIL: [40,40,40,40,40] should be infeasible in ≤ 4 words"
+  -- K=5 (> 248 bits!) exact bin packing: `[50, 50, 50, 50, 50, 10]` (260b -> K=5, packing 10 with a 50)
+  let w5 : Array Nat := #[50, 50, 50, 50, 50, 10]
+  let some (k5, a5) ← solveBitPacking w5
+    | throwError "FAIL: [50,50,50,50,50,10] (260b) returned none"
+  if k5 != 5 || !validatePacking w5 k5 a5 then
+    throwError "FAIL: expected K=5 for [50,50,50,50,50,10], got K={k5} ({a5})"
+
+  -- K=6 (> 248 bits!) exact bin packing: `[50, 50, 50, 50, 50, 50]` (300b -> K=6)
+  let w6 : Array Nat := #[50, 50, 50, 50, 50, 50]
+  let some (k6, a6) ← solveBitPacking w6
+    | throwError "FAIL: [50,50,50,50,50,50] (300b) returned none"
+  if k6 != 6 || !validatePacking w6 k6 a6 then
+    throwError "FAIL: expected K=6 for [50,50,50,50,50,50], got K={k6} ({a6})"
+
+  -- Respects `maxWords` cap and rejects single fields > 62 bits
+  if (← solveBitPacking #[40, 40, 40, 40, 40] (maxWords := 4)).isSome then
+    throwError "FAIL: [40,40,40,40,40] should be infeasible with maxWords := 4"
   if (← solveBitPacking #[63]).isSome then
     throwError "FAIL: single 63-bit field should be infeasible"
-  logInfo m!"[SOLVER-OK] K=3 ({a3}), K=4 ({a4}), and infeasible fallbacks verified"
+  logInfo m!"[SOLVER-OK] K=3 ({a3}), K=4 ({a4}), K=5/260b ({a5}), K=6/300b ({a6}), and infeasible fallbacks verified"
 
 -- 2. German33 co-access-guided layout verification:
 --    proves `invSet` and `shrSet` are co-located in the SAME word and cross-word cost is

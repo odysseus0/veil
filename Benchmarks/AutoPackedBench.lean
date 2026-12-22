@@ -11,7 +11,7 @@ import Examples.AWS.AWSBuggy
 Zero hand-written transitions, zero hand-written invariants!
 Every model below is derived automatically from the unmodified Veil module's
 `initializer.ext.extracted`, `NextAct.fold`, and invariants via `#veil_pack_model`
-and executed directly on `Packed1` (`UInt64`, ≤ 62b) or `Packed2` (`UInt64 × UInt64`, ≤ 124b).
+and executed directly on `Packed1` (`UInt64`, ≤ 62b) or `PackedK` (universal `K ≥ 2`).
 -/
 
 namespace Benchmarks.AutoPackedBench
@@ -68,7 +68,7 @@ abbrev TMSt := TwoPhaseCommit.TMStateType_IndT
                  (Fin 8) RMSt TMSt)
   (inv := fun th st => TwoPhaseCommit.TCConsistency th st)
 
--- 2. GermanCacheCoherence (`ArrayAsFinmap`/`ArrayAsFinset` + `pick` → `Packed1` 41b / `Packed2` 73b)
+-- 2. GermanCacheCoherence (`ArrayAsFinmap`/`ArrayAsFinset` + `pick` → `Packed1` 41b / `PackedK` K=2..4)
 abbrev GCache := GermanCacheCoherence.CacheState_IndT
 abbrev GMsg := GermanCacheCoherence.MsgCmd_IndT
 
@@ -162,7 +162,7 @@ abbrev GMsg := GermanCacheCoherence.MsgCmd_IndT
                  (Fin 31) RMSt TMSt)
   (inv := fun th st => TwoPhaseCommit.TCConsistency th st)
 
--- 3. DiningPhilosophers (ghost-calling module with `Fork` 2-field struct → `Packed1` / `Packed2`)
+-- 3. DiningPhilosophers (ghost-calling module with `Fork` 2-field struct → `Packed1` / `PackedK`)
 abbrev DPc := DiningPhilosophers.pcLabel_IndT
 
 #veil_pack_model Dining5
@@ -195,7 +195,7 @@ abbrev DPc := DiningPhilosophers.pcLabel_IndT
                  (Fin 12) DPc)
   (inv := fun th st => DiningPhilosophers.ExclusiveAccess th st)
 
--- 4. AWSDnsRace (`AWSBuggy`: violation at step 13 → `Packed2`)
+-- 4. AWSDnsRace (`AWSBuggy`: violation at step 13 → `Packed1` 61b)
 abbrev AwsPc := AWSDnsRace.EnactorPC_IndT
 
 #veil_pack_model AwsBuggy
@@ -256,14 +256,14 @@ def runGermanBenches (envMax : Nat) : IO Unit := do
   let g65Ctx : German65.Ctx := ⟨{ initData := 0 }, (Veil.Enumeration.allValues (α := GermanCacheCoherence.Label GCache GMsg (Fin 6) (Fin 5))).toArray⟩
   let tpc31Ctx : Tpc31.Ctx := ⟨{}, (Veil.Enumeration.allValues (α := TwoPhaseCommit.Label (Fin 31) RMSt TMSt)).toArray⟩
   let (rg22, msg22) ← timePure fun () => runPacked1Seq g22Ctx envMax 16
-  let (rg33s, msg33s) ← timePure fun () => runPacked2Seq g33Ctx (1000000 + envMax) 21
-  let (rg33p, msg33p) ← timeIO (runPacked2Par g33Ctx (1000000 + envMax) 18)
-  let (rg43s, msg43s) ← timePure fun () => runPacked2Seq g43Ctx (1000000 + envMax) 21
-  let (rg43p, msg43p) ← timeIO (runPacked2Par g43Ctx (1000000 + envMax) 18)
-  let (rg55s, msg55s) ← timePure fun () => runPacked4Seq g55Ctx (1000000 + envMax) 21
-  let (rg55p, msg55p) ← timeIO (runPacked4Par g55Ctx (1000000 + envMax) 18)
-  let (rg65p, msg65p) ← timeIO (runPacked4Par g65Ctx (1000000 + envMax) 18)
-  let (rt31p, mst31p) ← timeIO (runPacked4Par tpc31Ctx (1000000 + envMax) 18)
+  let (rg33s, msg33s) ← timePure fun () => runPackedKSeq g33Ctx (1000000 + envMax) 21
+  let (rg33p, msg33p) ← timeIO (runPackedKPar g33Ctx (1000000 + envMax) 18)
+  let (rg43s, msg43s) ← timePure fun () => runPackedKSeq g43Ctx (1000000 + envMax) 21
+  let (rg43p, msg43p) ← timeIO (runPackedKPar g43Ctx (1000000 + envMax) 18)
+  let (rg55s, msg55s) ← timePure fun () => runPackedKSeq g55Ctx (1000000 + envMax) 21
+  let (rg55p, msg55p) ← timeIO (runPackedKPar g55Ctx (1000000 + envMax) 18)
+  let (rg65p, msg65p) ← timeIO (runPackedKPar g65Ctx (1000000 + envMax) 18)
+  let (rt31p, mst31p) ← timeIO (runPackedKPar tpc31Ctx (1000000 + envMax) 18)
   IO.println s!"german22 1t: states={rg22.states} safe={rg22.safe} {fmtF msg22} ms"
   IO.println s!"german33 1t: states={rg33s.states} safe={rg33s.safe} capped={rg33s.capped} {fmtF msg33s} ms ({fmtF (msg33s * 1e6 / rg33s.states.toFloat)} ns/st)"
   IO.println s!"german33 8t: states={rg33p.states} safe={rg33p.safe} capped={rg33p.capped} {fmtF msg33p} ms ({fmtF (msg33p * 1e6 / rg33p.states.toFloat)} ns/st)"
@@ -282,7 +282,7 @@ def runDiningBenches (envMax : Nat) : IO Unit := do
   let d5Ctx : Dining5.Ctx := ⟨d5Th, (Veil.Enumeration.allValues (α := DiningPhilosophers.Label (Fin 5) DPc)).toArray⟩
   let d12Ctx : Dining12.Ctx := ⟨d12Th, (Veil.Enumeration.allValues (α := DiningPhilosophers.Label (Fin 12) DPc)).toArray⟩
   let (rd5, msd5) ← timePure fun () => runPacked1Seq d5Ctx envMax 10
-  let (rd12, msd12) ← timePure fun () => runPacked2Seq d12Ctx envMax 15
+  let (rd12, msd12) ← timePure fun () => runPackedKSeq d12Ctx envMax 15
   IO.println s!"dining5  1t: states={rd5.states} safe={rd5.safe} {fmtF msd5} ms"
   IO.println s!"dining12 1t: states={rd12.states} safe={rd12.safe} {fmtF msd12} ms"
 

@@ -16,8 +16,8 @@ open Lean Elab Command
 namespace Veil.ModelChecker.Packed
 
 /-- Command `#veil_pack_model <ModelName> (label := ...) (dom := ...) (cod := ...) (state := ...) (init := ...) (nextFold := ...) (inv := ...)`
-    automatically derives a `Packed1Model` (≤ 62b), `Packed2Model` (≤ 124b), or `Packed4Model`
-    (≤ 248b) directly from an unmodified Veil module's `#gen_executable` definitions
+    automatically derives a `Packed1Model` (`K = 1`, `≤ 62` bits) or `PackedKModel` (arbitrary `K ≥ 2`)
+    directly from an unmodified Veil module's `#gen_executable` definitions
     (`initializer.ext.extracted`, `NextAct.fold`, and invariant(s)), with solver-guided co-access
     layout, zero data-structure reverse-engineering, and strictly 3 axioms. -/
 syntax (name := veilPackModelCmd)

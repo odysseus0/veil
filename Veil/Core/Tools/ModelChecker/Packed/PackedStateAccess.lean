@@ -5,13 +5,13 @@ public import Veil.Core.Tools.ModelChecker.Packed.Word
 public import Veil.Core.Tools.ModelChecker.Packed.BitCodec
 
 /-!
-# Generic `Packed1` / `Packed2` Field Combinators for `StateAccess`
+# Generic `Packed1` / `PackedK` Field Combinators for `StateAccess`
 
 Pure Lean 4, zero `unsafe`, zero `sorry`, strictly 3 axioms.
-Provides `@[inline]` arity-0 (individual) and arity-1 (relation/function) bit-slice
-getters and setters matching Veil's `CanonicalField` / `FieldUpdatePat` directly,
+Provides `@[inline]` arity-0 (individual), arity-1 (relation/function), and arity-2
+bit-slice getters and setters matching Veil's `CanonicalField` / `FieldUpdatePat` directly,
 so any finite-domain Veil module's `State.Label` can implement `StateAccess ... UInt64`
-or `StateAccess ... Packed2` in ~1 line per field (generated automatically from `Layout.lean`).
+(`K = 1`) or `StateAccess ... PackedK` (arbitrary `K ≥ 2`) in ~1 line per field.
 -/
 
 @[expose] public section
@@ -230,30 +230,10 @@ namespace Veil.ModelChecker.Packed
   let m := (rel1Mask count) <<< off
   if b then w ||| m else w &&& (~~~m)
 
-/-! ## `Packed2` & `Packed4` Lane Lift Helpers -/
+/-! ## Universal `PackedK` Lane Update Helper -/
 
-@[inline] def onW0 (f : UInt64 → UInt64) (p : Packed2) : Packed2 :=
-  ⟨f p.w0, p.w1⟩
-
-@[inline] def onW1 (f : UInt64 → UInt64) (p : Packed2) : Packed2 :=
-  ⟨p.w0, f p.w1⟩
-
-@[inline] def Packed4.onW0 (f : UInt64 → UInt64) (p : Packed4) : Packed4 :=
-  ⟨f p.w0, p.w1, p.w2, p.w3⟩
-
-@[inline] def Packed4.onW1 (f : UInt64 → UInt64) (p : Packed4) : Packed4 :=
-  ⟨p.w0, f p.w1, p.w2, p.w3⟩
-
-@[inline] def Packed4.onW2 (f : UInt64 → UInt64) (p : Packed4) : Packed4 :=
-  ⟨p.w0, p.w1, f p.w2, p.w3⟩
-
-@[inline] def Packed4.onW3 (f : UInt64 → UInt64) (p : Packed4) : Packed4 :=
-  ⟨p.w0, p.w1, p.w2, f p.w3⟩
-
-@[inline] def onW2 (f : UInt64 → UInt64) (p : Packed4) : Packed4 :=
-  Packed4.onW2 f p
-
-@[inline] def onW3 (f : UInt64 → UInt64) (p : Packed4) : Packed4 :=
-  Packed4.onW3 f p
+/-- Apply a 62-bit lane update `f` to lane `lane` of a `PackedK` state (mutates in-place when RC=1). -/
+@[inline] def onLane (lane : USize) (f : UInt64 → UInt64) (p : PackedK) : PackedK :=
+  PackedK.modifyWord lane f p
 
 end Veil.ModelChecker.Packed

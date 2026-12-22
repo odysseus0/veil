@@ -14,8 +14,9 @@ Inspects any concrete Veil `State` structure type in `MetaM`, extracts optional
 `(action / invariant × field)` co-access weights from `NextAct.fold` and invariants,
 and solves a single uniform `QF_LIA` layout problem via Veil's bundled in-process `cvc5` FFI:
 
-1. Minimize the number of 62-bit `UInt64` lanes `K ∈ {1, 2, 3, 4}` (`Packed1` for `K=1`,
-   `Packed2` for `K=2`, `Packed4` for `K=3..4`), returning `none` if infeasible or unbounded.
+1. Minimize the number of 62-bit `UInt64` lanes `K ≥ 1` (`Packed1` for `K=1`, `PackedK` for
+   `K ≥ 2`, up to configurable `maxWords`, default `16` = `992` bits), returning `none` if
+   infeasible, unbounded, or any single field exceeds 62 bits.
 2. For `K ≥ 2` with non-zero co-access weights, binary-search with incremental `push`/`pop`
    to minimize total cross-word co-access cost `∑ c_{ij} · 1[b_i ≠ b_j]`.
 3. Validate the solver's assignment with a 5-line Lean checker (`validatePacking`) and compute
@@ -49,14 +50,10 @@ structure FieldBitLayout where
 /-- Complete packed layout of a concrete Veil `State` structure. -/
 structure StateBitLayout where
   structName : Name
-  numWords   : Nat  -- exact minimum `K ∈ {1, 2, 3, 4}` (`1`→`Packed1`, `2`→`Packed2`, `3..4`→`Packed4`)
+  numWords   : Nat  -- exact minimum `K ≥ 1` (`1` → `Packed1`, `K ≥ 2` → `PackedK`)
   totalBits  : Nat
   fields     : Array FieldBitLayout
   deriving Repr, Inhabited
-
-/-- Representation word count (`1`, `2`, or `4`) corresponding to active lane count `K ∈ {1..4}`. -/
-def StateBitLayout.reprWords (l : StateBitLayout) : Nat :=
-  if l.numWords <= 1 then 1 else if l.numWords <= 2 then 2 else 4
 
 /-- Minimum bits to represent `card` distinct values (`0 .. card-1`). -/
 def bitsForCard (card : Nat) : Nat :=
@@ -144,10 +141,10 @@ def analyzeFieldType (ty : Expr) : MetaM (Option (Nat × Nat)) := do
 
 /-! ## Validator, Offset Prefix Sum, and Co-Access Cost -/
 
-/-- Verify every field is assigned to a word `0 ≤ b_i < numWords` (`1 ≤ numWords ≤ 4`)
+/-- Verify every field is assigned to a word `0 ≤ b_i < numWords` (`numWords ≥ 1`)
     and each word's sum of bit widths is `≤ 62`. -/
 def validatePacking (widths : Array Nat) (numWords : Nat) (assign : Array Nat) : Bool :=
-  if numWords == 0 || numWords > 4 || assign.size != widths.size then false
+  if numWords == 0 || assign.size != widths.size then false
   else
     let loads := (widths.zip assign).foldl (init := Array.replicate numWords 0) fun acc (w, b) =>
       if b < numWords then acc.modify b (· + w) else acc
@@ -164,7 +161,7 @@ def evalCrossWordCost (weights : Array (Nat × Nat × Nat)) (assign : Array Nat)
   weights.foldl (init := 0) fun acc (i, j, w) =>
     if assign.getD i 0 != assign.getD j 0 then acc + w else acc
 
-/-! ## Uniform In-Process `cvc5` `QF_LIA` Layout Solver (`K = 1..4`) -/
+/-! ## Uniform In-Process `cvc5` `QF_LIA` Layout Solver (Arbitrary `K ≥ 1`) -/
 
 private def canonicalizeWeights (n : Nat) (weights : Array (Nat × Nat × Nat)) : Array (Nat × Nat × Nat) := Id.run do
   let mut acc : Std.HashMap (Nat × Nat) Nat := {}
@@ -187,7 +184,7 @@ private def mkOrTerm (tm : cvc5.TermManager) (ts : Array cvc5.Term) : cvc5.Env c
   else if ts.size == 1 then pure ts[0]!
   else tm.mkTerm .OR ts
 
-/-- Solve `QF_LIA` word assignment for a fixed number of 62-bit lanes `k ∈ {1..4}` using
+/-- Solve `QF_LIA` word assignment for a fixed number of 62-bit lanes `k ≥ 1` using
     Veil's bundled in-process `cvc5` FFI. Uses native `Bool` lane indicators `x_{i,lane}`
     with propositional RGS symmetry breaking and pseudo-Boolean `QF_LIA` capacity/cost sums.
     When `k ≥ 2` and `edges` is non-empty, performs incremental `push`/`pop` binary search
@@ -306,17 +303,21 @@ private def solveForK (k : Nat) (widths : Array Nat) (edges : Array (Nat × Nat 
   | .ok opt => return opt
   | .error _ => return none
 
-/-- Uniform `cvc5` `QF_LIA` bit-packing solver over `K ∈ {1, 2, 3, 4}`:
+/-- Uniform `cvc5` `QF_LIA` bit-packing solver over `K ∈ 1..maxWords`:
     finds minimum `K` and (when `K ≥ 2` and `weights` is non-empty) minimum cross-word co-access cost,
-    then checks the result with `validatePacking`. Returns `none` if infeasible in ≤ 4 words. -/
-def solveBitPacking (widths : Array Nat) (weights : Array (Nat × Nat × Nat) := #[]) :
-    MetaM (Option (Nat × Array Nat)) := do
+    then checks the result with `validatePacking`. Returns `none` if infeasible or any field `> 62` bits. -/
+def solveBitPacking (widths : Array Nat) (weights : Array (Nat × Nat × Nat) := #[])
+    (maxWords : Nat := 16) : MetaM (Option (Nat × Array Nat)) := do
   let n := widths.size
   if n == 0 then
     return some (1, #[])
   let sumWidths := widths.foldl (· + ·) 0
-  if widths.any (· > 62) || sumWidths > 248 then
+  if widths.any (· > 62) || maxWords == 0 || sumWidths > maxWords * 62 then
     return none
+  if sumWidths <= 62 then
+    let assign := Array.replicate n 0
+    if validatePacking widths 1 assign then
+      return some (1, assign)
   let edges := canonicalizeWeights n weights
   let deg := edges.foldl (init := Array.replicate n 0) fun acc (i, j, w) =>
     (acc.modify i (· + w)).modify j (· + w)
@@ -324,9 +325,9 @@ def solveBitPacking (widths : Array Nat) (weights : Array (Nat × Nat × Nat) :=
     if widths[i]! != widths[j]! then widths[i]! > widths[j]!
     else if deg[i]! != deg[j]! then deg[i]! > deg[j]!
     else i < j
-  for k in #[1, 2, 3, 4] do
-    if sumWidths > k * 62 then
-      continue
+  let kMin := max 2 ((sumWidths + 61) / 62)
+  let kMax := Nat.min maxWords n
+  for k in [kMin : kMax + 1] do
     if let some assign ← (solveForK k widths edges order : IO _) then
       if validatePacking widths k assign then
         return some (k, assign)
@@ -627,11 +628,11 @@ def extractCoAccessWeights (stateTy : Expr) (labelConstName : Name)
   return out.qsort fun a b => if a.1 != b.1 then a.1 < b.1 else a.2.1 < b.2.1
 
 /-- Compute a solver-optimized non-straddling 62-bit-lane layout for a concrete Veil `State`
-    structure `stateTy` using Veil's in-process `cvc5` `QF_LIA` solver (`K = 1..4`).
+    structure `stateTy` using Veil's in-process `cvc5` `QF_LIA` solver (`K = 1..maxWords`).
     When `coAccess` is empty, finds minimum `K`; when non-empty, lexicographically minimizes
-    `(K, cross-word co-access cost)`. Returns `none` if any field is unbounded or > 4 words. -/
-def computeStateBitLayout (stateTy : Expr) (coAccess : Array (Nat × Nat × Nat) := #[]) :
-    MetaM (Option StateBitLayout) := do
+    `(K, cross-word co-access cost)`. Returns `none` if any field is unbounded or > 62 bits. -/
+def computeStateBitLayout (stateTy : Expr) (coAccess : Array (Nat × Nat × Nat) := #[])
+    (maxWords : Nat := 16) : MetaM (Option StateBitLayout) := do
   let stateTy ← whnf stateTy
   let some structName := stateTy.getAppFn.constName? | return none
   let env ← getEnv
@@ -651,7 +652,7 @@ def computeStateBitLayout (stateTy : Expr) (coAccess : Array (Nat × Nat × Nat)
   let some specs := fieldSpecs? | return none
   let widths := specs.map fun (_, _, _, fBits) => fBits
   let totalBits := widths.foldl (· + ·) 0
-  let some (numWords, assign) ← solveBitPacking widths coAccess | return none
+  let some (numWords, assign) ← solveBitPacking widths coAccess maxWords | return none
   if !validatePacking widths numWords assign then
     return none
   let placements := assignBitOffsets widths numWords assign

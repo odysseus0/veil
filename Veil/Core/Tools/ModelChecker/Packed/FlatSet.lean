@@ -3,23 +3,25 @@ module
 public import Veil.Core.Tools.ModelChecker.Packed.Word
 
 /-!
-# Unboxed SoA Open-Addressed Hash Sets (`FlatPacked1Set`, `FlatPacked2Set`)
+# Unboxed Open-Addressed Hash Sets (`FlatPacked1Set`, `FlatPackedKSet`)
 
 Pure Lean 4, zero `unsafe`, zero `@[implemented_by]`, strictly 3 axioms.
 - `FlatPacked1Set`: 1 flat `Array Nat` (`0` = empty, `w.toNat + 1` = occupied).
-- `FlatPacked2Set`: 2 parallel `Array Nat`s in SoA (`slots0` has `0` = empty, `w0.toNat + 1` = occupied;
-  `slots1` has `w1.toNat`).
+- `FlatPackedKSet`: 1 flat `Array Nat` of stride `K ≥ 2` (`slots[slot * K + 0]` has `0` = empty,
+  `w0.toNat + 1` = occupied; `slots[slot * K + j]` has `w_j.toNat` for `1 ≤ j < K`).
+  All `K` words of a state sit in contiguous memory (same cache line for `K ≤ 8`), with zero
+  heap objects per state and a 3-axiom proved size invariant.
 
 Every element is `< 2^63`, so Lean 4 stores unboxed tagged scalars inline with zero heap
 allocation and zero atomic RC traffic. Duplicate hits (~85–90% of BFS probes) take a
-zero-allocation read-only fast path (`contains`).
+zero-allocation read-only fast path (`contains` / `containsSliceH`).
 -/
 
 @[expose] public section
 
 namespace Veil.ModelChecker.Packed
 
-/-! ## `FlatPacked1Set` (≤ 62-bit states) -/
+/-! ## `FlatPacked1Set` (`≤ 62`-bit states) -/
 
 structure FlatPacked1Set where
   slots : Array Nat
@@ -41,7 +43,7 @@ def empty (pow2 : Nat := 16) : FlatPacked1Set :=
 instance : Inhabited FlatPacked1Set :=
   ⟨{ slots := Array.replicate 1 0, mask := 0, count := 0, hcap := by simp }⟩
 
-@[inline] def containsAux (slots : Array Nat) (mask : USize) (key : Nat)
+@[inline] def containsAux (slots : @& Array Nat) (mask : USize) (key : Nat)
     (idx : USize) (fuel : Nat) : Bool :=
   match fuel with
   | 0 => false
@@ -53,7 +55,7 @@ instance : Inhabited FlatPacked1Set :=
       else containsAux slots mask key ((idx + 1) &&& mask) fuel'
     else false
 
-@[inline] def contains (t : FlatPacked1Set) (w : Packed1) : Bool :=
+@[inline] def contains (t : @& FlatPacked1Set) (w : Packed1) : Bool :=
   let key := w.toNat + 1
   let idx : USize := (Packed1.hash w).toUSize &&& t.mask
   containsAux t.slots t.mask key idx t.slots.size
@@ -131,371 +133,194 @@ theorem probeInsertAux_size (slots : Array Nat) (mask : USize)
 
 end FlatPacked1Set
 
-/-! ## `FlatPacked2Set` (≤ 124-bit states, SoA 2-lane unboxed `Array Nat`) -/
+/-! ## `FlatPackedKSet` (arbitrary `K ≥ 2`, contiguous stride-`K` flat `Array Nat`) -/
 
-structure FlatPacked2Set where
-  slots0 : Array Nat
-  slots1 : Array Nat
-  mask   : USize
-  count  : Nat
-  hcap0  : slots0.size = mask.toNat + 1
-  hcap1  : slots1.size = mask.toNat + 1
+structure FlatPackedKSet where
+  k     : Nat
+  kUS   : USize
+  slots : Array Nat
+  mask  : USize
+  count : Nat
+  hk    : k > 0
+  hcap  : slots.size = (mask.toNat + 1) * k
 
-namespace FlatPacked2Set
+namespace FlatPackedKSet
 
-def empty (pow2 : Nat := 16) : FlatPacked2Set :=
+def fallbackEmpty : FlatPackedKSet :=
+  { k := 1, kUS := 1, slots := Array.replicate 1 0, mask := 0, count := 0,
+    hk := by decide, hcap := by simp }
+
+def empty (k : Nat) (pow2 : Nat := 16) : FlatPackedKSet :=
+  let k' := max k 1
   let cap := 1 <<< pow2
-  let s0 := Array.replicate cap 0
-  let s1 := Array.replicate cap 0
+  let slots := Array.replicate (cap * k') 0
   let mask : USize := (cap - 1).toUSize
-  if h0 : s0.size = mask.toNat + 1 then
-    if h1 : s1.size = mask.toNat + 1 then
-      { slots0 := s0, slots1 := s1, mask, count := 0, hcap0 := h0, hcap1 := h1 }
-    else
-      { slots0 := Array.replicate 1 0, slots1 := Array.replicate 1 0, mask := 0, count := 0,
-        hcap0 := by simp, hcap1 := by simp }
-  else
-    { slots0 := Array.replicate 1 0, slots1 := Array.replicate 1 0, mask := 0, count := 0,
-      hcap0 := by simp, hcap1 := by simp }
-
-instance : Inhabited FlatPacked2Set :=
-  ⟨{ slots0 := Array.replicate 1 0, slots1 := Array.replicate 1 0, mask := 0, count := 0,
-     hcap0 := by simp, hcap1 := by simp }⟩
-
-@[inline] def containsAux (s0 s1 : Array Nat) (mask : USize) (k0 k1 : Nat)
-    (idx : USize) (fuel : Nat) : Bool :=
-  match fuel with
-  | 0 => false
-  | fuel' + 1 =>
-    if h0 : idx.toNat < s0.size then
-      let v0 := s0.uget idx h0
-      if v0 == 0 then false
-      else if v0 == k0 then
-        if h1 : idx.toNat < s1.size then
-          if s1.uget idx h1 == k1 then true
-          else containsAux s0 s1 mask k0 k1 ((idx + 1) &&& mask) fuel'
-        else false
-      else
-        containsAux s0 s1 mask k0 k1 ((idx + 1) &&& mask) fuel'
-    else false
-
-@[inline] def contains (t : FlatPacked2Set) (w0 w1 : UInt64) : Bool :=
-  let k0 := w0.toNat + 1
-  let k1 := w1.toNat
-  let idx : USize := (mix64 (w0 ^^^ mix64 w1)).toUSize &&& t.mask
-  containsAux t.slots0 t.slots1 t.mask k0 k1 idx t.slots0.size
-
-@[inline] def probeInsertAux (s0 s1 : Array Nat) (mask : USize) (k0 k1 : Nat)
-    (idx : USize) (fuel : Nat) : Array Nat × Array Nat × Bool :=
-  match fuel with
-  | 0 => (s0, s1, false)
-  | fuel' + 1 =>
-    if h0 : idx.toNat < s0.size then
-      let v0 := s0.uget idx h0
-      if v0 == 0 then
-        if h1 : idx.toNat < s1.size then
-          (s0.uset idx k0 h0, s1.uset idx k1 h1, true)
-        else (s0, s1, false)
-      else if v0 == k0 then
-        if h1 : idx.toNat < s1.size then
-          if s1.uget idx h1 == k1 then
-            (s0, s1, false)
-          else
-            probeInsertAux s0 s1 mask k0 k1 ((idx + 1) &&& mask) fuel'
-        else (s0, s1, false)
-      else
-        probeInsertAux s0 s1 mask k0 k1 ((idx + 1) &&& mask) fuel'
-    else (s0, s1, false)
-
-theorem probeInsertAux_sizes (s0 s1 : Array Nat) (mask : USize) (k0 k1 : Nat)
-    (idx : USize) (fuel : Nat) :
-    let r := probeInsertAux s0 s1 mask k0 k1 idx fuel
-    r.1.size = s0.size ∧ r.2.1.size = s1.size := by
-  induction fuel generalizing idx with
-  | zero => exact ⟨rfl, rfl⟩
-  | succ fuel' ih =>
-    unfold probeInsertAux
-    split
-    · dsimp only
-      split
-      · split
-        · simp
-        · exact ⟨rfl, rfl⟩
-      · split
-        · split
-          · split
-            · exact ⟨rfl, rfl⟩
-            · exact ih ((idx + 1) &&& mask)
-          · exact ⟨rfl, rfl⟩
-        · exact ih ((idx + 1) &&& mask)
-    · exact ⟨rfl, rfl⟩
-
-@[noinline] def grow (t : FlatPacked2Set) : FlatPacked2Set :=
-  let oldCap := t.slots0.size
-  let newCap := oldCap * 2
-  let newMask : USize := (newCap - 1).toUSize
-  let ns0 := Array.replicate newCap 0
-  let ns1 := Array.replicate newCap 0
-  if hn0 : ns0.size = newMask.toNat + 1 then
-    if hn1 : ns1.size = newMask.toNat + 1 then
-      let rec rehash (rem i : Nat) (d0 d1 : Array Nat)
-          (hd0 : d0.size = newMask.toNat + 1) (hd1 : d1.size = newMask.toNat + 1) :
-          { p : Array Nat × Array Nat // p.1.size = newMask.toNat + 1 ∧ p.2.size = newMask.toNat + 1 } :=
-        match rem with
-        | 0 => ⟨(d0, d1), hd0, hd1⟩
-        | rem' + 1 =>
-          if hi0 : i < t.slots0.size then
-            let k0 := t.slots0[i]
-            if k0 == 0 then
-              rehash rem' (i + 1) d0 d1 hd0 hd1
-            else if hi1 : i < t.slots1.size then
-              let k1 := t.slots1[i]
-              let w : Packed2 := ⟨(k0 - 1).toUInt64, k1.toUInt64⟩
-              let idx : USize := (Packed2.hash w).toUSize &&& newMask
-              let res := probeInsertAux d0 d1 newMask k0 k1 idx newCap
-              have hs := probeInsertAux_sizes d0 d1 newMask k0 k1 idx newCap
-              have h0' : res.1.size = newMask.toNat + 1 := by rw [hs.1, hd0]
-              have h1' : res.2.1.size = newMask.toNat + 1 := by rw [hs.2, hd1]
-              rehash rem' (i + 1) res.1 res.2.1 h0' h1'
-            else ⟨(d0, d1), hd0, hd1⟩
-          else ⟨(d0, d1), hd0, hd1⟩
-      let ⟨(f0, f1), hf0, hf1⟩ := rehash t.slots0.size 0 ns0 ns1 hn0 hn1
-      { slots0 := f0, slots1 := f1, mask := newMask, count := t.count, hcap0 := hf0, hcap1 := hf1 }
-    else t
-  else t
-
-@[inline] def insert (t : FlatPacked2Set) (w0 w1 : UInt64) : FlatPacked2Set × Bool :=
-  let t := if t.count * 2 >= t.slots0.size then t.grow else t
-  let ⟨s0, s1, mask, count, hcap0, hcap1⟩ := t
-  let k0 := w0.toNat + 1
-  let k1 := w1.toNat
-  let idx : USize := (mix64 (w0 ^^^ mix64 w1)).toUSize &&& mask
-  let res := probeInsertAux s0 s1 mask k0 k1 idx s0.size
-  have hs := probeInsertAux_sizes s0 s1 mask k0 k1 idx s0.size
-  have h0' : res.1.size = mask.toNat + 1 := by rw [hs.1, hcap0]
-  have h1' : res.2.1.size = mask.toNat + 1 := by rw [hs.2, hcap1]
-  ({ slots0 := res.1, slots1 := res.2.1, mask,
-     count := if res.2.2 then count + 1 else count, hcap0 := h0', hcap1 := h1' }, res.2.2)
-
-end FlatPacked2Set
-
-/-! ## `FlatPacked4Set` (≤ 248-bit states, SoA 4-lane unboxed `Array Nat`) -/
-
-structure FlatPacked4Set where
-  slots0 : Array Nat
-  slots1 : Array Nat
-  slots2 : Array Nat
-  slots3 : Array Nat
-  mask   : USize
-  count  : Nat
-  hcap0  : slots0.size = mask.toNat + 1
-  hcap1  : slots1.size = mask.toNat + 1
-  hcap2  : slots2.size = mask.toNat + 1
-  hcap3  : slots3.size = mask.toNat + 1
-
-namespace FlatPacked4Set
-
-def fallbackEmpty : FlatPacked4Set :=
-  { slots0 := Array.replicate 1 0, slots1 := Array.replicate 1 0,
-    slots2 := Array.replicate 1 0, slots3 := Array.replicate 1 0,
-    mask := 0, count := 0,
-    hcap0 := by simp, hcap1 := by simp, hcap2 := by simp, hcap3 := by simp }
-
-def empty (pow2 : Nat := 16) : FlatPacked4Set :=
-  let cap := 1 <<< pow2
-  let s0 := Array.replicate cap 0
-  let s1 := Array.replicate cap 0
-  let s2 := Array.replicate cap 0
-  let s3 := Array.replicate cap 0
-  let mask : USize := (cap - 1).toUSize
-  if h0 : s0.size = mask.toNat + 1 then
-    if h1 : s1.size = mask.toNat + 1 then
-      if h2 : s2.size = mask.toNat + 1 then
-        if h3 : s3.size = mask.toNat + 1 then
-          { slots0 := s0, slots1 := s1, slots2 := s2, slots3 := s3, mask, count := 0,
-            hcap0 := h0, hcap1 := h1, hcap2 := h2, hcap3 := h3 }
-        else fallbackEmpty
-      else fallbackEmpty
+  if hk : k' > 0 then
+    if hcap : slots.size = (mask.toNat + 1) * k' then
+      { k := k', kUS := k'.toUSize, slots, mask, count := 0, hk, hcap }
     else fallbackEmpty
   else fallbackEmpty
 
-instance : Inhabited FlatPacked4Set := ⟨fallbackEmpty⟩
+instance : Inhabited FlatPackedKSet := ⟨fallbackEmpty⟩
 
-@[inline] def containsAux (s0 s1 s2 s3 : Array Nat) (mask : USize) (k0 k1 k2 k3 : Nat)
+/-- Compare tail lanes `1 .. k-1` between `slots[dstBase + j]` and `src[srcBase + j]`. -/
+@[inline] def eqTailGo (slots src : @& Array Nat) (dstBase srcBase k j : USize) : Bool :=
+  if hj : j < k then
+    let di := dstBase + j
+    let si := srcBase + j
+    if hd : di.toNat < slots.size then
+      if hs : si.toNat < src.size then
+        if slots.uget di hd == src.uget si hs then
+          eqTailGo slots src dstBase srcBase k (j + 1)
+        else false
+      else false
+    else false
+  else true
+termination_by k.toNat - j.toNat
+decreasing_by exact usize_sub_succ_lt j k hj
+
+@[inline] def containsAux (slots src : @& Array Nat) (mask kUS srcOff : USize) (k0 : Nat)
     (idx : USize) (fuel : Nat) : Bool :=
   match fuel with
   | 0 => false
   | fuel' + 1 =>
-    if h0 : idx.toNat < s0.size then
-      let v0 := s0.uget idx h0
+    let base := idx * kUS
+    if h0 : base.toNat < slots.size then
+      let v0 := slots.uget base h0
       if v0 == 0 then false
-      else if v0 == k0 then
-        if h1 : idx.toNat < s1.size then
-          if s1.uget idx h1 == k1 then
-            if h2 : idx.toNat < s2.size then
-              if s2.uget idx h2 == k2 then
-                if h3 : idx.toNat < s3.size then
-                  if s3.uget idx h3 == k3 then true
-                  else containsAux s0 s1 s2 s3 mask k0 k1 k2 k3 ((idx + 1) &&& mask) fuel'
-                else false
-              else containsAux s0 s1 s2 s3 mask k0 k1 k2 k3 ((idx + 1) &&& mask) fuel'
-            else false
-          else containsAux s0 s1 s2 s3 mask k0 k1 k2 k3 ((idx + 1) &&& mask) fuel'
-        else false
-      else
-        containsAux s0 s1 s2 s3 mask k0 k1 k2 k3 ((idx + 1) &&& mask) fuel'
+      else if v0 == k0 && eqTailGo slots src base srcOff kUS 1 then true
+      else containsAux slots src mask kUS srcOff k0 ((idx + 1) &&& mask) fuel'
     else false
 
-@[inline] def contains (t : FlatPacked4Set) (w0 w1 w2 w3 : UInt64) : Bool :=
-  let k0 := w0.toNat + 1
-  let k1 := w1.toNat
-  let k2 := w2.toNat
-  let k3 := w3.toNat
-  let idx : USize := (hash4 w0 w1 w2 w3).toUSize &&& t.mask
-  containsAux t.slots0 t.slots1 t.slots2 t.slots3 t.mask k0 k1 k2 k3 idx t.slots0.size
+/-- Zero-allocation membership test reading `K` contiguous words from `src[srcOff ..]` with precomputed hash `h`. -/
+@[inline] def containsSliceH (t : @& FlatPackedKSet) (src : @& Array Nat) (srcOff : USize) (h : UInt64) : Bool :=
+  if hs0 : srcOff.toNat < src.size then
+    let k0 := src.uget srcOff hs0 + 1
+    let idx : USize := h.toUSize &&& t.mask
+    containsAux t.slots src t.mask t.kUS srcOff k0 idx (t.mask.toNat + 1)
+  else false
 
-@[inline] def probeInsertAux (s0 s1 s2 s3 : Array Nat) (mask : USize) (k0 k1 k2 k3 : Nat)
-    (idx : USize) (fuel : Nat) : Array Nat × Array Nat × Array Nat × Array Nat × Bool :=
+@[inline] def containsSlice (t : @& FlatPackedKSet) (src : @& Array Nat) (srcOff : USize) : Bool :=
+  containsSliceH t src srcOff (hashSlice src srcOff t.kUS)
+
+@[inline] def contains (t : @& FlatPackedKSet) (p : @& PackedK) : Bool :=
+  containsSlice t p.words 0
+
+/-- Write tail lanes `1 .. k-1` from `src[srcBase + j]` into `slots[dstBase + j]` in-place. -/
+@[inline] def writeTailAux (slots : Array Nat) (src : @& Array Nat) (dstBase srcBase : USize)
+    (rem : Nat) (j : USize) : Array Nat :=
+  match rem with
+  | 0 => slots
+  | rem' + 1 =>
+    let di := dstBase + j
+    let si := srcBase + j
+    if hd : di.toNat < slots.size then
+      if hs : si.toNat < src.size then
+        writeTailAux (slots.uset di (src.uget si hs) hd) src dstBase srcBase rem' (j + 1)
+      else slots
+    else slots
+
+theorem writeTailAux_size (slots src : Array Nat) (dstBase srcBase : USize)
+    (rem : Nat) (j : USize) :
+    (writeTailAux slots src dstBase srcBase rem j).size = slots.size := by
+  induction rem generalizing slots j with
+  | zero => rfl
+  | succ rem' ih =>
+    unfold writeTailAux
+    dsimp only
+    split
+    · split
+      · rw [ih, Array.size_uset]
+      · rfl
+    · rfl
+
+@[inline] def probeInsertAux (slots : Array Nat) (src : @& Array Nat)
+    (mask kUS srcOff : USize) (k k0 : Nat) (idx : USize) (fuel : Nat) : Array Nat × Bool :=
   match fuel with
-  | 0 => (s0, s1, s2, s3, false)
+  | 0 => (slots, false)
   | fuel' + 1 =>
-    if h0 : idx.toNat < s0.size then
-      let v0 := s0.uget idx h0
+    let base := idx * kUS
+    if h0 : base.toNat < slots.size then
+      let v0 := slots.uget base h0
       if v0 == 0 then
-        if h1 : idx.toNat < s1.size then
-          if h2 : idx.toNat < s2.size then
-            if h3 : idx.toNat < s3.size then
-              (s0.uset idx k0 h0, s1.uset idx k1 h1, s2.uset idx k2 h2, s3.uset idx k3 h3, true)
-            else (s0, s1, s2, s3, false)
-          else (s0, s1, s2, s3, false)
-        else (s0, s1, s2, s3, false)
-      else if v0 == k0 then
-        if h1 : idx.toNat < s1.size then
-          if s1.uget idx h1 == k1 then
-            if h2 : idx.toNat < s2.size then
-              if s2.uget idx h2 == k2 then
-                if h3 : idx.toNat < s3.size then
-                  if s3.uget idx h3 == k3 then
-                    (s0, s1, s2, s3, false)
-                  else
-                    probeInsertAux s0 s1 s2 s3 mask k0 k1 k2 k3 ((idx + 1) &&& mask) fuel'
-                else (s0, s1, s2, s3, false)
-              else
-                probeInsertAux s0 s1 s2 s3 mask k0 k1 k2 k3 ((idx + 1) &&& mask) fuel'
-            else (s0, s1, s2, s3, false)
-          else
-            probeInsertAux s0 s1 s2 s3 mask k0 k1 k2 k3 ((idx + 1) &&& mask) fuel'
-        else (s0, s1, s2, s3, false)
+        let s1 := slots.uset base k0 h0
+        let s2 := writeTailAux s1 src base srcOff (k - 1) 1
+        (s2, true)
+      else if v0 == k0 && eqTailGo slots src base srcOff kUS 1 then
+        (slots, false)
       else
-        probeInsertAux s0 s1 s2 s3 mask k0 k1 k2 k3 ((idx + 1) &&& mask) fuel'
-    else (s0, s1, s2, s3, false)
+        probeInsertAux slots src mask kUS srcOff k k0 ((idx + 1) &&& mask) fuel'
+    else (slots, false)
 
-theorem probeInsertAux_sizes (s0 s1 s2 s3 : Array Nat) (mask : USize) (k0 k1 k2 k3 : Nat)
-    (idx : USize) (fuel : Nat) :
-    let r := probeInsertAux s0 s1 s2 s3 mask k0 k1 k2 k3 idx fuel
-    r.1.size = s0.size ∧ r.2.1.size = s1.size ∧ r.2.2.1.size = s2.size ∧ r.2.2.2.1.size = s3.size := by
+theorem probeInsertAux_size (slots src : Array Nat)
+    (mask kUS srcOff : USize) (k k0 : Nat) (idx : USize) (fuel : Nat) :
+    (probeInsertAux slots src mask kUS srcOff k k0 idx fuel).1.size = slots.size := by
   induction fuel generalizing idx with
-  | zero => exact ⟨rfl, rfl, rfl, rfl⟩
+  | zero => rfl
   | succ fuel' ih =>
     unfold probeInsertAux
+    dsimp only
     split
-    · dsimp only
-      split
+    · split
+      · rw [writeTailAux_size, Array.size_uset]
       · split
-        · split
-          · split
-            · simp
-            · exact ⟨rfl, rfl, rfl, rfl⟩
-          · exact ⟨rfl, rfl, rfl, rfl⟩
-        · exact ⟨rfl, rfl, rfl, rfl⟩
-      · split
-        · split
-          · split
-            · split
-              · split
-                · split
-                  · split
-                    · exact ⟨rfl, rfl, rfl, rfl⟩
-                    · exact ih ((idx + 1) &&& mask)
-                  · exact ⟨rfl, rfl, rfl, rfl⟩
-                · exact ih ((idx + 1) &&& mask)
-              · exact ⟨rfl, rfl, rfl, rfl⟩
-            · exact ih ((idx + 1) &&& mask)
-          · exact ⟨rfl, rfl, rfl, rfl⟩
+        · rfl
         · exact ih ((idx + 1) &&& mask)
-    · exact ⟨rfl, rfl, rfl, rfl⟩
+    · rfl
 
-@[noinline] def grow (t : FlatPacked4Set) : FlatPacked4Set :=
-  let oldCap := t.slots0.size
+@[noinline] def grow (t : FlatPackedKSet) : FlatPackedKSet :=
+  let oldCap := t.mask.toNat + 1
   let newCap := oldCap * 2
   let newMask : USize := (newCap - 1).toUSize
-  let ns0 := Array.replicate newCap 0
-  let ns1 := Array.replicate newCap 0
-  let ns2 := Array.replicate newCap 0
-  let ns3 := Array.replicate newCap 0
-  if hn0 : ns0.size = newMask.toNat + 1 then
-    if hn1 : ns1.size = newMask.toNat + 1 then
-      if hn2 : ns2.size = newMask.toNat + 1 then
-        if hn3 : ns3.size = newMask.toNat + 1 then
-          let rec rehash (rem i : Nat) (d0 d1 d2 d3 : Array Nat)
-              (hd0 : d0.size = newMask.toNat + 1) (hd1 : d1.size = newMask.toNat + 1)
-              (hd2 : d2.size = newMask.toNat + 1) (hd3 : d3.size = newMask.toNat + 1) :
-              { p : Array Nat × Array Nat × Array Nat × Array Nat //
-                p.1.size = newMask.toNat + 1 ∧ p.2.1.size = newMask.toNat + 1 ∧
-                p.2.2.1.size = newMask.toNat + 1 ∧ p.2.2.2.size = newMask.toNat + 1 } :=
-            match rem with
-            | 0 => ⟨(d0, d1, d2, d3), hd0, hd1, hd2, hd3⟩
-            | rem' + 1 =>
-              if hi0 : i < t.slots0.size then
-                let k0 := t.slots0[i]
-                if k0 == 0 then
-                  rehash rem' (i + 1) d0 d1 d2 d3 hd0 hd1 hd2 hd3
-                else if hi1 : i < t.slots1.size then
-                  if hi2 : i < t.slots2.size then
-                    if hi3 : i < t.slots3.size then
-                      let k1 := t.slots1[i]
-                      let k2 := t.slots2[i]
-                      let k3 := t.slots3[i]
-                      let idx : USize := (hash4 (k0 - 1).toUInt64 k1.toUInt64 k2.toUInt64 k3.toUInt64).toUSize &&& newMask
-                      let res := probeInsertAux d0 d1 d2 d3 newMask k0 k1 k2 k3 idx newCap
-                      have hs := probeInsertAux_sizes d0 d1 d2 d3 newMask k0 k1 k2 k3 idx newCap
-                      have h0' : res.1.size = newMask.toNat + 1 := by rw [hs.1, hd0]
-                      have h1' : res.2.1.size = newMask.toNat + 1 := by rw [hs.2.1, hd1]
-                      have h2' : res.2.2.1.size = newMask.toNat + 1 := by rw [hs.2.2.1, hd2]
-                      have h3' : res.2.2.2.1.size = newMask.toNat + 1 := by rw [hs.2.2.2, hd3]
-                      rehash rem' (i + 1) res.1 res.2.1 res.2.2.1 res.2.2.2.1 h0' h1' h2' h3'
-                    else ⟨(d0, d1, d2, d3), hd0, hd1, hd2, hd3⟩
-                  else ⟨(d0, d1, d2, d3), hd0, hd1, hd2, hd3⟩
-                else ⟨(d0, d1, d2, d3), hd0, hd1, hd2, hd3⟩
-              else ⟨(d0, d1, d2, d3), hd0, hd1, hd2, hd3⟩
-          let ⟨(f0, f1, f2, f3), hf0, hf1, hf2, hf3⟩ :=
-            rehash t.slots0.size 0 ns0 ns1 ns2 ns3 hn0 hn1 hn2 hn3
-          { slots0 := f0, slots1 := f1, slots2 := f2, slots3 := f3,
-            mask := newMask, count := t.count,
-            hcap0 := hf0, hcap1 := hf1, hcap2 := hf2, hcap3 := hf3 }
-        else t
-      else t
-    else t
+  let newSlots := Array.replicate (newCap * t.k) 0
+  if hnew : newSlots.size = (newMask.toNat + 1) * t.k then
+    let rec rehash (rem : Nat) (oldBase : USize) (dst : Array Nat)
+        (hdst : dst.size = (newMask.toNat + 1) * t.k) :
+        { a : Array Nat // a.size = (newMask.toNat + 1) * t.k } :=
+      match rem with
+      | 0 => ⟨dst, hdst⟩
+      | rem' + 1 =>
+        if h0 : oldBase.toNat < t.slots.size then
+          let k0 := t.slots.uget oldBase h0
+          if k0 == 0 then
+            rehash rem' (oldBase + t.kUS) dst hdst
+          else
+            let h := hashSlotOccupied t.slots oldBase t.kUS
+            let idx : USize := h.toUSize &&& newMask
+            let res := probeInsertAux dst t.slots newMask t.kUS oldBase t.k k0 idx newCap
+            have h' : res.1.size = (newMask.toNat + 1) * t.k := by
+              rw [probeInsertAux_size, hdst]
+            rehash rem' (oldBase + t.kUS) res.1 h'
+        else
+          ⟨dst, hdst⟩
+    let ⟨finalSlots, hfinal⟩ := rehash oldCap 0 newSlots hnew
+    { k := t.k, kUS := t.kUS, slots := finalSlots, mask := newMask, count := t.count,
+      hk := t.hk, hcap := hfinal }
   else t
 
-@[inline] def insert (t : FlatPacked4Set) (w0 w1 w2 w3 : UInt64) : FlatPacked4Set × Bool :=
-  let t := if t.count * 2 >= t.slots0.size then t.grow else t
-  let ⟨s0, s1, s2, s3, mask, count, hcap0, hcap1, hcap2, hcap3⟩ := t
-  let k0 := w0.toNat + 1
-  let k1 := w1.toNat
-  let k2 := w2.toNat
-  let k3 := w3.toNat
-  let idx : USize := (hash4 w0 w1 w2 w3).toUSize &&& mask
-  let res := probeInsertAux s0 s1 s2 s3 mask k0 k1 k2 k3 idx s0.size
-  have hs := probeInsertAux_sizes s0 s1 s2 s3 mask k0 k1 k2 k3 idx s0.size
-  have h0' : res.1.size = mask.toNat + 1 := by rw [hs.1, hcap0]
-  have h1' : res.2.1.size = mask.toNat + 1 := by rw [hs.2.1, hcap1]
-  have h2' : res.2.2.1.size = mask.toNat + 1 := by rw [hs.2.2.1, hcap2]
-  have h3' : res.2.2.2.1.size = mask.toNat + 1 := by rw [hs.2.2.2, hcap3]
-  ({ slots0 := res.1, slots1 := res.2.1, slots2 := res.2.2.1, slots3 := res.2.2.2.1, mask,
-     count := if res.2.2.2.2 then count + 1 else count,
-     hcap0 := h0', hcap1 := h1', hcap2 := h2', hcap3 := h3' }, res.2.2.2.2)
+/-- Insert `K` contiguous words from `src[srcOff ..]` with precomputed hash `h`. -/
+@[inline] def insertSliceH (t : FlatPackedKSet) (src : @& Array Nat) (srcOff : USize) (h : UInt64) :
+    FlatPackedKSet × Bool :=
+  let t := if t.count * 2 >= t.mask.toNat + 1 then t.grow else t
+  let ⟨k, kUS, slots, mask, count, hk, hcap⟩ := t
+  if hs0 : srcOff.toNat < src.size then
+    let k0 := src.uget srcOff hs0 + 1
+    let idx : USize := h.toUSize &&& mask
+    let res := probeInsertAux slots src mask kUS srcOff k k0 idx (mask.toNat + 1)
+    have h' : res.1.size = (mask.toNat + 1) * k := by
+      rw [probeInsertAux_size, hcap]
+    ({ k, kUS, slots := res.1, mask, count := if res.2 then count + 1 else count,
+       hk, hcap := h' }, res.2)
+  else
+    ({ k, kUS, slots, mask, count, hk, hcap }, false)
 
-end FlatPacked4Set
+@[inline] def insertSlice (t : FlatPackedKSet) (src : @& Array Nat) (srcOff : USize) :
+    FlatPackedKSet × Bool :=
+  insertSliceH t src srcOff (hashSlice src srcOff t.kUS)
+
+@[inline] def insert (t : FlatPackedKSet) (p : @& PackedK) : FlatPackedKSet × Bool :=
+  insertSlice t p.words 0
+
+end FlatPackedKSet
 
 end Veil.ModelChecker.Packed
