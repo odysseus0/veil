@@ -5,6 +5,8 @@ public meta import cvc5
 public import Veil.Frontend.DSL.State.Types
 public import Veil.Frontend.DSL.State.Concrete
 public import Veil.Frontend.DSL.State.BitVecAsFinset
+public import Veil.Util.SortedList
+public import Veil.Util.SortedArray
 public meta import Veil.Frontend.DSL.State.StateAccess
 
 /-!
@@ -37,15 +39,33 @@ structure FiniteTypeLayout where
   bits : Nat
   deriving Repr, Inhabited
 
-/-- Placement of one Veil state field inside a multi-word packed state. -/
-structure FieldBitLayout where
-  name      : Name
+/-- Placement of one non-straddling `≤ 62`-bit chunk of a field inside a packed lane. -/
+structure FieldChunkLayout where
   wordIdx   : Nat   -- 0-based 62-bit lane index (`0 ≤ wordIdx < numWords`)
-  bitOff    : Nat   -- bit offset within lane `wordIdx` (`bitOff + totalBits ≤ 62`)
-  domCard   : Nat   -- 1 for individuals, `|D|` for relations/functions
-  elemBits  : Nat   -- bits per element (1 for relations/Bool, `ceil(log2 |V|)` for functions)
-  totalBits : Nat   -- `domCard * elemBits`
+  bitOff    : Nat   -- bit offset within lane `wordIdx` (`bitOff + chunkBits ≤ 62`)
+  elemStart : Nat   -- starting flattened element index within parent field
+  elemCount : Nat   -- number of elements stored in this chunk
+  chunkBits : Nat   -- `elemCount * elemBits ≤ 62`
   deriving Repr, Inhabited
+
+/-- Placement of one Veil state field inside a multi-word packed state.
+    Normal fields (`totalBits ≤ 62`) have `chunks.size == 1` and `elemsPerChunk == domCard`;
+    wide fields (`totalBits > 62`, `elemBits ≤ 62`) are split into non-straddling chunks of
+    `elemsPerChunk = 62 / elemBits` elements each, placed by the same `cvc5` solver. -/
+structure FieldBitLayout where
+  name          : Name
+  wordIdx       : Nat   -- primary 0-based lane (`chunks[0]!.wordIdx`)
+  bitOff        : Nat   -- primary bit offset (`chunks[0]!.bitOff`)
+  domCard       : Nat   -- 1 for individuals, `|D|` for relations/functions
+  elemBits      : Nat   -- bits per element (1 for relations/Bool, `ceil(log2 |V|)` for functions)
+  totalBits     : Nat   -- `domCard * elemBits`
+  elemsPerChunk : Nat := domCard
+  chunks        : Array FieldChunkLayout := #[]
+  deriving Repr, Inhabited
+
+/-- Whether a field is split across multiple `≤ 62`-bit chunks. -/
+def FieldBitLayout.isChunked (fl : FieldBitLayout) : Bool :=
+  fl.chunks.size > 1
 
 /-- Complete packed layout of a concrete Veil `State` structure. -/
 structure StateBitLayout where
@@ -59,9 +79,22 @@ structure StateBitLayout where
 def bitsForCard (card : Nat) : Nat :=
   if card <= 1 then 1 else Nat.log2 (card - 1) + 1
 
-/-- Compute `(card, bits)` for a concrete finite value type (`Bool`, `Fin n`, `Unit`,
-    nullary enum inductive, or flat structure of finite types). Returns `none` if unbounded. -/
+/-- Compute `(card, bits)` for a concrete finite value type (`Bool`, `Fin n`, `Unit`, `Option`,
+    finite set codomains `BitVecAsFinset`/`ArrayAsFinset`/`OrdList`/`OrdArray`, nullary enum
+    inductive, or flat structure of finite types). Returns `none` if unbounded. -/
 partial def analyzeFiniteType (ty : Expr) : MetaM (Option FiniteTypeLayout) := do
+  -- Recognize wrapper finite-set codomains before full `whnf` unfolds `ArrayAsFinset`/`OrdList`/`OrdArray`.
+  let tyR ← withTransparency .reducible <| whnf ty
+  if let some name := tyR.getAppFn.constName? then
+    let args := tyR.getAppArgs
+    if name == ``Veil.BitVecAsFinset || name == ``Veil.ArrayAsFinset ||
+       name == ``OrdList || name == ``OrdArray then
+      if h : 0 < args.size then
+        let some ld ← analyzeFiniteType args[0] | return none
+        let bits := max 1 ld.card
+        if bits <= 62 then
+          return some { card := 2 ^ ld.card, bits }
+        return none
   let ty ← whnf ty
   if ty.isConstOf ``Bool then
     return some { card := 2, bits := 1 }
@@ -73,6 +106,10 @@ partial def analyzeFiniteType (ty : Expr) : MetaM (Option FiniteTypeLayout) := d
       if n > 0 then
         return some { card := n, bits := bitsForCard n }
     return none
+  if let some a := ty.app1? ``Option then
+    let some la ← analyzeFiniteType a | return none
+    let c := la.card + 1
+    return some { card := c, bits := bitsForCard c }
   -- Product `α × β`
   if let some (a, b) := ty.app2? ``Prod then
     let some la ← analyzeFiniteType a | return none
@@ -130,7 +167,7 @@ def analyzeFieldType (ty : Expr) : MetaM (Option (Nat × Nat)) := do
         let some ld ← analyzeFiniteType args[0] | return none
         let some lv ← analyzeFiniteType args[2] | return none
         return some (ld.card, lv.bits)
-    if name == ``Std.ExtTreeMap then
+    if name == ``Veil.BitVecAsFinmap || name == ``Std.ExtTreeMap then
       if h : 1 < args.size then
         let some ld ← analyzeFiniteType args[0] | return none
         let some lv ← analyzeFiniteType args[1] | return none
@@ -264,6 +301,7 @@ private def solveForK (k : Nat) (widths : Array Nat) (edges : Array (Nat × Nat 
     let mut bestAssign ← readModel
     -- Lexicographic phase 2: minimize cross-word co-access cost via incremental binary search
     if k >= 2 && !edges.isEmpty then
+      solver.setOption "tlimit-per" "500"
       let mut hi := evalCrossWordCost edges bestAssign
       if hi > 0 then
         let mut costTerms : Array cvc5.Term := Array.mkEmpty edges.size
@@ -305,9 +343,9 @@ private def solveForK (k : Nat) (widths : Array Nat) (edges : Array (Nat × Nat 
 
 /-- Uniform `cvc5` `QF_LIA` bit-packing solver over `K ∈ 1..maxWords`:
     finds minimum `K` and (when `K ≥ 2` and `weights` is non-empty) minimum cross-word co-access cost,
-    then checks the result with `validatePacking`. Returns `none` if infeasible or any field `> 62` bits. -/
+    then checks the result with `validatePacking`. Returns `none` if infeasible or any item `> 62` bits. -/
 def solveBitPacking (widths : Array Nat) (weights : Array (Nat × Nat × Nat) := #[])
-    (maxWords : Nat := 16) : MetaM (Option (Nat × Array Nat)) := do
+    (maxWords : Nat := 32) : MetaM (Option (Nat × Array Nat)) := do
   let n := widths.size
   if n == 0 then
     return some (1, #[])
@@ -318,7 +356,9 @@ def solveBitPacking (widths : Array Nat) (weights : Array (Nat × Nat × Nat) :=
     let assign := Array.replicate n 0
     if validatePacking widths 1 assign then
       return some (1, assign)
-  let edges := canonicalizeWeights n weights
+  -- Pairs with `w_i + w_j > 62` can never share a 62-bit lane (constant objective offset).
+  let edges := (canonicalizeWeights n weights).filter fun (i, j, _) =>
+    widths[i]! + widths[j]! <= 62
   let deg := edges.foldl (init := Array.replicate n 0) fun acc (i, j, w) =>
     (acc.modify i (· + w)).modify j (· + w)
   let order := (Array.range n).qsort fun i j =>
@@ -627,12 +667,14 @@ def extractCoAccessWeights (stateTy : Expr) (labelConstName : Name)
       out := out.push (i, j, w)
   return out.qsort fun a b => if a.1 != b.1 then a.1 < b.1 else a.2.1 < b.2.1
 
-/-- Compute a solver-optimized non-straddling 62-bit-lane layout for a concrete Veil `State`
-    structure `stateTy` using Veil's in-process `cvc5` `QF_LIA` solver (`K = 1..maxWords`).
-    When `coAccess` is empty, finds minimum `K`; when non-empty, lexicographically minimizes
-    `(K, cross-word co-access cost)`. Returns `none` if any field is unbounded or > 62 bits. -/
+/-- Compute a solver-optimized 62-bit-lane layout for a concrete Veil `State` structure `stateTy`
+    using Veil's in-process `cvc5` `QF_LIA` solver (`K = 1..maxWords`, default `32` = `1,984` bits).
+    Wide fields (`elemBits ≤ 62` and `domCard * elemBits > 62`) are split into non-straddling
+    `≤ 62`-bit chunks of `elemsPerChunk = 62 / elemBits` elements and fed into the exact same
+    `cvc5` solver (inheriting parent co-access weights + sibling affinity).
+    Returns `none` if any element is unbounded, `elemBits > 62`, or total size exceeds `maxWords`. -/
 def computeStateBitLayout (stateTy : Expr) (coAccess : Array (Nat × Nat × Nat) := #[])
-    (maxWords : Nat := 16) : MetaM (Option StateBitLayout) := do
+    (maxWords : Nat := 32) : MetaM (Option StateBitLayout) := do
   let stateTy ← whnf stateTy
   let some structName := stateTy.getAppFn.constName? | return none
   let env ← getEnv
@@ -644,29 +686,71 @@ def computeStateBitLayout (stateTy : Expr) (coAccess : Array (Nat × Nat × Nat)
       let proj ← mkProjection dummy fname
       let fTy ← instantiateMVars (← inferType proj)
       let some (domCard, elemBits) ← analyzeFieldType fTy | return none
-      let fBits := domCard * elemBits
-      if fBits > 62 then
+      if elemBits == 0 || elemBits > 62 then
         return none
+      let fBits := domCard * elemBits
       specs := specs.push (fname, domCard, elemBits, fBits)
     return some specs
   let some specs := fieldSpecs? | return none
-  let widths := specs.map fun (_, _, _, fBits) => fBits
-  let totalBits := widths.foldl (· + ·) 0
-  let some (numWords, assign) ← solveBitPacking widths coAccess maxWords | return none
-  if !validatePacking widths numWords assign then
+  -- Expand any wide field (`totalBits > 62`) into non-straddling `≤ 62`-bit chunks.
+  let mut itemWidths : Array Nat := Array.mkEmpty specs.size
+  let mut itemElemMeta : Array (Nat × Nat × Nat) := Array.mkEmpty specs.size
+  let mut fieldRanges : Array (Nat × Nat × Nat) := Array.mkEmpty specs.size -- (startItem, numChunks, elemsPerChunk)
+  for (_, domCard, elemBits, fBits) in specs do
+    let startIdx := itemWidths.size
+    if fBits <= 62 then
+      itemWidths := itemWidths.push fBits
+      itemElemMeta := itemElemMeta.push (0, domCard, fBits)
+      fieldRanges := fieldRanges.push (startIdx, 1, domCard)
+    else
+      let epc := 62 / elemBits
+      let nChunks := (domCard + epc - 1) / epc
+      for c in [:nChunks] do
+        let eStart := c * epc
+        let eCount := Nat.min epc (domCard - eStart)
+        let cBits := eCount * elemBits
+        itemWidths := itemWidths.push cBits
+        itemElemMeta := itemElemMeta.push (eStart, eCount, cBits)
+      fieldRanges := fieldRanges.push (startIdx, nChunks, epc)
+  -- Project parent co-access edges onto expanded chunk items + sibling chunk affinity.
+  let mut expandedCoAccess : Array (Nat × Nat × Nat) := Array.mkEmpty coAccess.size
+  for (f1, f2, w) in coAccess do
+    if f1 < specs.size && f2 < specs.size && f1 != f2 && w > 0 then
+      let (s1, n1, _) := fieldRanges[f1]!
+      let (s2, n2, _) := fieldRanges[f2]!
+      for a in [:n1] do
+        for b in [:n2] do
+          expandedCoAccess := expandedCoAccess.push (s1 + a, s2 + b, w)
+  for (s, n, _) in fieldRanges do
+    if n >= 2 then
+      for a in [:n] do
+        for b in [a + 1 : n] do
+          expandedCoAccess := expandedCoAccess.push (s + a, s + b, 8)
+  let totalBits := itemWidths.foldl (· + ·) 0
+  let some (numWords, assign) ← solveBitPacking itemWidths expandedCoAccess maxWords | return none
+  if !validatePacking itemWidths numWords assign then
     return none
-  let placements := assignBitOffsets widths numWords assign
+  let placements := assignBitOffsets itemWidths numWords assign
   let mut layouts : Array FieldBitLayout := Array.mkEmpty specs.size
   for i in [:specs.size] do
     let (fname, domCard, elemBits, fBits) := specs[i]!
-    let (wordIdx, bitOff) := placements[i]!
+    let (startIdx, nChunks, epc) := fieldRanges[i]!
+    let mut chunks : Array FieldChunkLayout := Array.mkEmpty nChunks
+    for c in [:nChunks] do
+      let itemIdx := startIdx + c
+      let (wordIdx, bitOff) := placements[itemIdx]!
+      let (elemStart, elemCount, chunkBits) := itemElemMeta[itemIdx]!
+      chunks := chunks.push { wordIdx, bitOff, elemStart, elemCount, chunkBits }
+    let (primaryWord, primaryOff) := placements[startIdx]!
     layouts := layouts.push {
       name := fname
-      wordIdx
-      bitOff
+      wordIdx := primaryWord
+      bitOff := primaryOff
       domCard
       elemBits
       totalBits := fBits
+      elemsPerChunk := epc
+      chunks
     }
   return some {
     structName

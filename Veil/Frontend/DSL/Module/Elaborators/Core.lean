@@ -921,9 +921,12 @@ private def tryMkPackedModelCheckerCall (em : ExecutableModule) (commandCfg : Mo
       let instExpr ← instantiateMVars instExpr
       if instExpr.hasMVar then
         throwError "instantiation contains unresolved metavariables"
+      let instExprW ← Meta.withTransparency .reducible <| Meta.whnf instExpr
       em.instantiationFields.mapM fun field => do
-        let proj ← Meta.mkProjection instExpr field
-        let val ← Meta.whnfR (← instantiateMVars proj)
+        let proj ← Meta.mkProjection instExprW field
+        let val ← match ← Meta.reduceProj? (← instantiateMVars proj) with
+          | some v => instantiateMVars v
+          | none => Meta.whnfR (← instantiateMVars proj)
         Veil.ModelChecker.Packed.delabClean val
 
     -- Build a unique prefix per `#model_check` invocation so repeated checks never collide

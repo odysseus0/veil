@@ -6,12 +6,37 @@ import Examples.LivenessMC.TLAPlus.DiningPhilosophers
 import Examples.TLA.Paxos
 import Examples.TLA.Bakery
 import Examples.TLA.LeaderlessLog
+import Examples.Ivy.PaxosFirstOrder
+import Examples.StellarConsensus.SCP
+import Examples.TLA.BcastByz
 
 open Lean Elab Command Meta Veil.ModelChecker.Packed
 
-open scoped Veil TwoPhaseCommit GermanCacheCoherence DiningPhilosophers Paxos
+open scoped Veil TwoPhaseCommit GermanCacheCoherence DiningPhilosophers Paxos PaxosFirstOrder SCP BcastByz
 
 local instance : Veil.LogSwitch := ⟨false⟩
+
+private def formatFieldLayout (f : FieldBitLayout) : String :=
+  if f.isChunked then
+    let cStrs := f.chunks.toList.map fun c =>
+      s!"w{c.wordIdx}[{c.bitOff}..{c.bitOff + c.chunkBits - 1}]"
+    s!"{f.name}@chunks({String.intercalate "+" cStrs})({f.domCard}x{f.elemBits}b,epc={f.elemsPerChunk})"
+  else
+    s!"{f.name}@w{f.wordIdx}[{f.bitOff}..{f.bitOff + f.totalBits - 1}]({f.domCard}x{f.elemBits}b)"
+
+private def validateStateLayout (l : StateBitLayout) : Bool :=
+  if l.numWords == 0 then false
+  else
+    let allChunks := l.fields.foldl (init := #[]) fun acc f => acc ++ f.chunks
+    let widths := allChunks.map (·.chunkBits)
+    let assign := allChunks.map (·.wordIdx)
+    let okPack := validatePacking widths l.numWords assign
+    let okBounds := allChunks.all fun c => c.wordIdx < l.numWords && c.bitOff + c.chunkBits <= 62
+    let okElemCoverage := l.fields.all fun f =>
+      let covered := f.chunks.foldl (init := 0) fun acc c => acc + c.elemCount
+      covered == f.domCard && f.chunks.size >= 1 &&
+      (if f.totalBits > 62 then f.isChunked && f.elemsPerChunk == 62 / f.elemBits else !f.isChunked)
+    okPack && okBounds && okElemCoverage
 
 elab "#veil_packed_layout" label:str sysExpr:term : command => do
   liftTermElabM do
@@ -22,8 +47,9 @@ elab "#veil_packed_layout" label:str sysExpr:term : command => do
     let layout? ← computeStateBitLayout stateTy
     match layout? with
     | some l =>
-      let fieldStrs := l.fields.toList.map fun f =>
-        s!"{f.name}@w{f.wordIdx}[{f.bitOff}..{f.bitOff + f.totalBits - 1}]({f.domCard}x{f.elemBits}b)"
+      if !validateStateLayout l then
+        throwError "FAIL: invalid layout produced for {label.getString}"
+      let fieldStrs := l.fields.toList.map formatFieldLayout
       let tag := if l.numWords == 1 then "Packed1" else s!"PackedK (K={l.numWords})"
       logInfo m!"[PACKED] {label.getString}: {tag} ({l.totalBits} bits) | {String.intercalate ", " fieldStrs}"
     | none =>
@@ -39,6 +65,26 @@ elab "#veil_packed_layout" label:str sysExpr:term : command => do
             if !ok then diag := diag ++ s!" | {fn}:{← ppExpr fTy}"
       logInfo m!"[FALLBACK] {label.getString}: ({diag})"
 
+elab "#veil_state_layout" label:str expectedK:num expectedBits:num stateTyStx:term : command => do
+  liftTermElabM do
+    let stateTy ← Term.elabType stateTyStx
+    Term.synthesizeSyntheticMVarsNoPostponing
+    let stateTy ← instantiateMVars stateTy
+    let t0 ← IO.monoNanosNow
+    let some l ← computeStateBitLayout stateTy
+      | throwError "FAIL: computeStateBitLayout returned none for {label.getString}"
+    let t1 ← IO.monoNanosNow
+    if !validateStateLayout l then
+      throwError "FAIL: validateStateLayout failed for {label.getString}"
+    if l.numWords != expectedK.getNat then
+      throwError "FAIL: {label.getString} expected K={expectedK.getNat}, got K={l.numWords}"
+    if l.totalBits != expectedBits.getNat then
+      throwError "FAIL: {label.getString} expected {expectedBits.getNat} bits, got {l.totalBits} bits"
+    let fieldStrs := l.fields.toList.map formatFieldLayout
+    let tag := if l.numWords == 1 then "Packed1" else s!"PackedK (K={l.numWords})"
+    let ms := (t1 - t0).toFloat / 1e6
+    logInfo m!"[LAYOUT-OK] {label.getString}: {tag} ({l.totalBits} bits, {ms} ms) | {String.intercalate ", " fieldStrs}"
+
 #veil_packed_layout "tpc8" (TwoPhaseCommit.enumerableTransitionSystem (Fin 8) TwoPhaseCommit.RMStateType_IndT TwoPhaseCommit.TMStateType_IndT {})
 #veil_packed_layout "tpc31" (TwoPhaseCommit.enumerableTransitionSystem (Fin 31) TwoPhaseCommit.RMStateType_IndT TwoPhaseCommit.TMStateType_IndT {})
 #veil_packed_layout "german33" (GermanCacheCoherence.enumerableTransitionSystem GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin 3) (Fin 3) { initData := 0 })
@@ -46,6 +92,38 @@ elab "#veil_packed_layout" label:str sysExpr:term : command => do
 #veil_packed_layout "german55" (GermanCacheCoherence.enumerableTransitionSystem GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin 5) (Fin 5) { initData := 0 })
 #veil_packed_layout "german65" (GermanCacheCoherence.enumerableTransitionSystem GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin 6) (Fin 5) { initData := 0 })
 #veil_packed_layout "dining12" (DiningPhilosophers.enumerableTransitionSystem (Fin 12) DiningPhilosophers.pcLabel_IndT { succ := fun p => p + 1, pred := fun p => p - 1, ph := fun k => ⟨(k - 1) % 12, Nat.mod_lt _ (Nat.zero_lt_succ 11)⟩ })
+
+-- Wide-field (> 62b chunked), arity-3/4 consensus (PaxosFirstOrder, SCP), and nested Finset (BcastByz) layouts
+#veil_state_layout "tpc32" 3 132 (TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 32) TwoPhaseCommit.RMStateType_IndT TwoPhaseCommit.TMStateType_IndT))
+#veil_state_layout "dining20" 3 180 (DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 20) DiningPhilosophers.pcLabel_IndT))
+#veil_state_layout "paxos_fol_3x2x2" 1 55 (PaxosFirstOrder.State (PaxosFirstOrder.FieldConcreteType (Fin 3) (Fin 2) (Veil.MinQuorum (Fin 3)) (Fin 2)))
+#veil_state_layout "paxos_fol_4x3x2_wide" 3 131 (PaxosFirstOrder.State (PaxosFirstOrder.FieldConcreteType (Fin 4) (Fin 2) (Veil.MinQuorum (Fin 4)) (Fin 3)))
+#veil_state_layout "scp_3x2x2" 4 234 (SCP.State (SCP.FieldConcreteType (Fin 2) (Fin 3) (Veil.MinQuorum (Fin 3)) (Fin 2)))
+#veil_state_layout "scp_4x2x2_wide" 7 376 (SCP.State (SCP.FieldConcreteType (Fin 2) (Fin 4) (Veil.MinQuorum (Fin 4)) (Fin 2)))
+#veil_state_layout "bcast_byz_4" 1 36 (BcastByz.State (BcastByz.FieldConcreteType (Fin 4) (OrdList (Fin 4)) BcastByz.PCState_IndT))
+#veil_state_layout "bcast_byz_5" 1 50 (BcastByz.State (BcastByz.FieldConcreteType (Fin 5) (OrdList (Fin 5)) BcastByz.PCState_IndT))
+#veil_state_layout "bcast_byz_8_wide" 2 104 (BcastByz.State (BcastByz.FieldConcreteType (Fin 8) (OrdList (Fin 8)) BcastByz.PCState_IndT))
+
+-- Finite-set codomain layout checks (`BitVecAsFinset`, `ArrayAsFinset`, `OrdList`, `OrdArray`, and > 62 fallback)
+#eval show TermElabM Unit from do
+  let checkCod (label : String) (stx : Term) (expectedBits? : Option Nat) : TermElabM Unit := do
+    let ty ← instantiateMVars (← Term.elabType stx)
+    let res ← analyzeFiniteType ty
+    match expectedBits?, res with
+    | some eb, some l =>
+      if l.bits != eb then
+        throwError "FAIL: {label} expected {eb} bits, got {l.bits}"
+    | some eb, none =>
+      throwError "FAIL: {label} expected {eb} bits, got none"
+    | none, some l =>
+      throwError "FAIL: {label} expected none (>62b fallback), got {l.bits} bits"
+    | none, none => pure ()
+  checkCod "BitVecAsFinset (Fin 4)" (← `(Veil.BitVecAsFinset (Fin 4))) (some 4)
+  checkCod "ArrayAsFinset (Fin 5)" (← `(Veil.ArrayAsFinset (Fin 5))) (some 5)
+  checkCod "OrdList (Fin 6)" (← `(OrdList (Fin 6))) (some 6)
+  checkCod "OrdArray (Fin 7)" (← `(OrdArray (Fin 7))) (some 7)
+  checkCod "BitVecAsFinset (Fin 63)" (← `(Veil.BitVecAsFinset (Fin 63))) none
+  logInfo m!"[FINSET-LAYOUT-OK] BitVecAsFinset, ArrayAsFinset, OrdList, OrdArray, and >62b fallback verified"
 
 -- 1. Tricky bin-packing & exact minimum-K solver unit tests (via bundled in-process cvc5 FFI)
 #eval show MetaM Unit from do

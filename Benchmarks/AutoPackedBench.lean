@@ -4,6 +4,7 @@ import Examples.TLA.TwoPhaseCommit
 import Examples.TLA.German
 import Examples.LivenessMC.TLAPlus.DiningPhilosophers
 import Examples.AWS.AWSBuggy
+import Examples.TLA.BcastByz
 
 /-!
 # End-to-End Auto-Packed Benchmark on Unmodified Veil Modules
@@ -16,8 +17,8 @@ and executed directly on `Packed1` (`UInt64`, ≤ 62b) or `PackedK` (universal `
 
 namespace Benchmarks.AutoPackedBench
 
-open Veil Veil.ModelChecker.Packed
-open scoped Veil TwoPhaseCommit GermanCacheCoherence DiningPhilosophers AWSDnsRace
+open Veil Veil.ModelChecker Veil.ModelChecker.Concrete Veil.ModelChecker.Packed
+open scoped Veil TwoPhaseCommit GermanCacheCoherence DiningPhilosophers AWSDnsRace BcastByz
 
 -- 1. TwoPhaseCommit (`ArrayAsFinmap`/`ArrayAsFinset` → `Packed1`, ≤ 36b)
 abbrev RMSt := TwoPhaseCommit.RMStateType_IndT
@@ -162,6 +163,22 @@ abbrev GMsg := GermanCacheCoherence.MsgCmd_IndT
                  (Fin 31) RMSt TMSt)
   (inv := fun th st => TwoPhaseCommit.TCConsistency th st)
 
+-- Wide-field (> 62b chunked `rmState` = 64b)
+#veil_pack_model Tpc32
+  (label := TwoPhaseCommit.State.Label)
+  (dom := TwoPhaseCommit.State.Label.toDomain (Fin 32) RMSt TMSt)
+  (cod := TwoPhaseCommit.State.Label.toCodomain (Fin 32) RMSt TMSt)
+  (state := TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 32) RMSt TMSt))
+  (init := TwoPhaseCommit.initializer.ext.extracted
+             (TwoPhaseCommit.Theory (Fin 32) RMSt TMSt)
+             (TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 32) RMSt TMSt))
+             (Fin 32) RMSt TMSt)
+  (nextFold := TwoPhaseCommit.NextAct.fold
+                 (TwoPhaseCommit.Theory (Fin 32) RMSt TMSt)
+                 (TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 32) RMSt TMSt))
+                 (Fin 32) RMSt TMSt)
+  (inv := fun th st => TwoPhaseCommit.TCConsistency th st)
+
 -- 3. DiningPhilosophers (ghost-calling module with `Fork` 2-field struct → `Packed1` / `PackedK`)
 abbrev DPc := DiningPhilosophers.pcLabel_IndT
 
@@ -194,6 +211,40 @@ abbrev DPc := DiningPhilosophers.pcLabel_IndT
                  (DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 12) DPc))
                  (Fin 12) DPc)
   (inv := fun th st => DiningPhilosophers.ExclusiveAccess th st)
+
+-- Wide-field (> 62b chunked `forks` = 120b)
+#veil_pack_model Dining20
+  (label := DiningPhilosophers.State.Label)
+  (dom := DiningPhilosophers.State.Label.toDomain (Fin 20) DPc)
+  (cod := DiningPhilosophers.State.Label.toCodomain (Fin 20) DPc)
+  (state := DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 20) DPc))
+  (init := DiningPhilosophers.initializer.ext.extracted
+             (DiningPhilosophers.Theory (Fin 20) DPc)
+             (DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 20) DPc))
+             (Fin 20) DPc)
+  (nextFold := DiningPhilosophers.NextAct.fold
+                 (DiningPhilosophers.Theory (Fin 20) DPc)
+                 (DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 20) DPc))
+                 (Fin 20) DPc)
+  (inv := fun th st => DiningPhilosophers.ExclusiveAccess th st)
+
+-- 5. BcastByz (Byzantine broadcast with nested `procSet := OrdList (Fin 4)` codomain → `Packed1` 36b)
+abbrev BcastPc := BcastByz.PCState_IndT
+
+#veil_pack_model BcastByz4
+  (label := BcastByz.State.Label)
+  (dom := BcastByz.State.Label.toDomain (Fin 4) (OrdList (Fin 4)) BcastPc)
+  (cod := BcastByz.State.Label.toCodomain (Fin 4) (OrdList (Fin 4)) BcastPc)
+  (state := BcastByz.State (BcastByz.FieldConcreteType (Fin 4) (OrdList (Fin 4)) BcastPc))
+  (init := BcastByz.initializer.ext.extracted
+             (BcastByz.Theory (Fin 4) (OrdList (Fin 4)) BcastPc)
+             (BcastByz.State (BcastByz.FieldConcreteType (Fin 4) (OrdList (Fin 4)) BcastPc))
+             (Fin 4) (OrdList (Fin 4)) BcastPc)
+  (nextFold := BcastByz.NextAct.fold
+                 (BcastByz.Theory (Fin 4) (OrdList (Fin 4)) BcastPc)
+                 (BcastByz.State (BcastByz.FieldConcreteType (Fin 4) (OrdList (Fin 4)) BcastPc))
+                 (Fin 4) (OrdList (Fin 4)) BcastPc)
+  (inv := fun th st => BcastByz.Corr_cup_faulty_eq_proc th st ∧ BcastByz.card_corr th st ∧ BcastByz.card_faulty th st)
 
 -- 4. AWSDnsRace (`AWSBuggy`: violation at step 13 → `Packed1` 61b)
 abbrev AwsPc := AWSDnsRace.EnactorPC_IndT
@@ -312,6 +363,63 @@ def runAwsBenches (envMax : Nat) : IO Unit := do
       pure s!"trace_steps={tr.steps.size} valid=true inv_violated={invViolated} trace_ms={fmtF msTrace}"
   IO.println s!"awsbuggy 1t: states={raws.states} safe={raws.safe} levels={raws.levels} {fmtF msaws} ms ({traceInfo})"
 
+def runWideAndBftBenches (envMax : Nat) : IO Unit := do
+  let tpc32Ctx : Tpc32.Ctx := ⟨{}, (Veil.Enumeration.allValues (α := TwoPhaseCommit.Label (Fin 32) RMSt TMSt)).toArray⟩
+  let (rt32p, mst32p) ← timeIO (runPackedKPar tpc32Ctx (1000000 + envMax) 18)
+  IO.println s!"tpc32    8t: states={rt32p.states} safe={rt32p.safe} capped={rt32p.capped} {fmtF mst32p} ms ({fmtF (mst32p * 1e6 / rt32p.states.toFloat)} ns/st)"
+
+  let d20Th : DiningPhilosophers.Theory (Fin 20) DPc :=
+    { succ := fun p => p + 1, pred := fun p => p - 1, ph := fun k => ⟨(k - 1) % 20, Nat.mod_lt _ (by decide)⟩ }
+  let d20Ctx : Dining20.Ctx := ⟨d20Th, (Veil.Enumeration.allValues (α := DiningPhilosophers.Label (Fin 20) DPc)).toArray⟩
+  let (rd20p, msd20p) ← timeIO (runPackedKPar d20Ctx (1000000 + envMax) 18)
+  IO.println s!"dining20 8t: states={rd20p.states} safe={rd20p.safe} capped={rd20p.capped} {fmtF msd20p} ms ({fmtF (msd20p * 1e6 / rd20p.states.toFloat)} ns/st)"
+
+  -- BcastByz (N=4, T=1, F=1): Auto-Packed vs Stock Generic Veil head-to-head
+  let bTh : BcastByz.Theory (Fin 4) (OrdList (Fin 4)) BcastPc := { N := 4, T := 1, F := 1 }
+  let bCtx : BcastByz4.Ctx := ⟨bTh, (Veil.Enumeration.allValues (α := BcastByz.Label (Fin 4) (OrdList (Fin 4)) BcastPc)).toArray⟩
+  let (rb1, msb1) ← timePure fun () => runPacked1Seq bCtx envMax 16
+  let (rb8, msb8) ← timeIO (runPacked1Par bCtx envMax 14)
+  let sys :=
+    letI : Veil.LogSwitch := ⟨false⟩
+    BcastByz.enumerableTransitionSystem (Fin 4) (OrdList (Fin 4)) BcastPc bTh
+  let folder :=
+    letI : Veil.LogSwitch := ⟨false⟩
+    BcastByz.transitionFolder (Fin 4) (OrdList (Fin 4)) BcastPc bTh
+  let pickSrc : Unit → PickSource _ _ := fun _ =>
+    letI : Veil.LogSwitch := ⟨true⟩
+    BcastByz.pickSource (Fin 4) (OrdList (Fin 4)) BcastPc bTh
+  let params : SearchParameters _ _ := veil_dsimp_field_reads% {
+    assumptions := []
+    invariants := [
+      SafetyProperty.mk (name := `Corr_cup_faulty_eq_proc) (property := fun th st => BcastByz.Corr_cup_faulty_eq_proc th st),
+      SafetyProperty.mk (name := `card_corr) (property := fun th st => BcastByz.card_corr th st),
+      SafetyProperty.mk (name := `card_faulty) (property := fun th st => BcastByz.card_faulty th st)
+    ]
+    terminating := SafetyProperty.mk (name := `termination_0) (property := fun th st => BcastByz.termination_0 th st)
+    stateConstraints := []
+    earlyTerminationConditions := [.foundViolatingState, .assertionFailed, .deadlockOccurred]
+  }
+  let tok ← IO.CancelToken.new
+  let fp : StateFingerprint (BcastByz.State (BcastByz.FieldConcreteType (Fin 4) (OrdList (Fin 4)) BcastPc)) Nat := inferInstance
+  let (rg1, msg1, rg8, msg8) ←
+    letI := fp.toBEq
+    letI := fp.toHashable
+    letI := fp.toLawfulBEq
+    letI := fp.toLawfulHashable
+    do
+      let (r1, m1) ← timeIO <|
+        findReachable (σₕ := Nat) (ShardOf := fun V => @HAMTMapShard Nat fp.toBEq fp.toHashable V) sys pickSrc params none 0 tok folder
+      let pcfg8 : Option ParallelConfig := some { numSubTasks := 8, thresholdToParallel := 256, numSubSteps := 1 }
+      let (r8, m8) ← timeIO <|
+        findReachable (σₕ := Nat) (ShardOf := fun V => @HAMTMapShard Nat fp.toBEq fp.toHashable V) sys pickSrc params pcfg8 0 tok folder
+      pure (r1, m1, r8, m8)
+  let g1States := match rg1 with | .noViolationFound n _ => n | _ => 0
+  let g8States := match rg8 with | .noViolationFound n _ => n | _ => 0
+  if rb1.states != g1States || rb8.states != g8States || !rb1.safe || !rb8.safe then
+    throw <| IO.userError s!"FAIL: BcastByz4 parity mismatch (packed1t={rb1.states}, packed8t={rb8.states}, generic1t={g1States}, generic8t={g8States})"
+  IO.println s!"bcastbyz4 packed  1t: states={rb1.states} safe={rb1.safe} {fmtF msb1} ms | generic 1t: {fmtF msg1} ms ({fmtF (msg1 / msb1)}x)"
+  IO.println s!"bcastbyz4 packed  8t: states={rb8.states} safe={rb8.safe} {fmtF msb8} ms | generic 8t: {fmtF msg8} ms ({fmtF (msg8 / msb8)}x)"
+
 def main : IO Unit := do
   let envMax := match ← IO.getEnv "VEIL_BENCH_MAX" with
     | some s => s.toNat?.getD 0
@@ -320,6 +428,7 @@ def main : IO Unit := do
   runGermanBenches envMax
   runDiningBenches envMax
   runAwsBenches envMax
+  runWideAndBftBenches envMax
 
 end Benchmarks.AutoPackedBench
 

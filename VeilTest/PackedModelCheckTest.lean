@@ -6,6 +6,8 @@ public import Examples.TLA.TwoPhaseCommit
 public import Examples.TLA.German
 public import Examples.LivenessMC.TLAPlus.DiningPhilosophers
 public import Examples.AWS.AWSBuggy
+public import Examples.TLA.BcastByz
+public import Examples.StellarConsensus.SCP
 
 /-!
 # End-to-End Tests for Tier 1 Auto-Packed `#model_check`
@@ -362,12 +364,497 @@ error: ❌ Violation: safety_failure (violates: never_bad)
 
 end PackedKViolationMC
 
+-- 4c. Wide-field (> 62b chunked: both 2-chunk and 3-chunk) end-to-end `#model_check` (SAFE + counterexample across chunk boundary!)
+veil module WideFieldSafeMC
+
+function cells : Fin 32 → Fin 4
+relation grid3 : Fin 5 → Fin 4 → Fin 4 → Bool
+function wide3 : Fin 32 → Fin 32
+individual stage : Fin 3
+
+#gen_state
+
+after_init {
+  cells I := 0
+  grid3 A B C := false
+  wide3 I := 0
+  stage := 0
+}
+
+action writeChunk0 {
+  require stage = 0
+  cells ⟨0, by decide⟩ := 1
+  grid3 ⟨0, by decide⟩ ⟨0, by decide⟩ ⟨0, by decide⟩ := true
+  wide3 ⟨0, by decide⟩ := 7
+  stage := 1
+}
+
+action writeChunk1 {
+  require stage = 1
+  cells ⟨31, by decide⟩ := 3
+  grid3 ⟨4, by decide⟩ ⟨3, by decide⟩ ⟨3, by decide⟩ := true
+  wide3 ⟨15, by decide⟩ := 19
+  wide3 ⟨31, by decide⟩ := 29
+  stage := 2
+}
+
+action wildcardSlice {
+  require stage = 2
+  require cells ⟨31, by decide⟩ = 3
+  require wide3 ⟨15, by decide⟩ = 19 ∧ wide3 ⟨31, by decide⟩ = 29
+  grid3 ⟨4, by decide⟩ B ⟨3, by decide⟩ := true
+}
+
+invariant [chunk1_implies_chunk0]
+  (cells ⟨31, by decide⟩ = 3 → cells ⟨0, by decide⟩ = 1 ∧ grid3 ⟨0, by decide⟩ ⟨0, by decide⟩ ⟨0, by decide⟩ ∧ wide3 ⟨0, by decide⟩ = 7) ∧
+  (wide3 ⟨31, by decide⟩ = 29 → wide3 ⟨15, by decide⟩ = 19) ∧
+  (grid3 ⟨4, by decide⟩ ⟨2, by decide⟩ ⟨3, by decide⟩ → grid3 ⟨4, by decide⟩ ⟨3, by decide⟩ ⟨3, by decide⟩)
+
+#gen_spec
+
+/--
+trace: [veil.packed] auto-dispatched #model_check to PackedK (K=5) (306 bits)
+---
+info: ✅ No violation (explored 4 states)
+-/
+#guard_msgs in
+set_option trace.veil.packed true in
+#model_check interpreted {} {} (sequential := true)
+
+/-- info: ✅ No violation (explored 4 states) -/
+#guard_msgs in
+#model_check compiled {} {} (sequential := true)
+
+/-- info: ✅ No violation (explored 4 states) -/
+#guard_msgs in
+set_option veil.modelChecker.packed false in
+#model_check interpreted {} {} (sequential := true)
+
+end WideFieldSafeMC
+
+veil module WideFieldViolationMC
+
+function cells : Fin 32 → Fin 4
+individual armed : Bool
+
+#gen_state
+
+after_init {
+  cells I := 0
+  armed := false
+}
+
+action arm {
+  require ¬ armed
+  cells ⟨0, by decide⟩ := 1
+  armed := true
+}
+
+action tripChunk1 {
+  require armed
+  require cells ⟨0, by decide⟩ = 1
+  cells ⟨31, by decide⟩ := 2
+}
+
+safety [chunk1_never_two] cells ⟨31, by decide⟩ ≠ 2
+
+#gen_spec
+
+/--
+error: ❌ Violation: safety_failure (violates: chunk1_never_two)
+  State 0 (via init):
+    cells = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0, 10 ↦ 0, 11 ↦ 0,
+             12 ↦ 0, 13 ↦ 0, 14 ↦ 0, 15 ↦ 0, 16 ↦ 0, 17 ↦ 0, 18 ↦ 0, 19 ↦ 0, 20 ↦ 0, 21 ↦ 0, 22 ↦ 0,
+             23 ↦ 0, 24 ↦ 0, 25 ↦ 0, 26 ↦ 0, 27 ↦ 0, 28 ↦ 0, 29 ↦ 0, 30 ↦ 0, 31 ↦ 0}
+    armed = false
+  State 1 (via arm):
+    cells = {0 ↦ 1, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0, 10 ↦ 0, 11 ↦ 0,
+             12 ↦ 0, 13 ↦ 0, 14 ↦ 0, 15 ↦ 0, 16 ↦ 0, 17 ↦ 0, 18 ↦ 0, 19 ↦ 0, 20 ↦ 0, 21 ↦ 0, 22 ↦ 0,
+             23 ↦ 0, 24 ↦ 0, 25 ↦ 0, 26 ↦ 0, 27 ↦ 0, 28 ↦ 0, 29 ↦ 0, 30 ↦ 0, 31 ↦ 0}
+    armed = true
+  State 2 (via tripChunk1):
+    cells = {0 ↦ 1, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0, 10 ↦ 0, 11 ↦ 0,
+             12 ↦ 0, 13 ↦ 0, 14 ↦ 0, 15 ↦ 0, 16 ↦ 0, 17 ↦ 0, 18 ↦ 0, 19 ↦ 0, 20 ↦ 0, 21 ↦ 0, 22 ↦ 0,
+             23 ↦ 0, 24 ↦ 0, 25 ↦ 0, 26 ↦ 0, 27 ↦ 0, 28 ↦ 0, 29 ↦ 0, 30 ↦ 0, 31 ↦ 2}
+    armed = true
+-/
+#guard_msgs in
+#model_check interpreted {} {} (sequential := true)
+
+/--
+error: ❌ Violation: safety_failure (violates: chunk1_never_two)
+  State 0 (via init):
+    cells = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0, 10 ↦ 0, 11 ↦ 0,
+             12 ↦ 0, 13 ↦ 0, 14 ↦ 0, 15 ↦ 0, 16 ↦ 0, 17 ↦ 0, 18 ↦ 0, 19 ↦ 0, 20 ↦ 0, 21 ↦ 0, 22 ↦ 0,
+             23 ↦ 0, 24 ↦ 0, 25 ↦ 0, 26 ↦ 0, 27 ↦ 0, 28 ↦ 0, 29 ↦ 0, 30 ↦ 0, 31 ↦ 0}
+    armed = false
+  State 1 (via arm):
+    cells = {0 ↦ 1, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0, 10 ↦ 0, 11 ↦ 0,
+             12 ↦ 0, 13 ↦ 0, 14 ↦ 0, 15 ↦ 0, 16 ↦ 0, 17 ↦ 0, 18 ↦ 0, 19 ↦ 0, 20 ↦ 0, 21 ↦ 0, 22 ↦ 0,
+             23 ↦ 0, 24 ↦ 0, 25 ↦ 0, 26 ↦ 0, 27 ↦ 0, 28 ↦ 0, 29 ↦ 0, 30 ↦ 0, 31 ↦ 0}
+    armed = true
+  State 2 (via tripChunk1):
+    cells = {0 ↦ 1, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0, 10 ↦ 0, 11 ↦ 0,
+             12 ↦ 0, 13 ↦ 0, 14 ↦ 0, 15 ↦ 0, 16 ↦ 0, 17 ↦ 0, 18 ↦ 0, 19 ↦ 0, 20 ↦ 0, 21 ↦ 0, 22 ↦ 0,
+             23 ↦ 0, 24 ↦ 0, 25 ↦ 0, 26 ↦ 0, 27 ↦ 0, 28 ↦ 0, 29 ↦ 0, 30 ↦ 0, 31 ↦ 2}
+    armed = true
+-/
+#guard_msgs in
+#model_check compiled {} {} (sequential := true)
+
+end WideFieldViolationMC
+
+-- 4d. Nested finite-set codomains (`BitVecAsFinset`, `ArrayAsFinset`, `OrdArray`) end-to-end `#model_check`
+veil module FinsetCodomainMC
+
+type proc
+type procArrSet
+instantiate aset : TSet proc procArrSet
+
+function bvRcvd : proc → Veil.BitVecAsFinset (Fin 3)
+function arrRcvd : proc → Veil.ArrayAsFinset (Fin 3)
+individual sent : procArrSet
+
+#gen_state
+
+after_init {
+  bvRcvd P := Veil.BitVecAsFinset.empty
+  arrRcvd P := default
+  sent := aset.empty
+}
+
+action send (p : proc) {
+  sent := aset.insert p sent
+}
+
+action deliver (p : proc) (q : Fin 3) {
+  require (bvRcvd p).card < 2
+  bvRcvd p := (bvRcvd p).insert q
+  arrRcvd p := Veil.FinmapLike.insert q true (arrRcvd p)
+}
+
+invariant [bv_arr_agree]
+  ∀ (p : proc) (q : Fin 3), (q ∈ bvRcvd p) ↔ (Veil.FinmapLike.get (arrRcvd p) q = true)
+
+#gen_spec
+
+/--
+trace: [veil.packed] auto-dispatched #model_check to Packed1 (14 bits)
+---
+info: ✅ No violation (explored 196 states)
+-/
+#guard_msgs in
+set_option trace.veil.packed true in
+#model_check interpreted { proc := Fin 2, procArrSet := OrdArray (Fin 2) } {} (sequential := true)
+
+/-- info: ✅ No violation (explored 196 states) -/
+#guard_msgs in
+#model_check compiled { proc := Fin 2, procArrSet := OrdArray (Fin 2) } {} (sequential := true)
+
+/-- info: ✅ No violation (explored 196 states) -/
+#guard_msgs in
+set_option veil.modelChecker.packed false in
+#model_check interpreted { proc := Fin 2, procArrSet := OrdArray (Fin 2) } {} (sequential := true)
+
+end FinsetCodomainMC
+
+-- 4e. Arity 3 & 4 Consensus: `PaxosFirstOrder` (verbatim spec, finite instantiation)
+veil module PaxosFirstOrderMC
+
+type node
+type value
+type quorum
+type round
+
+individual none : round
+instantiate tot : TotalOrder round
+immutable relation member (N : node) (Q : quorum)
+
+relation one_a (R : round)
+relation one_b_max_vote (N : node) (R1 : round) (R2 : round) (V : value)
+relation proposal (R : round) (V : value)
+relation vote (N : node) (R : round) (V : value)
+relation decision (N : node) (R : round) (V : value)
+
+#gen_state
+
+assumption ∀ (Q1 : quorum) (Q2 : quorum), ∃ (N : node), member N Q1 ∧ member N Q2
+
+after_init {
+  one_a R := false
+  one_b_max_vote N R1 R2 V := false
+  proposal R V := false
+  vote N R V := false
+  decision N R V := false
+}
+
+action send_1a {
+  let r : round ← pick
+  require r ≠ none
+  one_a r := true
+}
+
+action join_round (n : node) (r : round) {
+  require r ≠ none
+  require one_a r
+  require ¬ (∃ (r' : round) (rMAX : round) (v : value),
+    one_b_max_vote n r' rMAX v ∧ ¬ tot.le r' r)
+  let maxr : round ← pick
+  let v : value ← pick
+  require
+    (maxr = none ∧
+        ∀ (mAXR : round) (v' : value), ¬ (¬ tot.le r mAXR ∧ vote n mAXR v')) ∨
+      (maxr ≠ none ∧ ¬ tot.le r maxr ∧ vote n maxr v ∧
+        (∀ (mAXR : round) (v' : value),
+          (¬ tot.le r mAXR ∧ vote n mAXR v') → tot.le mAXR maxr))
+  one_b_max_vote n r maxr v := true
+}
+
+action propose (r : round) (q : quorum) {
+  require r ≠ none
+  require ∀ V, ¬ proposal r V
+  require ∀ (n : node), member n q → ∃ (r' : round) (v : value), one_b_max_vote n r r' v
+  let maxr : round ← pick
+  let v : value ← pick
+  require
+    (maxr = none ∧
+        ∀ (n : node) (mAXR : round) (v : value),
+          ¬ (member n q ∧ one_b_max_vote n r mAXR v ∧ mAXR ≠ none)) ∨
+      (maxr ≠ none ∧
+        (∃ (n : node), member n q ∧ one_b_max_vote n r maxr v) ∧
+        (∀ (n : node) (mAXR : round) (v : value),
+          (member n q ∧ one_b_max_vote n r mAXR v ∧ mAXR ≠ none) → tot.le mAXR maxr))
+  proposal r v := true
+}
+
+action cast_vote (n : node) (v : value) (r : round) {
+  require r ≠ none
+  require ¬ (∃ (r' : round) (rMAX : round) (v' : value),
+    one_b_max_vote n r' rMAX v' ∧ ¬ tot.le r' r)
+  require proposal r v
+  vote n r v := true
+}
+
+action decide (n : node) (r : round) (v : value) (q : quorum) {
+  require r ≠ none
+  require ∀ N, member N q → vote N r v
+  decision n r v := true
+}
+
+safety [coherence] decision N1 R1 V1 ∧ decision N2 R2 V2 → V1 = V2
+invariant [unique_proposals] proposal R V1 ∧ proposal R V2 → V1 = V2
+invariant [vote_proposal] vote N R V → proposal R V
+
+#gen_spec
+#gen_executable
+
+/--
+trace: [veil.packed] auto-dispatched #model_check to Packed1 (55 bits)
+---
+info: ✅ No violation (explored 3953 states)
+-/
+#guard_msgs in
+set_option trace.veil.packed true in
+#model_check interpreted
+  { node := Fin 3, value := Fin 2, quorum := Veil.MinQuorum (Fin 3), round := Fin 2 }
+  { member := fun n q => n ∈ q } (sequential := true)
+
+/-- info: ✅ No violation (explored 3953 states) -/
+#guard_msgs in
+#model_check compiled
+  { node := Fin 3, value := Fin 2, quorum := Veil.MinQuorum (Fin 3), round := Fin 2 }
+  { member := fun n q => n ∈ q } (sequential := true)
+
+/-- info: ✅ No violation (explored 3953 states) -/
+#guard_msgs in
+set_option veil.modelChecker.packed false in
+#model_check interpreted
+  { node := Fin 3, value := Fin 2, quorum := Veil.MinQuorum (Fin 3), round := Fin 2 }
+  { member := fun n q => n ∈ q } (sequential := true)
+
+end PaxosFirstOrderMC
+
+-- 4f. Arity 3 & 4 + Wide (> 62b) Consensus: `SCP` imperative core
+@[expose] public section SCPFinBg
+@[instance_reducible] def mkSCPBgFin (n : Nat) : SCP.Background (Fin n) (Veil.MinQuorum (Fin n)) where
+  well_behaved _ := True
+  intertwined _ := True
+  intact _ := True
+  member a q := a ∈ q
+  is_quorum _ := True
+  blocks_slices _ _ := False
+  axiom_0 _ h := h
+  axiom_1 _ h := h
+  qi_intertwined q1 q2 _ := by
+    obtain ⟨a, ha1, ha2⟩ := Veil.MinQuorum.quorum_intersection q1 q2
+    exact ⟨a, trivial, ha1, ha2⟩
+
+local instance instSCPBgFin2 : SCP.Background (Fin 2) (Veil.MinQuorum (Fin 2)) := mkSCPBgFin 2
+local instance (a : Fin 2) : Decidable (SCP.Background.well_behaved (nset := Veil.MinQuorum (Fin 2)) a) := isTrue trivial
+local instance (a : Fin 2) : Decidable (SCP.Background.intertwined (nset := Veil.MinQuorum (Fin 2)) a) := isTrue trivial
+local instance (a : Fin 2) : Decidable (SCP.Background.intact (nset := Veil.MinQuorum (Fin 2)) a) := isTrue trivial
+local instance (a : Fin 2) (q : Veil.MinQuorum (Fin 2)) : Decidable (SCP.Background.member a q) := inferInstanceAs (Decidable (a ∈ q))
+local instance (q : Veil.MinQuorum (Fin 2)) : Decidable (SCP.Background.is_quorum (node := Fin 2) q) := isTrue trivial
+local instance (q : Veil.MinQuorum (Fin 2)) (a : Fin 2) : Decidable (SCP.Background.blocks_slices q a) := isFalse id
+end SCPFinBg
+
+veil module SCPExecMC
+
+type value
+type node
+type nset
+type ballot
+
+instantiate tot : TotalOrderWithMinimum ballot
+instantiate bg : SCP.Background node nset
+
+open SCP.Background
+
+relation voted_prepared (N : node) (B : ballot) (V : value)
+relation accepted_prepared (N : node) (B : ballot) (V : value)
+relation confirmed_prepared (N : node) (B : ballot) (V : value)
+relation voted_committed (N : node) (B : ballot) (V : value)
+relation accepted_committed (N : node) (B : ballot) (V : value)
+relation confirmed_committed (N : node) (B : ballot) (V : value)
+relation nomination_output (N : node) (V : value)
+relation started (N : node) (B : ballot)
+relation left_ballot (N : node) (B : ballot)
+relation received_vote_prepare (N1 : node) (N2 : node) (B : ballot) (V : value)
+relation received_accept_prepare (N1 : node) (N2 : node) (B : ballot) (V : value)
+relation received_vote_commit (N1 : node) (N2 : node) (B : ballot) (V : value)
+relation received_accept_commit (N1 : node) (N2 : node) (B : ballot) (V : value)
+
+#gen_state
+
+after_init {
+  voted_prepared N B V := false
+  accepted_prepared N B V := false
+  confirmed_prepared N B V := false
+  voted_committed N B V := false
+  accepted_committed N B V := false
+  confirmed_committed N B V := false
+  nomination_output N X := false
+  left_ballot N B := false
+  started N B := false
+  received_vote_prepare N1 N2 B V := false
+  received_vote_commit N1 N2 B V := false
+  received_accept_prepare N1 N2 B V := false
+  received_accept_commit N1 N2 B V := false
+}
+
+action nomination_update (n : node) (v : value) {
+  nomination_output n V := V == v
+}
+
+action change_ballot (n : node) (b : ballot) {
+  require ¬ left_ballot n b ∧ ¬ started n b
+  left_ballot n B := decide $ tot.lt B b
+  started n b := true
+  let bmax : ballot ← pick
+  let vmax : value ← pick
+  require
+    ((∀ B V, tot.lt B b → ¬ confirmed_prepared n B V) ∧ nomination_output n vmax) ∨
+      (tot.lt bmax b ∧ confirmed_prepared n bmax vmax ∧
+        (∀ B V, tot.lt B b ∧ confirmed_prepared n B V → tot.le B bmax))
+  voted_prepared n b vmax := true
+}
+
+action receive_vote_prepare (na nb : node) (b : ballot) (v : value) {
+  require voted_prepared nb b v
+  received_vote_prepare na nb b v := true
+  if (∃ Q, is_quorum Q ∧ member na Q ∧
+      (∀ N, member N Q → (received_vote_prepare na N b v ∨ received_accept_prepare na N b v)))
+    ∧ (∀ B V, ¬ (accepted_committed na B V ∧ tot.lt B b ∧ V ≠ v))
+    ∧ (∀ V, ¬ accepted_prepared na b V) then
+    accepted_prepared na b v := true
+}
+
+action receive_accept_prepare (na nb : node) (b : ballot) (v : value) {
+  require accepted_prepared nb b v
+  received_accept_prepare na nb b v := true
+  if (∃ Q, is_quorum Q ∧ member na Q ∧
+      (∀ N, member N Q → received_accept_prepare na N b v)) then
+    confirmed_prepared na b v := true
+    if ¬ left_ballot na b then
+      voted_committed na b v := true
+  if ((∃ Q, is_quorum Q ∧ member na Q ∧
+        (∀ N, member N Q → (received_vote_prepare na N b v ∨ received_accept_prepare na N b v)))
+      ∨ (∃ S, blocks_slices S na ∧ (∀ N, member N S → received_accept_prepare na N b v)))
+    ∧ (∀ B V, ¬ (accepted_committed na B V ∧ tot.lt B b ∧ V ≠ v))
+    ∧ (∀ V, ¬ accepted_prepared na b V) then
+    accepted_prepared na b v := true
+}
+
+action receive_vote_commit (na nb : node) (b : ballot) (v : value) {
+  require voted_committed nb b v
+  received_vote_commit na nb b v := true
+  if (∃ Q, is_quorum Q ∧ member na Q ∧
+      (∀ N, member N Q → (received_vote_commit na N b v ∨ received_accept_commit na N b v)))
+    ∧ (∀ B V, ¬ (accepted_prepared na B V ∧ tot.lt b B ∧ V ≠ v))
+    ∧ (∀ V, ¬ accepted_committed na b V)
+    ∧ confirmed_prepared na b v then
+    accepted_committed na b v := true
+}
+
+action receive_accept_commit (na nb : node) (b : ballot) (v : value) {
+  require accepted_committed nb b v
+  received_accept_commit na nb b v := true
+  if (∃ Q, is_quorum Q ∧ member na Q ∧
+      (∀ N, member N Q → received_accept_commit na N b v)) then
+    confirmed_committed na b v := true
+  if ((∃ Q, is_quorum Q ∧ member na Q ∧
+        (∀ N, member N Q → (received_vote_commit na N b v ∨ received_accept_commit na N b v)))
+      ∨ (∃ S, blocks_slices S na ∧ (∀ N, member N S → received_accept_commit na N b v)))
+    ∧ (∀ B V, ¬ (accepted_prepared na B V ∧ tot.lt b B ∧ V ≠ v))
+    ∧ (∀ V, ¬ accepted_committed na b V)
+    ∧ confirmed_prepared na b v then
+    accepted_committed na b v := true
+}
+
+safety [intertwined_safe]
+  ∀ (n1 n2 : node) (b1 b2 : ballot) (v1 v2 : value),
+    intertwined n1 ∧ intertwined n2 ∧ confirmed_committed n1 b1 v1 ∧ confirmed_committed n2 b2 v2 → v1 = v2
+
+#gen_spec
+#gen_executable
+
+local instance : SCP.Background (Fin 2) (Veil.MinQuorum (Fin 2)) := mkSCPBgFin 2
+local instance (a : Fin 2) : Decidable (SCP.Background.well_behaved (nset := Veil.MinQuorum (Fin 2)) a) := isTrue trivial
+local instance (a : Fin 2) : Decidable (SCP.Background.intertwined (nset := Veil.MinQuorum (Fin 2)) a) := isTrue trivial
+local instance (a : Fin 2) : Decidable (SCP.Background.intact (nset := Veil.MinQuorum (Fin 2)) a) := isTrue trivial
+local instance (a : Fin 2) (q : Veil.MinQuorum (Fin 2)) : Decidable (SCP.Background.member a q) := inferInstanceAs (Decidable (a ∈ q))
+local instance (q : Veil.MinQuorum (Fin 2)) : Decidable (SCP.Background.is_quorum (node := Fin 2) q) := isTrue trivial
+local instance (q : Veil.MinQuorum (Fin 2)) (a : Fin 2) : Decidable (SCP.Background.blocks_slices q a) := isFalse id
+
+/--
+trace: [veil.packed] auto-dispatched #model_check to Packed1 (34 bits)
+---
+info: ✅ No violation (explored 303 states)
+-/
+#guard_msgs in
+set_option trace.veil.packed true in
+#model_check interpreted
+  { value := Fin 1, node := Fin 2, nset := Veil.MinQuorum (Fin 2), ballot := Fin 1 } {} (sequential := true)
+
+/-- info: ✅ No violation (explored 303 states) -/
+#guard_msgs in
+#model_check compiled
+  { value := Fin 1, node := Fin 2, nset := Veil.MinQuorum (Fin 2), ballot := Fin 1 } {} (sequential := true)
+
+/-- info: ✅ No violation (explored 303 states) -/
+#guard_msgs in
+set_option veil.modelChecker.packed false in
+#model_check interpreted
+  { value := Fin 1, node := Fin 2, nset := Veil.MinQuorum (Fin 2), ballot := Fin 1 } {} (sequential := true)
+
+end SCPExecMC
+
 -- 5. Axiom audit on generated packed model defs for unmodified Veil modules
 @[expose] public section
 namespace VeilTest.PackedAxiomAudit
 
 open Veil Veil.ModelChecker.Packed
-open scoped Veil TwoPhaseCommit GermanCacheCoherence DiningPhilosophers AWSDnsRace
+open scoped Veil TwoPhaseCommit GermanCacheCoherence DiningPhilosophers AWSDnsRace BcastByz PaxosFirstOrderMC SCPExecMC
 
 abbrev RMSt := TwoPhaseCommit.RMStateType_IndT
 abbrev TMSt := TwoPhaseCommit.TMStateType_IndT
@@ -375,6 +862,7 @@ abbrev GCache := GermanCacheCoherence.CacheState_IndT
 abbrev GMsg := GermanCacheCoherence.MsgCmd_IndT
 abbrev DPc := DiningPhilosophers.pcLabel_IndT
 abbrev AwsPc := AWSDnsRace.EnactorPC_IndT
+abbrev BcastPc := BcastByz.PCState_IndT
 
 /--
 info: [veil_pack] derived AuditTpc3.instStateAccess : StateAccess ... Packed1 (16 bits)
@@ -524,6 +1012,191 @@ info: [veil_pack_model] derived AuditGerman55 : PackedKModel (K=3) (138 bits, ke
 /-- info: 'VeilTest.PackedAxiomAudit.AuditGerman55.reconstructTrace' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms AuditGerman55.reconstructTrace
+
+-- Wide-field (> 62b chunked), nested Finset (`BcastByz`), and arity-3/4 consensus (`PaxosFirstOrder`, `SCP`) axiom audits
+/--
+info: [veil_pack] derived AuditTpc32.instStateAccess : StateAccess ... PackedK (K=3) (132 bits)
+---
+info: [veil_pack_model] derived AuditTpc32 : PackedKModel (K=3) (132 bits, kernel-checked)
+-/
+#guard_msgs in
+#veil_pack_model AuditTpc32
+  (label := TwoPhaseCommit.State.Label)
+  (dom := TwoPhaseCommit.State.Label.toDomain (Fin 32) RMSt TMSt)
+  (cod := TwoPhaseCommit.State.Label.toCodomain (Fin 32) RMSt TMSt)
+  (state := TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 32) RMSt TMSt))
+  (init := TwoPhaseCommit.initializer.ext.extracted
+             (TwoPhaseCommit.Theory (Fin 32) RMSt TMSt)
+             (TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 32) RMSt TMSt))
+             (Fin 32) RMSt TMSt)
+  (nextFold := TwoPhaseCommit.NextAct.fold
+                 (TwoPhaseCommit.Theory (Fin 32) RMSt TMSt)
+                 (TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 32) RMSt TMSt))
+                 (Fin 32) RMSt TMSt)
+  (inv := fun th st => TwoPhaseCommit.TCConsistency th st)
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditTpc32.nextFoldPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditTpc32.nextFoldPacked
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditTpc32.checkInvPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditTpc32.checkInvPacked
+
+/--
+info: [veil_pack] derived AuditDining20.instStateAccess : StateAccess ... PackedK (K=3) (180 bits)
+---
+info: [veil_pack_model] derived AuditDining20 : PackedKModel (K=3) (180 bits, kernel-checked)
+-/
+#guard_msgs in
+#veil_pack_model AuditDining20
+  (label := DiningPhilosophers.State.Label)
+  (dom := DiningPhilosophers.State.Label.toDomain (Fin 20) DPc)
+  (cod := DiningPhilosophers.State.Label.toCodomain (Fin 20) DPc)
+  (state := DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 20) DPc))
+  (init := DiningPhilosophers.initializer.ext.extracted
+             (DiningPhilosophers.Theory (Fin 20) DPc)
+             (DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 20) DPc))
+             (Fin 20) DPc)
+  (nextFold := DiningPhilosophers.NextAct.fold
+                 (DiningPhilosophers.Theory (Fin 20) DPc)
+                 (DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 20) DPc))
+                 (Fin 20) DPc)
+  (inv := fun th st => DiningPhilosophers.ExclusiveAccess th st)
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining20.nextFoldPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditDining20.nextFoldPacked
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining20.checkInvPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditDining20.checkInvPacked
+
+/--
+info: [veil_pack] derived AuditDining30.instStateAccess : StateAccess ... PackedK (K=5) (270 bits)
+---
+info: [veil_pack_model] derived AuditDining30 : PackedKModel (K=5) (270 bits, kernel-checked)
+-/
+#guard_msgs in
+#veil_pack_model AuditDining30
+  (label := DiningPhilosophers.State.Label)
+  (dom := DiningPhilosophers.State.Label.toDomain (Fin 30) DPc)
+  (cod := DiningPhilosophers.State.Label.toCodomain (Fin 30) DPc)
+  (state := DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 30) DPc))
+  (init := DiningPhilosophers.initializer.ext.extracted
+             (DiningPhilosophers.Theory (Fin 30) DPc)
+             (DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 30) DPc))
+             (Fin 30) DPc)
+  (nextFold := DiningPhilosophers.NextAct.fold
+                 (DiningPhilosophers.Theory (Fin 30) DPc)
+                 (DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 30) DPc))
+                 (Fin 30) DPc)
+  (inv := fun th st => DiningPhilosophers.ExclusiveAccess th st)
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditDining30.nextFoldPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditDining30.nextFoldPacked
+
+/--
+info: [veil_pack] derived AuditBcastByz4.instStateAccess : StateAccess ... Packed1 (36 bits)
+---
+info: [veil_pack_model] derived AuditBcastByz4 : Packed1Model (36 bits, kernel-checked)
+-/
+#guard_msgs in
+#veil_pack_model AuditBcastByz4
+  (label := BcastByz.State.Label)
+  (dom := BcastByz.State.Label.toDomain (Fin 4) (OrdList (Fin 4)) BcastPc)
+  (cod := BcastByz.State.Label.toCodomain (Fin 4) (OrdList (Fin 4)) BcastPc)
+  (state := BcastByz.State (BcastByz.FieldConcreteType (Fin 4) (OrdList (Fin 4)) BcastPc))
+  (init := BcastByz.initializer.ext.extracted
+             (BcastByz.Theory (Fin 4) (OrdList (Fin 4)) BcastPc)
+             (BcastByz.State (BcastByz.FieldConcreteType (Fin 4) (OrdList (Fin 4)) BcastPc))
+             (Fin 4) (OrdList (Fin 4)) BcastPc)
+  (nextFold := BcastByz.NextAct.fold
+                 (BcastByz.Theory (Fin 4) (OrdList (Fin 4)) BcastPc)
+                 (BcastByz.State (BcastByz.FieldConcreteType (Fin 4) (OrdList (Fin 4)) BcastPc))
+                 (Fin 4) (OrdList (Fin 4)) BcastPc)
+  (inv := fun th st => BcastByz.Corr_cup_faulty_eq_proc th st ∧ BcastByz.card_corr th st ∧ BcastByz.card_faulty th st)
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditBcastByz4.nextFoldPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditBcastByz4.nextFoldPacked
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditBcastByz4.checkInvPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditBcastByz4.checkInvPacked
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditBcastByz4.reconstructTrace' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditBcastByz4.reconstructTrace
+
+/--
+info: [veil_pack] derived AuditPaxosFol3.instStateAccess : StateAccess ... Packed1 (55 bits)
+---
+info: [veil_pack_model] derived AuditPaxosFol3 : Packed1Model (55 bits, kernel-checked)
+-/
+#guard_msgs in
+#veil_pack_model AuditPaxosFol3
+  (label := PaxosFirstOrderMC.State.Label)
+  (dom := PaxosFirstOrderMC.State.Label.toDomain (Fin 3) (Fin 2) (Veil.MinQuorum (Fin 3)) (Fin 2))
+  (cod := PaxosFirstOrderMC.State.Label.toCodomain (Fin 3) (Fin 2) (Veil.MinQuorum (Fin 3)) (Fin 2))
+  (state := PaxosFirstOrderMC.State (PaxosFirstOrderMC.FieldConcreteType (Fin 3) (Fin 2) (Veil.MinQuorum (Fin 3)) (Fin 2)))
+  (init := PaxosFirstOrderMC.initializer.ext.extracted
+             (PaxosFirstOrderMC.Theory (Fin 3) (Fin 2) (Veil.MinQuorum (Fin 3)) (Fin 2))
+             (PaxosFirstOrderMC.State (PaxosFirstOrderMC.FieldConcreteType (Fin 3) (Fin 2) (Veil.MinQuorum (Fin 3)) (Fin 2)))
+             (Fin 3) (Fin 2) (Veil.MinQuorum (Fin 3)) (Fin 2))
+  (nextFold := PaxosFirstOrderMC.NextAct.fold
+                 (PaxosFirstOrderMC.Theory (Fin 3) (Fin 2) (Veil.MinQuorum (Fin 3)) (Fin 2))
+                 (PaxosFirstOrderMC.State (PaxosFirstOrderMC.FieldConcreteType (Fin 3) (Fin 2) (Veil.MinQuorum (Fin 3)) (Fin 2)))
+                 (Fin 3) (Fin 2) (Veil.MinQuorum (Fin 3)) (Fin 2))
+  (inv := fun th st => PaxosFirstOrderMC.coherence th st ∧ PaxosFirstOrderMC.unique_proposals th st ∧ PaxosFirstOrderMC.vote_proposal th st)
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditPaxosFol3.nextFoldPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditPaxosFol3.nextFoldPacked
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditPaxosFol3.checkInvPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditPaxosFol3.checkInvPacked
+
+section AuditSCP4
+local instance : SCP.Background (Fin 4) (Veil.MinQuorum (Fin 4)) := mkSCPBgFin 4
+local instance (a : Fin 4) : Decidable (SCP.Background.well_behaved (nset := Veil.MinQuorum (Fin 4)) a) := isTrue trivial
+local instance (a : Fin 4) : Decidable (SCP.Background.intertwined (nset := Veil.MinQuorum (Fin 4)) a) := isTrue trivial
+local instance (a : Fin 4) : Decidable (SCP.Background.intact (nset := Veil.MinQuorum (Fin 4)) a) := isTrue trivial
+local instance (a : Fin 4) (q : Veil.MinQuorum (Fin 4)) : Decidable (SCP.Background.member a q) := inferInstanceAs (Decidable (a ∈ q))
+local instance (q : Veil.MinQuorum (Fin 4)) : Decidable (SCP.Background.is_quorum (node := Fin 4) q) := isTrue trivial
+local instance (q : Veil.MinQuorum (Fin 4)) (a : Fin 4) : Decidable (SCP.Background.blocks_slices q a) := isFalse id
+
+/--
+info: [veil_pack] derived AuditSCP4Wide.instStateAccess : StateAccess ... PackedK (K=7) (376 bits)
+---
+info: [veil_pack_model] derived AuditSCP4Wide : PackedKModel (K=7) (376 bits, kernel-checked)
+-/
+#guard_msgs in
+#veil_pack_model AuditSCP4Wide
+  (label := SCPExecMC.State.Label)
+  (dom := SCPExecMC.State.Label.toDomain (Fin 2) (Fin 4) (Veil.MinQuorum (Fin 4)) (Fin 2))
+  (cod := SCPExecMC.State.Label.toCodomain (Fin 2) (Fin 4) (Veil.MinQuorum (Fin 4)) (Fin 2))
+  (state := SCPExecMC.State (SCPExecMC.FieldConcreteType (Fin 2) (Fin 4) (Veil.MinQuorum (Fin 4)) (Fin 2)))
+  (init := SCPExecMC.initializer.ext.extracted
+             (SCPExecMC.Theory (Fin 2) (Fin 4) (Veil.MinQuorum (Fin 4)) (Fin 2))
+             (SCPExecMC.State (SCPExecMC.FieldConcreteType (Fin 2) (Fin 4) (Veil.MinQuorum (Fin 4)) (Fin 2)))
+             (Fin 2) (Fin 4) (Veil.MinQuorum (Fin 4)) (Fin 2))
+  (nextFold := SCPExecMC.NextAct.fold
+                 (SCPExecMC.Theory (Fin 2) (Fin 4) (Veil.MinQuorum (Fin 4)) (Fin 2))
+                 (SCPExecMC.State (SCPExecMC.FieldConcreteType (Fin 2) (Fin 4) (Veil.MinQuorum (Fin 4)) (Fin 2)))
+                 (Fin 2) (Fin 4) (Veil.MinQuorum (Fin 4)) (Fin 2))
+  (inv := fun th st => SCPExecMC.intertwined_safe th st)
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditSCP4Wide.nextFoldPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditSCP4Wide.nextFoldPacked
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditSCP4Wide.checkInvPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditSCP4Wide.checkInvPacked
+end AuditSCP4
 
 end VeilTest.PackedAxiomAudit
 end

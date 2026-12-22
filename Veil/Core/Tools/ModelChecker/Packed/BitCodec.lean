@@ -2,6 +2,10 @@ module
 
 public import Veil.Core.Tools.ModelChecker.Packed.Word
 public import Veil.Frontend.DSL.State.Types
+public import Veil.Frontend.DSL.State.BitVecAsFinset
+public import Veil.Frontend.DSL.State.Concrete
+public import Veil.Util.SortedList
+public import Veil.Util.SortedArray
 
 /-!
 # CoqEAL-Style Typed Bit Codecs (`BitCodec`) & Bit-Slice Laws
@@ -240,5 +244,200 @@ theorem lt_two_pow_bitWidthOfCard {n c : Nat} (h : n < c) :
     (c1 : BitCodec α) (c2 : BitCodec β)
     (hw : c1.width + c2.width ≤ 62) : BitCodec (α × β) :=
   @BitCodec.ofProd2 (α × β) α β c1 c2 id Prod.mk (fun ⟨_, _⟩ => rfl) hw
+
+/-! ## Finite-Set Codomain `BitCodec` Instances (`BitVecAsFinset`, `ArrayAsFinset`, `OrdList`, `OrdArray`) -/
+
+/-- O(1) zero-allocation `BitCodec` for `Veil.BitVecAsFinset D` (`card D ≤ 62`),
+    encoding the subset directly as its `card D`-bit mask in `UInt64`. -/
+@[inline, instance_reducible] def BitCodec.ofBitVecAsFinset (D : Type) [fe : Veil.FinEncodable D]
+    (hcard : fe.card ≤ 62) : BitCodec (Veil.BitVecAsFinset D) where
+  width := max 1 fe.card
+  hwidth := by omega
+  encode s := s.bits.toNat.toUInt64
+  decode u := ⟨BitVec.ofNat fe.card u.toNat⟩
+  encode_lt s := by
+    have hlt : s.bits.toNat < 2 ^ fe.card := s.bits.isLt
+    have hle : 2 ^ fe.card ≤ 2 ^ max 1 fe.card :=
+      Nat.pow_le_pow_right (by decide) (Nat.le_max_right _ _)
+    have h64 : 2 ^ max 1 fe.card < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) (by omega)
+    have hval : s.bits.toNat < 2 ^ 64 := Nat.lt_trans (Nat.lt_of_lt_of_le hlt hle) h64
+    simpa [Nat.toUInt64, UInt64.toNat_ofNat', Nat.mod_eq_of_lt hval] using
+      Nat.lt_of_lt_of_le hlt hle
+  decode_encode s := by
+    have hlt : s.bits.toNat < 2 ^ fe.card := s.bits.isLt
+    have h64 : 2 ^ fe.card < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) (by omega)
+    have hval : s.bits.toNat < 2 ^ 64 := Nat.lt_trans hlt h64
+    apply Veil.BitVecAsFinset.ext
+    apply BitVec.eq_of_toNat_eq
+    simp [Nat.toUInt64, UInt64.toNat_ofNat', Nat.mod_eq_of_lt hval]
+
+/-- O(1) zero-allocation `BitCodec` for `Veil.ArrayAsFinset D` (`card D ≤ 62`),
+    encoding the subset directly as its `card D`-bit mask in `UInt64`. -/
+@[inline, instance_reducible] def BitCodec.ofArrayAsFinset (D : Type) [fe : Veil.FinEncodable D]
+    (hcard : fe.card ≤ 62) : BitCodec (Veil.ArrayAsFinset D) where
+  width := max 1 fe.card
+  hwidth := by omega
+  encode s := s.val.bits.toNat.toUInt64
+  decode u := ⟨⟨BitVec.ofNat fe.card u.toNat⟩, trivial⟩
+  encode_lt s := by
+    have hlt : s.val.bits.toNat < 2 ^ fe.card := s.val.bits.isLt
+    have hle : 2 ^ fe.card ≤ 2 ^ max 1 fe.card :=
+      Nat.pow_le_pow_right (by decide) (Nat.le_max_right _ _)
+    have h64 : 2 ^ max 1 fe.card < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) (by omega)
+    have hval : s.val.bits.toNat < 2 ^ 64 := Nat.lt_trans (Nat.lt_of_lt_of_le hlt hle) h64
+    simpa [Nat.toUInt64, UInt64.toNat_ofNat', Nat.mod_eq_of_lt hval] using
+      Nat.lt_of_lt_of_le hlt hle
+  decode_encode s := by
+    have hlt : s.val.bits.toNat < 2 ^ fe.card := s.val.bits.isLt
+    have h64 : 2 ^ fe.card < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) (by omega)
+    have hval : s.val.bits.toNat < 2 ^ 64 := Nat.lt_trans hlt h64
+    apply Veil.ArrayAsFinset.ext
+    apply PackedBitVec.ext
+    apply BitVec.eq_of_toNat_eq
+    simp [Nat.toUInt64, UInt64.toNat_ofNat', Nat.mod_eq_of_lt hval]
+
+private theorem one_shiftLeft_toNat {k : Nat} (hk : k < 64) :
+    ((1 : UInt64) <<< k.toUInt64).toNat = 2 ^ k := by
+  have hk64 : k < 2 ^ 64 := Nat.lt_trans hk (by decide)
+  have hpow : 1 * 2 ^ k < 2 ^ 64 := by simpa using Nat.pow_lt_pow_right (by decide) hk
+  rw [UInt64.toNat_shiftLeft, Nat.toUInt64, UInt64.toNat_ofNat',
+      Nat.mod_eq_of_lt hk64, Nat.mod_eq_of_lt hk, UInt64.toNat_one, Nat.shiftLeft_eq,
+      Nat.mod_eq_of_lt hpow, Nat.one_mul]
+
+private theorem getBit_eq_testBit (u : UInt64) {k : Nat} (hk : k < 64) :
+    getBit u k.toUInt64 = u.toNat.testBit k := by
+  unfold getBit
+  have hk64 : k < 2 ^ 64 := Nat.lt_trans hk (by decide)
+  have hsh : ((u >>> k.toUInt64) &&& 1).toNat = (u.toNat >>> k) &&& 1 := by
+    rw [UInt64.toNat_and, UInt64.toNat_shiftRight, Nat.toUInt64, UInt64.toNat_ofNat',
+        Nat.mod_eq_of_lt hk64, Nat.mod_eq_of_lt hk, UInt64.toNat_one]
+  have htb : u.toNat.testBit k = ((u.toNat >>> k) &&& 1 != 0) := by
+    rw [Nat.testBit, Nat.and_comm]
+  rw [htb]
+  cases h : ((u >>> k.toUInt64) &&& 1 == 0)
+  · have hne : ((u >>> k.toUInt64) &&& 1) ≠ 0 := by simpa using h
+    have hne' : (u.toNat >>> k) &&& 1 ≠ 0 := by
+      intro heq; apply hne; apply UInt64.toNat_inj.mp; rw [hsh, heq]; rfl
+    have hneBool : ((u.toNat >>> k) &&& 1 != 0) = true := bne_iff_ne.mpr hne'
+    rw [hneBool]; simp [bne, h]
+  · have heq : ((u >>> k.toUInt64) &&& 1) = 0 := by simpa using h
+    have heq' : (u.toNat >>> k) &&& 1 = 0 := by rw [← hsh, heq]; rfl
+    rw [heq']; simp [bne, h]
+
+@[inline] def encodeFinList {D : Type} [fe : Veil.FinEncodable D] : List D → UInt64 → UInt64
+  | [], acc => acc
+  | a :: t, acc => encodeFinList t (acc ||| ((1 : UInt64) <<< (fe.equiv a).val.toUInt64))
+
+theorem encodeFinList_lt {D : Type} [fe : Veil.FinEncodable D] (hcard : fe.card ≤ 62)
+    (l : List D) (acc : UInt64) (hacc : acc.toNat < 2 ^ max 1 fe.card) :
+    (encodeFinList l acc).toNat < 2 ^ max 1 fe.card := by
+  induction l generalizing acc with
+  | nil => exact hacc
+  | cons a t ih =>
+    apply ih
+    have ha : (fe.equiv a).val < fe.card := (fe.equiv a).isLt
+    have hlt64 : (fe.equiv a).val < 64 := by omega
+    have hpow : 2 ^ (fe.equiv a).val < 2 ^ max 1 fe.card :=
+      Nat.pow_lt_pow_right (by decide) (by omega)
+    rw [UInt64.toNat_or, one_shiftLeft_toNat hlt64]
+    exact Nat.or_lt_two_pow hacc hpow
+
+theorem encodeFinList_testBit {D : Type} [fe : Veil.FinEncodable D] (hcard : fe.card ≤ 62)
+    (l : List D) (acc : UInt64) (x : D) :
+    (encodeFinList l acc).toNat.testBit (fe.equiv x).val = true ↔
+      acc.toNat.testBit (fe.equiv x).val = true ∨ x ∈ l := by
+  induction l generalizing acc with
+  | nil => simp [encodeFinList]
+  | cons a t ih =>
+    simp only [encodeFinList, ih, List.mem_cons]
+    have hlt64 : (fe.equiv a).val < 64 := Nat.lt_of_lt_of_le (fe.equiv a).isLt (by omega)
+    rw [UInt64.toNat_or, one_shiftLeft_toNat hlt64, Nat.testBit_or, Nat.testBit_two_pow,
+        Bool.or_eq_true, decide_eq_true_eq]
+    have heq : ((fe.equiv a).val = (fe.equiv x).val) ↔ (x = a) := by
+      constructor
+      · intro h; exact (fe.equiv.injective (Fin.ext h)).symm
+      · intro h; subst h; rfl
+    rw [heq, or_assoc]
+
+@[inline] def decodeOrdListGo {D : Type} [Ord D] [Std.TransOrd D] [Std.LawfulEqOrd D]
+    [fe : Veil.FinEncodable D] (u : UInt64) : (i : Nat) → i ≤ fe.card → OrdList D → OrdList D
+  | 0, _, acc => acc
+  | i + 1, hi, acc =>
+    let acc' :=
+      if getBit u i.toUInt64 then
+        let a := fe.equiv.symm ⟨i, by omega⟩
+        ⟨OrdList.sortedInsertNoDup a acc.val,
+         OrdList.sortedInsertNoDup_sorted a acc.val acc.property⟩
+      else acc
+    decodeOrdListGo u i (by omega) acc'
+
+theorem decodeOrdListGo_mem {D : Type} [Ord D] [Std.TransOrd D] [Std.LawfulEqOrd D]
+    [fe : Veil.FinEncodable D] (hcard : fe.card ≤ 62) (u : UInt64) :
+    ∀ (i : Nat) (hi : i ≤ fe.card) (acc : OrdList D) (x : D),
+      x ∈ (decodeOrdListGo u i hi acc).val ↔
+        x ∈ acc.val ∨ ((fe.equiv x).val < i ∧ u.toNat.testBit (fe.equiv x).val = true)
+  | 0, _, acc, x => by simp [decodeOrdListGo]
+  | i + 1, hi, acc, x => by
+    unfold decodeOrdListGo
+    rw [decodeOrdListGo_mem hcard u i (by omega)]
+    have hi64 : i < 64 := by omega
+    rw [getBit_eq_testBit u hi64]
+    have hsymm : (x = fe.equiv.symm ⟨i, by omega⟩) ↔ (fe.equiv x).val = i := by
+      constructor
+      · intro h; subst h; simp
+      · intro h
+        apply fe.equiv.injective
+        rw [Equiv.apply_symm_apply]
+        exact Fin.ext h
+    cases hb : u.toNat.testBit i
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      constructor
+      · rintro (hm | ⟨hlt, ht⟩)
+        · exact Or.inl hm
+        · exact Or.inr ⟨by omega, ht⟩
+      · rintro (hm | ⟨hlt, ht⟩)
+        · exact Or.inl hm
+        · have hne : (fe.equiv x).val ≠ i := by
+            intro heq; rw [heq, hb] at ht; cases ht
+          exact Or.inr ⟨by omega, ht⟩
+    · simp only [↓reduceIte, OrdList.sortedInsertNoDup_mem, hsymm]
+      constructor
+      · rintro ((heq | hm) | ⟨hlt, ht⟩)
+        · exact Or.inr ⟨by omega, by rw [heq]; exact hb⟩
+        · exact Or.inl hm
+        · exact Or.inr ⟨by omega, ht⟩
+      · rintro (hm | ⟨hlt, ht⟩)
+        · exact Or.inl (Or.inr hm)
+        · by_cases heq : (fe.equiv x).val = i
+          · exact Or.inl (Or.inl heq)
+          · exact Or.inr ⟨by omega, ht⟩
+
+/-- Canonical `card D`-bit mask `BitCodec` for `OrdList D` (`card D ≤ 62`),
+    enabling unmodified `TSet`-based Veil modules (e.g. `BcastByz`) to pack directly into
+    `Packed1`/`PackedK` with zero boilerplate. -/
+@[inline, instance_reducible] def BitCodec.ofOrdList (D : Type)
+    [Ord D] [Std.TransOrd D] [Std.LawfulEqOrd D] [fe : Veil.FinEncodable D]
+    (hcard : fe.card ≤ 62) : BitCodec (OrdList D) where
+  width := max 1 fe.card
+  hwidth := by omega
+  encode s := encodeFinList s.val 0
+  decode u := decodeOrdListGo u fe.card (Nat.le_refl _) OrdList.empty
+  encode_lt s := encodeFinList_lt hcard s.val 0 (Nat.two_pow_pos _)
+  decode_encode s := by
+    apply OrdList.ext
+    apply OrdList.sorted_unique (decodeOrdListGo _ _ _ _).property s.property
+    intro x
+    rw [decodeOrdListGo_mem hcard]
+    simp only [OrdList.empty, List.not_mem_nil, false_or, (fe.equiv x).isLt, true_and]
+    rw [encodeFinList_testBit hcard]
+    simp
+
+/-- Canonical `card D`-bit mask `BitCodec` for `OrdArray D` (`card D ≤ 62`). -/
+@[inline, instance_reducible] def BitCodec.ofOrdArray (D : Type)
+    [Ord D] [Std.TransOrd D] [Std.LawfulEqOrd D] [fe : Veil.FinEncodable D]
+    (hcard : fe.card ≤ 62) : BitCodec (OrdArray D) :=
+  @BitCodec.ofEquiv (OrdArray D) (OrdList D) (BitCodec.ofOrdList D hcard)
+    OrdArray.toOrdList OrdArray.ofOrdList
+    (fun ⟨_, _⟩ => by apply OrdArray.ext; simp [OrdArray.ofOrdList, OrdArray.toOrdList])
 
 end Veil.ModelChecker.Packed

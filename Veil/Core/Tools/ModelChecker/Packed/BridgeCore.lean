@@ -368,7 +368,9 @@ def packModelCore
   -- Step 0: Elaborate concrete inputs & extract `(action / invariant × field)` co-access weights,
   -- then solve the uniform `cvc5` `QF_LIA` bit layout BEFORE deriving `StateAccess`.
   let (solvedLayout, labelTy, domExpr, codExpr, stateTy, stateConstName, labelConstName,
-       theoryTy, initExpr, nextFoldExpr, invExpr, termExpr?) ← liftTermElabM do
+       theoryTy, initExpr, nextFoldExpr, invExpr, termExpr?) ← liftTermElabM <|
+    withOptions (fun opts =>
+      if Meta.synthInstance.maxSize.get opts < 4096 then Meta.synthInstance.maxSize.set opts 4096 else opts) do
     let labelTy ← Term.elabType labelStx
     let domExpr ← Term.elabTerm domStx none
     let codExpr ← Term.elabTerm codStx none
@@ -550,10 +552,11 @@ def packModelCore
   let encodeRelName := baseName ++ `encodePacked
   let saId := mkIdent saRelName
 
-  let mkAllNonePat (ar : FieldArity) : CommandElabM Term := match ar with
-    | .arity0 => `(PUnit.unit)
-    | .arity1 => `((Option.none, PUnit.unit))
-    | .arity2 => `((Option.none, Option.none, PUnit.unit))
+  let rec mkAllNonePat : Nat → CommandElabM Term
+    | 0 => `(PUnit.unit)
+    | n + 1 => do
+      let rest ← mkAllNonePat n
+      `((Option.none, $rest))
 
   -- `decodePacked : PackedTy → StateTy` via `StateAccess.getField` / `StateAccess.setField`
   let wId := mkIdent `w
@@ -613,31 +616,29 @@ def packModelCore
 
   let instRelName := baseName ++ `instPackedModel
   let instId := mkIdent instRelName
-  let checkTermBodyStx (stVar : Ident) : CommandElabM Term := match checkTermRelName? with
-    | some tRel => `($(mkIdent tRel) ctx.th $stVar)
-    | none => `(true)
+  let checkTermFn ← match checkTermRelName? with
+    | some tRel => `(fun (ctx : $ctxId) (st : $packedTyStx) => $(mkIdent tRel) ctx.th st)
+    | none => `(fun (_ : $ctxId) (_ : $packedTyStx) => true)
   let instCmd ← if isSingle then
-    let termBody ← checkTermBodyStx (mkIdent `w)
     `(command|
       @[inline] instance $instId:ident : Veil.ModelChecker.Packed.Packed1Model $ctxId where
         initStates ctx :=
           ((Veil.Extract.extractValidStates $initId ctx.th (0 : UInt64)).filterMap id).toArray
         checkInv ctx w := $checkInvId ctx.th w
-        checkTerm ctx w := $termBody
+        checkTerm := $checkTermFn
         expand emit ctx w acc :=
           let res := Array.foldl (fun facc l =>
             $nextFoldId l ctx.th w facc (fun _ a _ w' => emit a w') (fun u _ => u))
             (Veil.Extract.FoldAcc.mk 0 acc ()) ctx.labels
           res.accS)
   else
-    let termBody ← checkTermBodyStx (mkIdent `p)
     `(command|
       @[inline] instance $instId:ident : Veil.ModelChecker.Packed.PackedKModel $ctxId where
         numWords := $kLit
         initStates ctx :=
           ((Veil.Extract.extractValidStates $initId ctx.th (Veil.ModelChecker.Packed.PackedK.zero $kLit)).filterMap id).toArray
         checkInv ctx p := $checkInvId ctx.th p
-        checkTerm ctx p := $termBody
+        checkTerm := $checkTermFn
         expand emit ctx p acc :=
           let res := Array.foldl (fun facc l =>
             $nextFoldId l ctx.th p facc (fun _ a _ p' => emit a p') (fun u _ => u))
