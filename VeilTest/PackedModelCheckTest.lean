@@ -539,7 +539,7 @@ invariant [bv_arr_agree]
 #gen_spec
 
 /--
-trace: [veil.packed] auto-dispatched #model_check to Packed1 (14 bits)
+trace: [veil.packed] auto-dispatched #model_check to PackedK (K=1) (14 bits)
 ---
 info: ✅ No violation (explored 196 states)
 -/
@@ -649,7 +649,7 @@ invariant [vote_proposal] vote N R V → proposal R V
 #gen_executable
 
 /--
-trace: [veil.packed] auto-dispatched #model_check to Packed1 (55 bits)
+trace: [veil.packed] auto-dispatched #model_check to PackedK (K=1) (55 bits)
 ---
 info: ✅ No violation (explored 3953 states)
 -/
@@ -827,7 +827,7 @@ local instance (q : Veil.MinQuorum (Fin 2)) : Decidable (SCP.Background.is_quoru
 local instance (q : Veil.MinQuorum (Fin 2)) (a : Fin 2) : Decidable (SCP.Background.blocks_slices q a) := isFalse id
 
 /--
-trace: [veil.packed] auto-dispatched #model_check to Packed1 (34 bits)
+trace: [veil.packed] auto-dispatched #model_check to PackedK (K=1) (34 bits)
 ---
 info: ✅ No violation (explored 303 states)
 -/
@@ -865,9 +865,9 @@ abbrev AwsPc := AWSDnsRace.EnactorPC_IndT
 abbrev BcastPc := BcastByz.PCState_IndT
 
 /--
-info: [veil_pack] derived AuditTpc3.instStateAccess : StateAccess ... Packed1 (16 bits)
+info: [veil_pack] derived AuditTpc3.instStateAccess : StateAccess ... PackedK (K=1) (16 bits)
 ---
-info: [veil_pack_model] derived AuditTpc3 : Packed1Model (16 bits, kernel-checked)
+info: [veil_pack_model] derived AuditTpc3 : PackedKModel (K=1) (16 bits, kernel-checked)
 -/
 #guard_msgs in
 #veil_pack_model AuditTpc3
@@ -886,9 +886,9 @@ info: [veil_pack_model] derived AuditTpc3 : Packed1Model (16 bits, kernel-checke
   (inv := fun th st => TwoPhaseCommit.TCConsistency th st)
 
 /--
-info: [veil_pack] derived AuditGerman22.instStateAccess : StateAccess ... Packed1 (41 bits)
+info: [veil_pack] derived AuditGerman22.instStateAccess : StateAccess ... PackedK (K=1) (41 bits)
 ---
-info: [veil_pack_model] derived AuditGerman22 : Packed1Model (41 bits, kernel-checked)
+info: [veil_pack_model] derived AuditGerman22 : PackedKModel (K=1) (41 bits, kernel-checked)
 -/
 #guard_msgs in
 #veil_pack_model AuditGerman22
@@ -907,9 +907,9 @@ info: [veil_pack_model] derived AuditGerman22 : Packed1Model (41 bits, kernel-ch
   (inv := fun th st => GermanCacheCoherence.ctrlProp th st ∧ GermanCacheCoherence.DataProp th st)
 
 /--
-info: [veil_pack] derived AuditDining5.instStateAccess : StateAccess ... Packed1 (35 bits)
+info: [veil_pack] derived AuditDining5.instStateAccess : StateAccess ... PackedK (K=1) (35 bits)
 ---
-info: [veil_pack_model] derived AuditDining5 : Packed1Model (35 bits, kernel-checked)
+info: [veil_pack_model] derived AuditDining5 : PackedKModel (K=1) (35 bits, kernel-checked)
 -/
 #guard_msgs in
 #veil_pack_model AuditDining5
@@ -928,9 +928,9 @@ info: [veil_pack_model] derived AuditDining5 : Packed1Model (35 bits, kernel-che
   (inv := fun th st => DiningPhilosophers.ExclusiveAccess th st)
 
 /--
-info: [veil_pack] derived AuditAwsBuggy.instStateAccess : StateAccess ... Packed1 (61 bits)
+info: [veil_pack] derived AuditAwsBuggy.instStateAccess : StateAccess ... PackedK (K=1) (61 bits)
 ---
-info: [veil_pack_model] derived AuditAwsBuggy : Packed1Model (61 bits, kernel-checked)
+info: [veil_pack_model] derived AuditAwsBuggy : PackedKModel (K=1) (61 bits, kernel-checked)
 -/
 #guard_msgs in
 #veil_pack_model AuditAwsBuggy
@@ -1098,9 +1098,9 @@ info: [veil_pack_model] derived AuditDining30 : PackedKModel (K=5) (270 bits, ke
 #print axioms AuditDining30.nextFoldPacked
 
 /--
-info: [veil_pack] derived AuditBcastByz4.instStateAccess : StateAccess ... Packed1 (36 bits)
+info: [veil_pack] derived AuditBcastByz4.instStateAccess : StateAccess ... PackedK (K=1) (36 bits)
 ---
-info: [veil_pack_model] derived AuditBcastByz4 : Packed1Model (36 bits, kernel-checked)
+info: [veil_pack_model] derived AuditBcastByz4 : PackedKModel (K=1) (36 bits, kernel-checked)
 -/
 #guard_msgs in
 #veil_pack_model AuditBcastByz4
@@ -1131,9 +1131,9 @@ info: [veil_pack_model] derived AuditBcastByz4 : Packed1Model (36 bits, kernel-c
 #print axioms AuditBcastByz4.reconstructTrace
 
 /--
-info: [veil_pack] derived AuditPaxosFol3.instStateAccess : StateAccess ... Packed1 (55 bits)
+info: [veil_pack] derived AuditPaxosFol3.instStateAccess : StateAccess ... PackedK (K=1) (55 bits)
 ---
-info: [veil_pack_model] derived AuditPaxosFol3 : Packed1Model (55 bits, kernel-checked)
+info: [veil_pack_model] derived AuditPaxosFol3 : PackedKModel (K=1) (55 bits, kernel-checked)
 -/
 #guard_msgs in
 #veil_pack_model AuditPaxosFol3

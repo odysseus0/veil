@@ -12,7 +12,7 @@ import Examples.TLA.BcastByz
 Zero hand-written transitions, zero hand-written invariants!
 Every model below is derived automatically from the unmodified Veil module's
 `initializer.ext.extracted`, `NextAct.fold`, and invariants via `#veil_pack_model`
-and executed directly on `Packed1` (`UInt64`, ≤ 62b) or `PackedK` (universal `K ≥ 2`).
+and executed directly on universal `PackedK` (`K = 1..32`).
 -/
 
 namespace Benchmarks.AutoPackedBench
@@ -20,7 +20,7 @@ namespace Benchmarks.AutoPackedBench
 open Veil Veil.ModelChecker Veil.ModelChecker.Concrete Veil.ModelChecker.Packed
 open scoped Veil TwoPhaseCommit GermanCacheCoherence DiningPhilosophers AWSDnsRace BcastByz
 
--- 1. TwoPhaseCommit (`ArrayAsFinmap`/`ArrayAsFinset` → `Packed1`, ≤ 36b)
+-- 1. TwoPhaseCommit (`ArrayAsFinmap`/`ArrayAsFinset` → `PackedK` K=1, ≤ 36b)
 abbrev RMSt := TwoPhaseCommit.RMStateType_IndT
 abbrev TMSt := TwoPhaseCommit.TMStateType_IndT
 
@@ -69,7 +69,7 @@ abbrev TMSt := TwoPhaseCommit.TMStateType_IndT
                  (Fin 8) RMSt TMSt)
   (inv := fun th st => TwoPhaseCommit.TCConsistency th st)
 
--- 2. GermanCacheCoherence (`ArrayAsFinmap`/`ArrayAsFinset` + `pick` → `Packed1` 41b / `PackedK` K=2..4)
+-- 2. GermanCacheCoherence (`ArrayAsFinmap`/`ArrayAsFinset` + `pick` → `PackedK` K=1..4)
 abbrev GCache := GermanCacheCoherence.CacheState_IndT
 abbrev GMsg := GermanCacheCoherence.MsgCmd_IndT
 
@@ -179,7 +179,7 @@ abbrev GMsg := GermanCacheCoherence.MsgCmd_IndT
                  (Fin 32) RMSt TMSt)
   (inv := fun th st => TwoPhaseCommit.TCConsistency th st)
 
--- 3. DiningPhilosophers (ghost-calling module with `Fork` 2-field struct → `Packed1` / `PackedK`)
+-- 3. DiningPhilosophers (ghost-calling module with `Fork` 2-field struct → `PackedK` K=1..3)
 abbrev DPc := DiningPhilosophers.pcLabel_IndT
 
 #veil_pack_model Dining5
@@ -228,7 +228,7 @@ abbrev DPc := DiningPhilosophers.pcLabel_IndT
                  (Fin 20) DPc)
   (inv := fun th st => DiningPhilosophers.ExclusiveAccess th st)
 
--- 5. BcastByz (Byzantine broadcast with nested `procSet := OrdList (Fin 4)` codomain → `Packed1` 36b)
+-- 5. BcastByz (Byzantine broadcast with nested `procSet := OrdList (Fin 4)` codomain → `PackedK` K=1, 36b)
 abbrev BcastPc := BcastByz.PCState_IndT
 
 #veil_pack_model BcastByz4
@@ -246,7 +246,7 @@ abbrev BcastPc := BcastByz.PCState_IndT
                  (Fin 4) (OrdList (Fin 4)) BcastPc)
   (inv := fun th st => BcastByz.Corr_cup_faulty_eq_proc th st ∧ BcastByz.card_corr th st ∧ BcastByz.card_faulty th st)
 
--- 4. AWSDnsRace (`AWSBuggy`: violation at step 13 → `Packed1` 61b)
+-- 4. AWSDnsRace (`AWSBuggy`: violation at step 13 → `PackedK` K=1, 61b)
 abbrev AwsPc := AWSDnsRace.EnactorPC_IndT
 
 #veil_pack_model AwsBuggy
@@ -290,10 +290,10 @@ def runTpcBenches (envMax : Nat) : IO Unit := do
   let tpc3Ctx : Tpc3.Ctx := ⟨{}, (Veil.Enumeration.allValues (α := TwoPhaseCommit.Label (Fin 3) RMSt TMSt)).toArray⟩
   let tpc5Ctx : Tpc5.Ctx := ⟨{}, (Veil.Enumeration.allValues (α := TwoPhaseCommit.Label (Fin 5) RMSt TMSt)).toArray⟩
   let tpc8Ctx : Tpc8.Ctx := ⟨{}, (Veil.Enumeration.allValues (α := TwoPhaseCommit.Label (Fin 8) RMSt TMSt)).toArray⟩
-  let (r3, ms3) ← timePure fun () => runPacked1Seq tpc3Ctx envMax 12
-  let (r5, ms5) ← timePure fun () => runPacked1Seq tpc5Ctx envMax 16
-  let (r8s, ms8s) ← timePure fun () => runPacked1Seq tpc8Ctx envMax 22
-  let (r8p, ms8p) ← timeIO (runPacked1Par tpc8Ctx envMax 19)
+  let (r3, ms3) ← timePure fun () => runPackedKSeq tpc3Ctx envMax 12
+  let (r5, ms5) ← timePure fun () => runPackedKSeq tpc5Ctx envMax 16
+  let (r8s, ms8s) ← timePure fun () => runPackedKSeq tpc8Ctx envMax 22
+  let (r8p, ms8p) ← timeIO (runPackedKPar tpc8Ctx envMax 19)
   IO.println s!"tpc3     1t: states={r3.states} safe={r3.safe} {fmtF ms3} ms"
   IO.println s!"tpc5     1t: states={r5.states} safe={r5.safe} {fmtF ms5} ms"
   IO.println s!"tpc8     1t: states={r8s.states} safe={r8s.safe} {fmtF ms8s} ms ({fmtF (ms8s * 1e6 / r8s.states.toFloat)} ns/st)"
@@ -306,7 +306,7 @@ def runGermanBenches (envMax : Nat) : IO Unit := do
   let g55Ctx : German55.Ctx := ⟨{ initData := 0 }, (Veil.Enumeration.allValues (α := GermanCacheCoherence.Label GCache GMsg (Fin 5) (Fin 5))).toArray⟩
   let g65Ctx : German65.Ctx := ⟨{ initData := 0 }, (Veil.Enumeration.allValues (α := GermanCacheCoherence.Label GCache GMsg (Fin 6) (Fin 5))).toArray⟩
   let tpc31Ctx : Tpc31.Ctx := ⟨{}, (Veil.Enumeration.allValues (α := TwoPhaseCommit.Label (Fin 31) RMSt TMSt)).toArray⟩
-  let (rg22, msg22) ← timePure fun () => runPacked1Seq g22Ctx envMax 16
+  let (rg22, msg22) ← timePure fun () => runPackedKSeq g22Ctx envMax 16
   let (rg33s, msg33s) ← timePure fun () => runPackedKSeq g33Ctx (1000000 + envMax) 21
   let (rg33p, msg33p) ← timeIO (runPackedKPar g33Ctx (1000000 + envMax) 18)
   let (rg43s, msg43s) ← timePure fun () => runPackedKSeq g43Ctx (1000000 + envMax) 21
@@ -332,7 +332,7 @@ def runDiningBenches (envMax : Nat) : IO Unit := do
     { succ := fun p => p + 1, pred := fun p => p - 1, ph := fun k => ⟨(k - 1) % 12, Nat.mod_lt _ (by decide)⟩ }
   let d5Ctx : Dining5.Ctx := ⟨d5Th, (Veil.Enumeration.allValues (α := DiningPhilosophers.Label (Fin 5) DPc)).toArray⟩
   let d12Ctx : Dining12.Ctx := ⟨d12Th, (Veil.Enumeration.allValues (α := DiningPhilosophers.Label (Fin 12) DPc)).toArray⟩
-  let (rd5, msd5) ← timePure fun () => runPacked1Seq d5Ctx envMax 10
+  let (rd5, msd5) ← timePure fun () => runPackedKSeq d5Ctx envMax 10
   let (rd12, msd12) ← timePure fun () => runPackedKSeq d12Ctx envMax 15
   IO.println s!"dining5  1t: states={rd5.states} safe={rd5.safe} {fmtF msd5} ms"
   IO.println s!"dining12 1t: states={rd12.states} safe={rd12.safe} {fmtF msd12} ms"
@@ -341,7 +341,7 @@ def runAwsBenches (envMax : Nat) : IO Unit := do
   let th : AWSDnsRace.Theory (Fin 2) AwsPc := { max_plan := 3, plan_age_threshold := 2 }
   let awsCtx : AwsBuggy.Ctx := ⟨th,
     (Veil.Enumeration.allValues (α := AWSDnsRace.Label (Fin 2) AwsPc)).toArray⟩
-  let (raws, msaws) ← timePure fun () => runPacked1Seq awsCtx envMax 16
+  let (raws, msaws) ← timePure fun () => runPackedKSeq awsCtx envMax 16
   let (tr?, msTrace) ← timePure fun () => AwsBuggy.reconstructTrace awsCtx raws
   let traceInfo ← match tr? with
     | none => throw <| IO.userError "FAIL: AwsBuggy counterexample trace reconstruction returned none"
@@ -377,8 +377,8 @@ def runWideAndBftBenches (envMax : Nat) : IO Unit := do
   -- BcastByz (N=4, T=1, F=1): Auto-Packed vs Stock Generic Veil head-to-head
   let bTh : BcastByz.Theory (Fin 4) (OrdList (Fin 4)) BcastPc := { N := 4, T := 1, F := 1 }
   let bCtx : BcastByz4.Ctx := ⟨bTh, (Veil.Enumeration.allValues (α := BcastByz.Label (Fin 4) (OrdList (Fin 4)) BcastPc)).toArray⟩
-  let (rb1, msb1) ← timePure fun () => runPacked1Seq bCtx envMax 16
-  let (rb8, msb8) ← timeIO (runPacked1Par bCtx envMax 14)
+  let (rb1, msb1) ← timePure fun () => runPackedKSeq bCtx envMax 16
+  let (rb8, msb8) ← timeIO (runPackedKPar bCtx envMax 14)
   let sys :=
     letI : Veil.LogSwitch := ⟨false⟩
     BcastByz.enumerableTransitionSystem (Fin 4) (OrdList (Fin 4)) BcastPc bTh

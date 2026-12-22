@@ -11,7 +11,7 @@ Lifts Veil's per-field `FieldRepresentation` / `LawfulFieldRepresentation` abstr
 to a whole-state typeclass so that the same Veil action/invariant definition can be
 instantiated both on Veil's standard `structure State (χ)` (definitionally equal to
 `FieldRepresentation.get` / `setSingle`, preserving all existing WP/VC proofs) and on
-unboxed packed state representations (`Packed1 = UInt64`, `PackedK` for arbitrary `K ≥ 2`)
+unboxed packed state representations (`PackedK`, arbitrary `K ≥ 1`)
 with zero `MetaM` expression rewriting and a single parametric refinement theorem
 proved once for all models and actions.
 -/
@@ -46,7 +46,7 @@ class LawfulStateAccess {Label : Type} [DecidableEq Label]
 namespace StateAccess
 
 /-- CoqEAL-style observational equivalence relation between any two state representations
-    `σ₁` and `σ₂` (e.g., Veil's `State FieldConcreteType` and unboxed `Packed1`/`PackedK`). -/
+    `σ₁` and `σ₂` (e.g., Veil's `State FieldConcreteType` and unboxed `PackedK`). -/
 def Rel {Label : Type} (Dom : Label → List Type) (Cod : Label → Type) {σ₁ σ₂ : Type}
     [i₁ : StateAccess Dom Cod σ₁] [i₂ : StateAccess Dom Cod σ₂]
     (s₁ : σ₁) (s₂ : σ₂) : Prop :=

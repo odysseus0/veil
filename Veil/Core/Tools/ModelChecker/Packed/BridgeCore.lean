@@ -11,19 +11,12 @@ public import Veil.Core.Tools.ModelChecker.Packed.Engine
 public import Veil.Core.Tools.ModelChecker.Packed.Runner
 
 /-!
-# Automatic Zero-Rewrite Bridge from Unmodified Veil Modules to `Packed1` / `PackedK`
+# Automatic Zero-Rewrite Bridge from Unmodified Veil Modules to Universal `PackedK` (`K ≥ 1`)
 
 Pure Lean 4, zero `unsafe`, zero `sorry`, strictly 3 axioms.
-
 Because Veil's `DoElab` routes all state reads/writes through `Veil.StateAccess.getField` and
 `Veil.StateAccess.setField`, every unmodified Veil module's `#gen_executable` artifacts
-(`initializer.ext.extracted` and `NextAct.fold`) are ALREADY expressed purely in terms of
-`StateAccess`!
-
-This module provides both:
-1. `packModelCore` — programmatic API used by `#model_check` auto-dispatch (silent, zero
-   instance pollution, rolls back cleanly on unsupported models).
-2. `#veil_pack_model` — explicit command for benchmarks and standalone packed models.
+(`initializer.ext.extracted` and `NextAct.fold`) retarget cleanly onto `PackedK` (all `K = 1..32`).
 -/
 
 public meta section
@@ -54,21 +47,17 @@ private structure RetargetCtx where
   packedTy       : Expr
   packedSA       : Expr
   fieldNames     : Array Name
-  /-- Maps `State.casesOn` concrete field fvars to `(State.Label ctorName, retargeted scrutinee)`. -/
   concFields     : Std.HashMap FVarId (Name × Expr) := {}
 
 private def isStateTy (ctx : RetargetCtx) (e : Expr) : MetaM Bool := do
-  if e.getAppFn.constName? == some ctx.stateConstName then
-    isDefEq e ctx.stateTy
+  if e.getAppFn.constName? == some ctx.stateConstName then isDefEq e ctx.stateTy
   else
     let eW ← withTransparency .reducible <| whnf e
-    if eW.getAppFn.constName? == some ctx.stateConstName then
-      isDefEq eW ctx.stateTy
-    else
-      pure false
+    if eW.getAppFn.constName? == some ctx.stateConstName then isDefEq eW ctx.stateTy
+    else pure false
 
 private def mentionsStateConst (ctx : RetargetCtx) (e : Expr) : Bool :=
-  (e.find? fun sub => sub.isConstOf ctx.stateConstName).isSome
+  (e.find? (·.isConstOf ctx.stateConstName)).isSome
 
 private def exprHasAssertion (e : Expr) : Bool :=
   (e.find? fun sub =>
@@ -80,14 +69,11 @@ private def exprHasAssertion (e : Expr) : Bool :=
 
 private def shouldUnfoldConst (ctx : RetargetCtx) (name : Name) : MetaM Bool := do
   let str := name.toString
-  if str.endsWith ".fold" || str.endsWith ".extracted" then
-    return true
-  let modPrefix := ctx.stateConstName.getPrefix
-  if modPrefix.isPrefixOf name && name != ctx.stateConstName && name != ctx.casesOnName
-      && !ctx.labelConstName.isPrefixOf name then
+  if str.endsWith ".fold" || str.endsWith ".extracted" then return true
+  if ctx.stateConstName.getPrefix.isPrefixOf name && name != ctx.stateConstName &&
+      name != ctx.casesOnName && !ctx.labelConstName.isPrefixOf name then
     if let some info := (← getEnv).find? name then
-      if info.hasValue && mentionsStateConst ctx info.type then
-        return true
+      return info.hasValue && mentionsStateConst ctx info.type
   return false
 
 private def isSynthesizableClassHead (name : Name) : Bool :=
@@ -101,261 +87,174 @@ private partial def reduceExtractVal? (ctx : RetargetCtx) (s : Expr) : MetaM (Op
   let s := s.consumeMData.headBeta.consumeMData
   if s.isAppOf ``MultiExtractor.ConstrainedExtractResult.mk then
     let args := s.getAppArgs
-    if args.size >= 2 then
-      return some args[args.size - 2]!
+    if args.size >= 2 then return some args[args.size - 2]!
   if let .letE n ty v b nondep := s then
-    if b == .bvar 0 then
-      return ← reduceExtractVal? ctx v
+    if b == .bvar 0 then return ← reduceExtractVal? ctx v
     return some (.letE n ty v (.proj ``MultiExtractor.ConstrainedExtractResult 0 b) nondep)
-  let fn := s.getAppFn
-  if let .const cName lvls := fn then
+  if let .const cName lvls := s.getAppFn then
     let str := cName.toString
     if str.startsWith "MultiExtractor.ConstrainedExtractResult." ||
        str.startsWith "Veil.Extract.ConstrainedExtractResult." ||
        (← shouldUnfoldConst ctx cName) then
       if let some info := (← getEnv).find? cName then
         if let some val := info.value? then
-          let reduced := (val.instantiateLevelParams info.levelParams lvls).beta s.getAppArgs
-          return ← reduceExtractVal? ctx reduced
+          return ← reduceExtractVal? ctx ((val.instantiateLevelParams info.levelParams lvls).beta s.getAppArgs)
   return none
 
 private partial def retargetExpr (ctx : RetargetCtx) (e : Expr) : MetaM Expr := do
-  -- Preserve `@&` (`borrowed`) metadata on binder types (`l`, `rd`, `st`, `onS`, `onF`)
-  -- so shared `ctx.labels` and worker scratch buffers suffer zero atomic RC / copies!
+  -- Preserve `@&` (`borrowed`) metadata so shared `ctx.labels` and scratch buffers stay RC=1.
   if let .mdata md inner := e then
-    if md.getBool `borrowed false then
-      return .mdata md (← retargetExpr ctx inner)
-    else
-      return ← retargetExpr ctx inner
-  -- 1. Direct match on `stateTy` itself
-  if ← isStateTy ctx e then
-    return ctx.packedTy
-
+    let inner' ← retargetExpr ctx inner
+    return if md.getBool `borrowed false then .mdata md inner' else inner'
+  if ← isStateTy ctx e then return ctx.packedTy
   match e with
-  | .fvar _ | .bvar _ | .sort _ | .lit _ | .const _ _ | .mvar _ | .mdata _ _ =>
-    return e
+  | .fvar _ | .bvar _ | .sort _ | .lit _ | .const _ _ | .mvar _ | .mdata _ _ => return e
   | .proj typeName idx struct =>
     if typeName == ``MultiExtractor.ConstrainedExtractResult && idx == 0 then
-      if let some val ← reduceExtractVal? ctx struct then
-        return ← retargetExpr ctx val
+      if let some val ← reduceExtractVal? ctx struct then return ← retargetExpr ctx val
     return .proj typeName idx (← retargetExpr ctx struct)
   | .lam n ty body bi =>
-    let ty' ← retargetExpr ctx ty
-    withLocalDecl n bi ty' fun fvar => do
-      let body' ← retargetExpr ctx (body.instantiate1 fvar)
-      mkLambdaFVars #[fvar] body'
+    withLocalDecl n bi (← retargetExpr ctx ty) fun fvar => do
+      mkLambdaFVars #[fvar] (← retargetExpr ctx (body.instantiate1 fvar))
   | .forallE n ty body bi =>
-    let ty' ← retargetExpr ctx ty
-    withLocalDecl n bi ty' fun fvar => do
-      let body' ← retargetExpr ctx (body.instantiate1 fvar)
-      mkForallFVars #[fvar] body'
+    withLocalDecl n bi (← retargetExpr ctx ty) fun fvar => do
+      mkForallFVars #[fvar] (← retargetExpr ctx (body.instantiate1 fvar))
   | .letE n ty val body nondep =>
     let ty' ← retargetExpr ctx ty
     let val' ← retargetExpr ctx val
     withLetDecl n ty' val' (nondep := nondep) fun fvar => do
-      let body' ← retargetExpr ctx (body.instantiate1 fvar)
-      return .letE n ty' val' (body'.abstract #[fvar]) nondep
+      return .letE n ty' val' ((← retargetExpr ctx (body.instantiate1 fvar)).abstract #[fvar]) nondep
   | .app _ _ =>
     e.withApp fun fn args => do
-      -- Case A0: `MultiExtractor.ConstrainedExtractResult.val ... s rest...` → strip proof field!
+      -- Strip erased `ConstrainedExtractResult` proof fields.
       if fn.isConstOf ``MultiExtractor.ConstrainedExtractResult.val then
         if let some projInfo := (← getEnv).getProjectionFnInfo? ``MultiExtractor.ConstrainedExtractResult.val then
           if projInfo.numParams < args.size then
-            let s := args[projInfo.numParams]!
-            if let some val ← reduceExtractVal? ctx s then
-              let rest := args[projInfo.numParams + 1:].toArray
-              return ← retargetExpr ctx (val.beta rest)
+            if let some val ← reduceExtractVal? ctx args[projInfo.numParams]! then
+              return ← retargetExpr ctx (val.beta args[projInfo.numParams + 1:].toArray)
 
-      -- Case A/B: `Veil.StateAccess.{getField,setField} {Label} Dom Cod σ [inst] f ...`
+      -- Retarget `Veil.StateAccess.{getField,setField}` to `PackedK`.
       if (fn.isConstOf ``Veil.StateAccess.getField || fn.isConstOf ``Veil.StateAccess.setField) && args.size >= 5 then
         if ← isStateTy ctx args[3]! then
-          let mut newArgs := args
-          newArgs := newArgs.set! 3 ctx.packedTy
-          newArgs := newArgs.set! 4 ctx.packedSA
-          for i in [5:newArgs.size] do
-            newArgs := newArgs.set! i (← retargetExpr ctx newArgs[i]!)
+          let mut newArgs := (args.set! 3 ctx.packedTy).set! 4 ctx.packedSA
+          for i in [5:newArgs.size] do newArgs := newArgs.set! i (← retargetExpr ctx newArgs[i]!)
           return mkAppN fn newArgs
 
-      -- Case C: `IsSubStateOf.getFrom {σ σ'} [inst] s`
+      -- Simplify identity `IsSubStateOf` / `instIsSubStateOfRefl`.
       if fn.isConstOf ``IsSubStateOf.getFrom && args.size >= 4 then
         if (← isStateTy ctx args[0]!) && (← isStateTy ctx args[1]!) then
-          let s' ← retargetExpr ctx args[3]!
-          let rest ← args[4:].toArray.mapM (retargetExpr ctx)
-          return mkAppN s' rest
-
-      -- Case D: `IsSubStateOf.setIn {σ σ'} [inst] x y`
+          return mkAppN (← retargetExpr ctx args[3]!) (← args[4:].toArray.mapM (retargetExpr ctx))
       if fn.isConstOf ``IsSubStateOf.setIn && args.size >= 5 then
         if (← isStateTy ctx args[0]!) && (← isStateTy ctx args[1]!) then
-          let x' ← retargetExpr ctx args[3]!
-          let rest ← args[5:].toArray.mapM (retargetExpr ctx)
-          return mkAppN x' rest
-
-      -- Case E: `instIsSubStateOfRefl {σ}`
+          return mkAppN (← retargetExpr ctx args[3]!) (← args[5:].toArray.mapM (retargetExpr ctx))
       if fn.isConstOf ``instIsSubStateOfRefl && args.size >= 1 then
         if ← isStateTy ctx args[0]! then
           let mut newArgs := args.set! 0 ctx.packedTy
-          for i in [1:newArgs.size] do
-            newArgs := newArgs.set! i (← retargetExpr ctx newArgs[i]!)
+          for i in [1:newArgs.size] do newArgs := newArgs.set! i (← retargetExpr ctx newArgs[i]!)
           return mkAppN fn newArgs
 
-      -- Case F: `Veil.FieldRepresentation.get {Dom} {Cod} {Conc} [inst] cf` on a `State.casesOn` binder
+      -- `FieldRepresentation.get` on a `State.casesOn` binder → `StateAccess.getField`.
       if fn.isConstOf ``Veil.FieldRepresentation.get && args.size >= 5 then
-        let cf := args[4]!.consumeMData
-        let fvid? := match cf with
-          | .fvar id => some id
-          | _ => none
-        if let some fvid := fvid? then
+        if let .fvar fvid := args[4]!.consumeMData then
           if let some (ctorName, st') := ctx.concFields[fvid]? then
             let getApp := mkAppN (mkConst ``Veil.StateAccess.getField)
               #[ctx.labelTy, ctx.domExpr, ctx.codExpr, ctx.packedTy, ctx.packedSA, mkConst ctorName, st']
-            let rest ← args[5:].toArray.mapM (retargetExpr ctx)
-            return mkAppN getApp rest
+            return mkAppN getApp (← args[5:].toArray.mapM (retargetExpr ctx))
 
-      -- Case G: `State.casesOn ... motive scrutinee branch` (used in Veil invariants & ghosts)
+      -- `State.casesOn` (invariants & ghosts) → bind concrete field fvars to `State.Label` reads.
       if fn.isConstOf ctx.casesOnName && args.size >= 3 then
-        let scrutIdx := args.size - 2
-        let branchIdx := args.size - 1
-        let scrut' ← retargetExpr ctx args[scrutIdx]!
-        let branch := args[branchIdx]!
+        let scrut' ← retargetExpr ctx args[args.size - 2]!
         let rec peelFields (idx : Nat) (curBranch : Expr) (fmap : Std.HashMap FVarId (Name × Expr)) : MetaM Expr := do
           let curBranch := curBranch.consumeMData
-          if idx >= ctx.fieldNames.size then
-            retargetExpr { ctx with concFields := fmap } curBranch
-          else
-            match curBranch with
+          if idx >= ctx.fieldNames.size then retargetExpr { ctx with concFields := fmap } curBranch
+          else match curBranch with
             | .lam n ty body bi =>
-              withLocalDecl n bi ty fun fvar => do
-                let ctorName := ctx.labelConstName ++ ctx.fieldNames[idx]!
-                peelFields (idx + 1) (body.instantiate1 fvar) (fmap.insert fvar.fvarId! (ctorName, scrut'))
-            | _ =>
-              retargetExpr { ctx with concFields := fmap } curBranch
-        return ← peelFields 0 branch ctx.concFields
+              withLocalDecl n bi ty fun fvar =>
+                peelFields (idx + 1) (body.instantiate1 fvar)
+                  (fmap.insert fvar.fvarId! (ctx.labelConstName ++ ctx.fieldNames[idx]!, scrut'))
+            | _ => retargetExpr { ctx with concFields := fmap } curBranch
+        return ← peelFields 0 args[args.size - 1]! ctx.concFields
 
-      -- Case G2: `Theory.casesOn ... motive scrutinee branch` → replace with projections `scrut.i`
+      -- `Theory.casesOn` → structure projections `scrut.i`.
       if let some cName := fn.constName? then
         if cName.isStr && cName.getString! == "casesOn" && cName != ctx.casesOnName && args.size >= 3 then
           let structName := cName.getPrefix
           if let some sInfo := getStructureInfo? (← getEnv) structName then
-            let scrutIdx := args.size - 2
-            let branchIdx := args.size - 1
-            let mut scrut' ← retargetExpr ctx args[scrutIdx]!
-            if scrut'.isAppOfArity ``IsSubReaderOf.readFrom 4 then
-              scrut' := scrut'.appArg!
-            let curBranch := args[branchIdx]!
-            let mut projArgs : Array Expr := #[]
-            for i in [:sInfo.fieldNames.size] do
-              projArgs := projArgs.push (Expr.proj structName i scrut')
-            let reduced := curBranch.beta projArgs
-            return ← retargetExpr ctx reduced
+            let mut scrut' ← retargetExpr ctx args[args.size - 2]!
+            if scrut'.isAppOfArity ``IsSubReaderOf.readFrom 4 then scrut' := scrut'.appArg!
+            let projArgs := (Array.range sInfo.fieldNames.size).map fun i => Expr.proj structName i scrut'
+            return ← retargetExpr ctx (args[args.size - 1]!.beta projArgs)
 
-      -- Case G3: `State.mk ... (x.f0) (x.f1) ...` or `State.mk ... f0_conc f1_conc ...`
-      -- (eta-expanded state from `elabExactState` when an action or ghost calls another ghost)
-      -- → collapse back to `x` (or `scrut'`)!
+      -- Collapse eta-expanded `State.mk (x.f0) ...` or `State.mk f0_conc ...` back to `x`.
       if fn.isConstOf ctx.ctorName && args.size >= ctx.fieldNames.size && ctx.fieldNames.size > 0 then
         let firstIdx := args.size - ctx.fieldNames.size
         let mut base? : Option (Expr × Bool) := none
         let mut allMatch := true
         for i in [:ctx.fieldNames.size] do
           let mut fi := args[firstIdx + i]!.consumeMData
-          if fi.isAppOfArity ``id 2 then
-            fi := fi.appArg!.consumeMData
-          let expectedCtor := ctx.labelConstName ++ ctx.fieldNames[i]!
-          let matchBase? : Option (Expr × Bool) :=
-            match fi with
+          if fi.isAppOfArity ``id 2 then fi := fi.appArg!.consumeMData
+          let matchBase? : Option (Expr × Bool) := match fi with
             | .proj _ idx b => if idx == i then some (b, true) else none
             | .fvar fvid =>
-              match ctx.concFields[fvid]? with
-              | some (ctorName, scrut') =>
-                if ctorName == expectedCtor then some (scrut', false) else none
-              | none => none
+              ctx.concFields[fvid]?.bind fun (ctorName, scrut') =>
+                if ctorName == ctx.labelConstName ++ ctx.fieldNames[i]! then some (scrut', false) else none
             | _ =>
               if fi.getAppFn.isConstOf (ctx.stateConstName ++ ctx.fieldNames[i]!) && fi.getAppNumArgs >= 1 then
                 some (fi.appArg!, true)
               else none
-          match matchBase? with
-          | some (b, needsRetarget) =>
-            match base? with
-            | none => base? := some (b, needsRetarget)
-            | some (b0, nr0) => if b0 != b || nr0 != needsRetarget then allMatch := false
-          | none => allMatch := false
+          match matchBase?, base? with
+          | some p, none => base? := some p
+          | some p, some p0 => if p != p0 then allMatch := false
+          | none, _ => allMatch := false
         if allMatch then
           if let some (b, needsRetarget) := base? then
-            if needsRetarget then
-              return ← retargetExpr ctx b
-            else
-              return b
+            if needsRetarget then return ← retargetExpr ctx b else return b
 
-      -- Case H: Unfold Veil `.fold` / `.extracted` / module invariant & ghost constants that take `stateTy`
+      -- Unfold module `.fold` / `.extracted` / invariant & ghost helpers taking `stateTy`.
       if let .const cName lvls := fn then
         if ← shouldUnfoldConst ctx cName then
           if let some info := (← getEnv).find? cName then
             if let some val := info.value? then
-              let unfolded := val.instantiateLevelParams info.levelParams lvls
-              let reduced := unfolded.beta args
-              return ← retargetExpr ctx reduced
+              return ← retargetExpr ctx ((val.instantiateLevelParams info.levelParams lvls).beta args)
 
-      -- Case I: Generic application — retarget function & args, re-synthesizing typeclass args
-      -- whose expected type changed because of `stateTy ↦ packedTy`.
-      let fn' ← retargetExpr ctx fn
-      let mut curFn := fn'
+      -- Generic application: retarget & re-synthesize affected typeclass instances.
+      let mut curFn ← retargetExpr ctx fn
       for arg in args do
-        let fnTy ← whnf (← inferType curFn)
-        let arg' ←
-          match fnTy with
+        let arg' ← match ← whnf (← inferType curFn) with
           | .forallE _ expectedTy _ bi =>
-            if bi.isInstImplicit then
-              let origArgTy ← inferType arg
-              if mentionsStateConst ctx origArgTy || (expectedTy.find? fun sub => sub == ctx.packedTy).isSome then
-                let head? := expectedTy.getForallBody.getAppFn.constName?
-                if head?.any isSynthesizableClassHead then
-                  match ← trySynthInstance expectedTy with
-                  | .some inst => pure inst
-                  | _ => retargetExpr ctx arg
-                else
-                  retargetExpr ctx arg
-              else
-                retargetExpr ctx arg
-            else
-              retargetExpr ctx arg
-          | _ =>
-            retargetExpr ctx arg
+            if bi.isInstImplicit && (expectedTy.getForallBody.getAppFn.constName?.any isSynthesizableClassHead) &&
+               (mentionsStateConst ctx (← inferType arg) || (expectedTy.find? (· == ctx.packedTy)).isSome) then
+              match ← trySynthInstance expectedTy with
+              | .some inst => pure inst
+              | _ => retargetExpr ctx arg
+            else retargetExpr ctx arg
+          | _ => retargetExpr ctx arg
         curFn := .app curFn arg'
       return curFn
 
-/-- Run `elabCommand` and throw immediately if any error was logged (so callers like `#model_check`
-    can catch and roll back cleanly). -/
 private def elabCommandChecked (cmd : Command) : CommandElabM Unit := do
-  let msgCountBefore := (← get).messages.toList.length
+  let nBefore := (← get).messages.toList.length
   elabCommand cmd
-  let newMsgs := (← get).messages.toList.drop msgCountBefore
-  let errs ← newMsgs.filterMapM fun m =>
+  let errs ← ((← get).messages.toList.drop nBefore).filterMapM fun m =>
     if m.severity == .error then some <$> m.data.toString else pure none
   if !errs.isEmpty then
     throwError "packed model command elaboration failed:\n{"\n".intercalate errs}"
 
-/-- Compile an already-elaborated `Theory → StateTy → Prop` predicate expression into a
-    kernel-checked `@& Theory → @& PackedTy → Bool` lambda expression. -/
-private def compilePackedPredExpr (ctx : RetargetCtx) (theoryTy : Expr) (predExpr : Expr) :
+private def compilePackedPredExpr (ctx : RetargetCtx) (theoryTy predExpr : Expr) :
     TermElabM (Expr × Expr) := do
   let predRetargeted ← retargetExpr ctx predExpr
   let borrowedMd := MData.empty.setBool `borrowed true
   let checkVal ←
     withLocalDeclD `th (.mdata borrowedMd theoryTy) fun thFVar =>
     withLocalDeclD `st (.mdata borrowedMd ctx.packedTy) fun stFVar => do
-      let prop0 := predRetargeted.beta #[thFVar, stFVar]
-      let prop1 ← Core.betaReduce prop0
-      let prop ← zetaReduce prop1
-      let decTy := mkApp (mkConst ``Decidable) prop
-      let decInst ← Meta.synthInstance decTy
-      let decideApp := mkApp2 (mkConst ``decide) prop decInst
-      mkLambdaFVars #[thFVar, stFVar] decideApp
-  let checkTy ← inferType checkVal
-  return (checkVal, checkTy)
+      let prop ← zetaReduce (← Core.betaReduce (predRetargeted.beta #[thFVar, stFVar]))
+      let decInst ← Meta.synthInstance (mkApp (mkConst ``Decidable) prop)
+      mkLambdaFVars #[thFVar, stFVar] (mkApp2 (mkConst ``decide) prop decInst)
+  return (checkVal, ← inferType checkVal)
 
-/-- Programmatic core that builds a complete kernel-checked `Packed1Model` (`K = 1`) or
-    `PackedKModel` (arbitrary `K ≥ 2`), plus `decodePacked`, `encodePacked`, `Ctx`,
-    `findStepLabel`, `reconstructTrace`, and optional `checkTermPacked` directly from an
-    unmodified Veil module's `#gen_executable` definitions using solver-guided co-access layout. -/
+/-- Programmatic core building a complete kernel-checked `PackedKModel` (all `K = 1..32`),
+    `decodePacked`, `encodePacked`, `Ctx`, `findStepLabel`, `reconstructTrace`, and optional
+    `checkTermPacked` directly from an unmodified Veil module's `#gen_executable` definitions. -/
 def packModelCore
     (baseName : Name)
     (labelStx domStx codStx stateStx initStx nextFoldStx invStx : Term)
@@ -365,165 +264,99 @@ def packModelCore
   let currNs ← getCurrNamespace
   let saRelName := baseName ++ `instStateAccess
 
-  -- Step 0: Elaborate concrete inputs & extract `(action / invariant × field)` co-access weights,
-  -- then solve the uniform `cvc5` `QF_LIA` bit layout BEFORE deriving `StateAccess`.
-  let (solvedLayout, labelTy, domExpr, codExpr, stateTy, stateConstName, labelConstName,
-       theoryTy, initExpr, nextFoldExpr, invExpr, termExpr?) ← liftTermElabM <|
+  -- Step 0: Elaborate state/label types and solve the optimal `cvc5` `QF_LIA` bit layout early
+  -- (bails out immediately for unbounded/unsupported states without elaborating actions).
+  let (layout, labelTy, domExpr, codExpr, stateTy, stateConstName, labelConstName) ← liftTermElabM do
+    let labelTy ← instantiateMVars (← Term.elabType labelStx)
+    let domExpr ← instantiateMVars (← Term.elabTerm domStx none)
+    let codExpr ← instantiateMVars (← Term.elabTerm codStx none)
+    let stateTy ← instantiateMVars (← Term.elabType stateStx)
+    Term.synthesizeSyntheticMVarsNoPostponing
+    let some stateConstName := stateTy.getAppFn.constName? | throwError "expected Veil State structure type"
+    let some labelConstName := labelTy.getAppFn.constName? | throwError "expected Veil State.Label inductive type"
+    let some layout ← computeStateBitLayout stateTy
+      | throwError "state type is unbounded or infeasible for packed layout; use generic engine"
+    pure (layout, labelTy, domExpr, codExpr, stateTy, stateConstName, labelConstName)
+
+  -- Step 1: Derive `StateAccess Dom Cod PackedK` and auto-derive all codomain `BitCodec`s.
+  let fieldArities ← derivePackedStateAccess saRelName layout labelConstName domExpr codExpr
+    domStx codStx (asInstance := !quiet) (isLocalBitCodec := quiet) (quiet := quiet)
+  let saFullName ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo (mkIdent saRelName)
+
+  -- Step 2: Elaborate & retarget `init`, `nextFold`, `inv`, and optional `term` onto `PackedK`.
+  let (theoryTy, actLabelTy,
+       initPackedVal, initPackedTy, nextFoldPackedVal, nextFoldPackedTy,
+       checkInvVal, checkInvTy, checkTermPair?) ← liftTermElabM <|
     withOptions (fun opts =>
       if Meta.synthInstance.maxSize.get opts < 4096 then Meta.synthInstance.maxSize.set opts 4096 else opts) do
-    let labelTy ← Term.elabType labelStx
-    let domExpr ← Term.elabTerm domStx none
-    let codExpr ← Term.elabTerm codStx none
-    let stateTy ← Term.elabType stateStx
-    Term.synthesizeSyntheticMVarsNoPostponing
-    let labelTy ← instantiateMVars labelTy
-    let domExpr ← instantiateMVars domExpr
-    let codExpr ← instantiateMVars codExpr
-    let stateTy ← instantiateMVars stateTy
-    let some stateConstName := stateTy.getAppFn.constName?
-      | throwError "expected Veil State structure type"
-    let some labelConstName := labelTy.getAppFn.constName?
-      | throwError "expected Veil State.Label inductive type"
+    let some structInfo := getStructureInfo? (← getEnv) stateConstName
+      | throwError "{stateConstName} is not a structure"
+    let ctx : RetargetCtx := {
+      stateTy, stateConstName, labelConstName, labelTy, domExpr, codExpr,
+      ctorName := (getStructureCtor (← getEnv) stateConstName).name,
+      casesOnName := stateConstName ++ `casesOn,
+      packedTy := mkConst ``PackedK,
+      packedSA := mkConst saFullName,
+      fieldNames := structInfo.fieldNames
+    }
     let logSwitchFalse := mkApp (mkConst ``Veil.LogSwitch.mk) (mkConst ``Bool.false)
     withLetDecl `_veilLogSwitch (mkConst ``Veil.LogSwitch) logSwitchFalse (nondep := false) fun lsFVar => do
-      let initExpr ← Term.elabTerm initStx none
+      let initExpr ← instantiateMVars (← Term.elabTerm initStx none)
       Term.synthesizeSyntheticMVarsNoPostponing
-      let initExpr ← instantiateMVars initExpr
       let initExpr := (← mkLetFVars #[lsFVar] initExpr).headBeta
-      let initTy ← whnf (← inferType initExpr)
-      let .forallE _ theoryTy _ _ := initTy
-        | throwError "expected `init` to take Theory → State → ..., got {initTy}"
+      let .forallE _ theoryTy _ _ ← whnf (← inferType initExpr)
+        | throwError "expected `init` to take Theory → State → ..."
 
-      let nextFoldExpr ← Term.elabTerm nextFoldStx none
+      let nextFoldExpr ← instantiateMVars (← Term.elabTerm nextFoldStx none)
       Term.synthesizeSyntheticMVarsNoPostponing
-      let nextFoldExpr ← instantiateMVars nextFoldExpr
       let nextFoldExpr ← zetaReduce (← mkLetFVars #[lsFVar] nextFoldExpr)
-      let makeTypeLambdasImplicit : Expr → Expr :=
-        let rec go : Expr → Expr
-          | .lam n ty body .default =>
-            if ty.isSort then .lam n ty (go body) .implicit else .lam n ty body .default
-          | e => e
-        go
+      let rec makeTypeLambdasImplicit : Expr → Expr
+        | .lam n ty body .default =>
+          if ty.isSort then .lam n ty (makeTypeLambdasImplicit body) .implicit
+          else .lam n ty body .default
+        | e => e
       let nextFoldExpr := makeTypeLambdasImplicit (← abstractMVars nextFoldExpr).expr
 
       let predExpectedTy ← mkArrow theoryTy (← mkArrow stateTy (mkSort .zero))
-      let invExpr ← Term.elabTerm invStx (some predExpectedTy)
+      let invExpr ← instantiateMVars (← Term.elabTerm invStx (some predExpectedTy))
       Term.synthesizeSyntheticMVarsNoPostponing
-      let invExpr ← instantiateMVars invExpr
+      let termExpr? ← termStx?.mapM fun tStx => do
+        let e ← instantiateMVars (← Term.elabTerm tStx (some predExpectedTy))
+        Term.synthesizeSyntheticMVarsNoPostponing
+        pure e
 
-      let termExpr? ← match termStx? with
-        | some tStx =>
-          let e ← Term.elabTerm tStx (some predExpectedTy)
-          Term.synthesizeSyntheticMVarsNoPostponing
-          some <$> instantiateMVars e
-        | none => pure none
+      let initPackedVal ← zetaReduce (← retargetExpr ctx (← zetaReduce initExpr))
+      let initPackedTy ← inferType initPackedVal
+      let nextFoldPackedVal ← zetaReduce (← retargetExpr ctx nextFoldExpr)
+      let nextFoldPackedTy ← inferType nextFoldPackedVal
 
-      let coAccess ← extractCoAccessWeights stateTy labelConstName (some nextFoldExpr) (some invExpr) termExpr?
-      let some layout ← computeStateBitLayout stateTy coAccess
-        | throwError "state type is unbounded or infeasible for packed layout; use generic engine"
+      if rejectAssertions && (exprHasAssertion initPackedVal || exprHasAssertion nextFoldPackedVal) then
+        throwError "model contains assertions; falling back to generic engine"
 
-      pure (layout, labelTy, domExpr, codExpr, stateTy, stateConstName, labelConstName,
-            theoryTy, initExpr, nextFoldExpr, invExpr, termExpr?)
+      let actLabelTy ← forallTelescopeReducing nextFoldPackedTy fun xs _ => do
+        for i in [1:xs.size] do
+          if ← isDefEq (← inferType xs[i]!) theoryTy then
+            return ← inferType xs[i - 1]!
+        throwError "could not locate action Label parameter in nextFold type: {nextFoldPackedTy}"
 
-  -- Step 1: Derive `StateAccess Dom Cod PackedTy` using the co-access-optimized layout
-  let (layout, fieldArities) ←
-    derivePackedStateAccess saRelName labelStx domStx codStx stateStx
-      (asInstance := !quiet) (isLocalBitCodec := quiet) (quiet := quiet)
-      (layout? := some solvedLayout)
-  let saFullName ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo (mkIdent saRelName)
-  let isSingle := layout.numWords == 1
+      let (checkInvVal, checkInvTy) ← compilePackedPredExpr ctx theoryTy invExpr
+      let checkTermPair? ← termExpr?.mapM (compilePackedPredExpr ctx theoryTy)
+      pure (theoryTy, actLabelTy, initPackedVal, initPackedTy, nextFoldPackedVal, nextFoldPackedTy,
+            checkInvVal, checkInvTy, checkTermPair?)
 
-  -- Step 2: Retarget elaborated expressions to `PackedTy` (`UInt64` for `K = 1`, `PackedK` for `K ≥ 2`)
-  let (numWords, totalBits, actLabelTy,
-       initPackedVal, initPackedTy, nextFoldPackedVal, nextFoldPackedTy,
-       checkInvVal, checkInvTy, checkTermPair?) ← liftTermElabM do
-    let packedTy :=
-      if isSingle then mkConst ``UInt64
-      else mkConst ``PackedK
-    let packedSA := mkConst saFullName
-    let some structInfo := getStructureInfo? (← getEnv) stateConstName
-      | throwError "{stateConstName} is not a structure"
-    let fieldNames := structInfo.fieldNames
-
-    let ctx : RetargetCtx := {
-      stateTy
-      stateConstName
-      ctorName := (getStructureCtor (← getEnv) stateConstName).name
-      casesOnName := stateConstName ++ `casesOn
-      labelConstName
-      labelTy
-      domExpr
-      codExpr
-      packedTy
-      packedSA
-      fieldNames
-    }
-
-    let initPackedVal ← zetaReduce (← retargetExpr ctx (← zetaReduce initExpr))
-    let initPackedTy ← inferType initPackedVal
-
-    let nextFoldPackedVal ← zetaReduce (← retargetExpr ctx nextFoldExpr)
-    let nextFoldPackedTy ← inferType nextFoldPackedVal
-
-    if rejectAssertions && (exprHasAssertion initPackedVal || exprHasAssertion nextFoldPackedVal) then
-      throwError "model contains assertions; falling back to generic engine"
-
-    -- Extract `ActLabel` from `nextFoldPackedTy`: explicit binder immediately before `(rd : theoryTy)`.
-    let actLabelTy ← forallTelescopeReducing nextFoldPackedTy fun xs _ => do
-      for i in [1:xs.size] do
-        let ti ← inferType xs[i]!
-        if ← isDefEq ti theoryTy then
-          return ← inferType xs[i - 1]!
-      throwError "could not locate action Label parameter in nextFold type: {nextFoldPackedTy}"
-
-    -- Retarget `inv` → `checkInv : Theory → PackedTy → Bool`
-    let (checkInvVal, checkInvTy) ← compilePackedPredExpr ctx theoryTy invExpr
-
-    -- Retarget optional `term` → `checkTerm : Theory → PackedTy → Bool`
-    let checkTermPair? ← match termExpr? with
-      | some tExpr => some <$> compilePackedPredExpr ctx theoryTy tExpr
-      | none => pure none
-
-    pure (layout.numWords, layout.totalBits, actLabelTy,
-          initPackedVal, initPackedTy, nextFoldPackedVal, nextFoldPackedTy,
-          checkInvVal, checkInvTy, checkTermPair?)
-
-  -- Step 3: Kernel-typecheck & add the retargeted definitions (matching module visibility!)
+  -- Step 3: Kernel-typecheck & add retargeted definitions (matching module visibility).
   let isPrivate := (← getEnv).header.isModule && !(← getScope).isPublic
   let mkDeclName (rel : Name) : CommandElabM Name := do
     let env ← getEnv
     return if isPrivate then mkPrivateName env (currNs ++ rel) else currNs ++ rel
-
-  let initRelName := baseName ++ `initPacked
-  let nextFoldRelName := baseName ++ `nextFoldPacked
-  let checkInvRelName := baseName ++ `checkInvPacked
-  let checkTermRelName? := checkTermPair?.map fun _ => baseName ++ `checkTermPacked
-
-  let initDefName ← mkDeclName initRelName
-  let nextFoldDefName ← mkDeclName nextFoldRelName
-  let checkInvDefName ← mkDeclName checkInvRelName
-  let checkTermDefName? ← checkTermRelName?.mapM mkDeclName
-
-  let addDef (name : Name) (ty val : Expr) (inlineAttr : Bool) : CommandElabM Unit := do
+  let addDef (rel : Name) (ty val : Expr) (inlineAttr : Bool) : CommandElabM Unit := do
+    let name ← mkDeclName rel
     let isPublic := (← getScope).isPublic
     liftTermElabM do
       let val ← instantiateMVars val
       let ty ← instantiateMVars ty
-      if val.hasFVar then
-        let fvs := (collectFVars {} val).fvarIds
-        let names ← fvs.mapM fun id => do
-          match (← getLCtx).find? id with
-          | some d => pure s!"{d.userName}:{← ppExpr d.type}"
-          | none => pure s!"<dangling:{id.name}>"
-        throwError "free vars in {name}: {names}"
-      let decl := Declaration.defnDecl {
-        name := name
-        levelParams := []
-        «type» := ty
-        value := val
-        hints := .abbrev
-        «safety» := .safe
-      }
+      if val.hasFVar then throwError "free vars in {name}"
+      let decl := Declaration.defnDecl { name, levelParams := [], «type» := ty, value := val, hints := .abbrev, «safety» := .safe }
       addDecl decl (forceExpose := isPublic)
       compileDecl decl
       if inlineAttr then
@@ -531,145 +364,93 @@ def packModelCore
         | .ok env => setEnv env
         | .error msg => throwError "{msg}"
 
-  addDef initDefName initPackedTy initPackedVal false
-  addDef nextFoldDefName nextFoldPackedTy nextFoldPackedVal true
-  addDef checkInvDefName checkInvTy checkInvVal true
-  if let (some tName, some (tVal, tTy)) := (checkTermDefName?, checkTermPair?) then
-    addDef tName tTy tVal true
+  let initRelName := baseName ++ `initPacked
+  let nextFoldRelName := baseName ++ `nextFoldPacked
+  let checkInvRelName := baseName ++ `checkInvPacked
+  let checkTermRelName? := checkTermPair?.map fun _ => baseName ++ `checkTermPacked
+  addDef initRelName initPackedTy initPackedVal false
+  addDef nextFoldRelName nextFoldPackedTy nextFoldPackedVal true
+  addDef checkInvRelName checkInvTy checkInvVal true
+  if let (some tRel, some (tVal, tTy)) := (checkTermRelName?, checkTermPair?) then
+    addDef tRel tTy tVal true
 
-  -- Step 4: Emit `decodePacked`, `encodePacked`, `Ctx`, `findStepLabel`, `Packed{1,K}Model`, `reconstructTrace`
-  let kLit := Syntax.mkNumLit (toString numWords)
-  let packedTyStx ←
-    if isSingle then `(term| UInt64)
-    else `(term| Veil.ModelChecker.Packed.PackedK)
-  let zeroPackedStx ←
-    if isSingle then `(term| (0 : UInt64))
-    else `(term| Veil.ModelChecker.Packed.PackedK.zero $kLit)
+  -- Step 4: Emit `decodePacked`, `encodePacked`, `Ctx`, `findStepLabel`, `PackedKModel`, `reconstructTrace`.
+  let kLit := Syntax.mkNumLit (toString layout.numWords)
+  let packedTyStx ← `(term| Veil.ModelChecker.Packed.PackedK)
+  let zeroPackedStx ← `(term| Veil.ModelChecker.Packed.PackedK.zero $kLit)
   let theoryTyStx ← liftTermElabM <| delabClean theoryTy
   let actLabelTyStx ← liftTermElabM <| delabClean actLabelTy
-
-  let decodeRelName := baseName ++ `decodePacked
-  let encodeRelName := baseName ++ `encodePacked
   let saId := mkIdent saRelName
 
   let rec mkAllNonePat : Nat → CommandElabM Term
     | 0 => `(PUnit.unit)
-    | n + 1 => do
-      let rest ← mkAllNonePat n
-      `((Option.none, $rest))
+    | n + 1 => do `((Option.none, $(← mkAllNonePat n)))
 
-  -- `decodePacked : PackedTy → StateTy` via `StateAccess.getField` / `StateAccess.setField`
-  let wId := mkIdent `w
-  let sId := mkIdent `s
+  let wId := mkIdent `w; let sId := mkIdent `s
   let mut decBody ← `((default : $stateStx))
-  for (fl, ar) in fieldArities do
-    let ctorId := mkIdent (labelConstName ++ fl.name)
-    let patStx ← mkAllNonePat ar
-    decBody ← `(Veil.StateAccess.setField (Dom := $domStx) (Cod := $codStx)
-      $ctorId $patStx
-      (@Veil.StateAccess.getField _ $domStx $codStx $packedTyStx $saId $ctorId $wId)
-      $decBody)
-  let decCmd ← `(command|
-    def $(mkIdent decodeRelName):ident ($wId : $packedTyStx) : $stateStx := $decBody)
-  elabCommandChecked decCmd
-  let decodeFullName ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo (mkIdent decodeRelName)
-
-  -- `encodePacked : StateTy → PackedTy` via `StateAccess.getField` / `StateAccess.setField`
   let mut encBody := zeroPackedStx
   for (fl, ar) in fieldArities do
     let ctorId := mkIdent (labelConstName ++ fl.name)
     let patStx ← mkAllNonePat ar
+    decBody ← `(Veil.StateAccess.setField (Dom := $domStx) (Cod := $codStx)
+      $ctorId $patStx (@Veil.StateAccess.getField _ $domStx $codStx $packedTyStx $saId $ctorId $wId) $decBody)
     encBody ← `(@Veil.StateAccess.setField _ $domStx $codStx $packedTyStx $saId
-      $ctorId $patStx
-      (Veil.StateAccess.getField (Dom := $domStx) (Cod := $codStx) $ctorId $sId)
-      $encBody)
-  let encCmd ← `(command|
-    def $(mkIdent encodeRelName):ident ($sId : $stateStx) : $packedTyStx := $encBody)
-  elabCommandChecked encCmd
+      $ctorId $patStx (Veil.StateAccess.getField (Dom := $domStx) (Cod := $codStx) $ctorId $sId) $encBody)
+
+  let decodeRelName := baseName ++ `decodePacked
+  let encodeRelName := baseName ++ `encodePacked
+  elabCommandChecked (← `(command| def $(mkIdent decodeRelName):ident ($wId : $packedTyStx) : $stateStx := $decBody))
+  elabCommandChecked (← `(command| def $(mkIdent encodeRelName):ident ($sId : $stateStx) : $packedTyStx := $encBody))
+  let decodeFullName ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo (mkIdent decodeRelName)
   let encodeFullName ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo (mkIdent encodeRelName)
 
-  let ctxRelName := baseName ++ `Ctx
-  let ctxId := mkIdent ctxRelName
+  let ctxId := mkIdent (baseName ++ `Ctx)
   let initId := mkIdent initRelName
   let nextFoldId := mkIdent nextFoldRelName
   let checkInvId := mkIdent checkInvRelName
-
-  let thField ← `(Lean.Parser.Command.structSimpleBinder| $(mkIdent `th):ident : $theoryTyStx)
-  let lblField ← `(Lean.Parser.Command.structSimpleBinder| $(mkIdent `labels):ident : Array $actLabelTyStx)
-  let ctxCmd ← `(command|
+  elabCommandChecked (← `(command|
     structure $ctxId:ident where
       $(mkIdent `mk):ident ::
-      $thField
-      $lblField)
-  elabCommandChecked ctxCmd
+      $(mkIdent `th):ident : $theoryTyStx
+      $(mkIdent `labels):ident : Array $actLabelTyStx))
   let ctxFullName ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo ctxId
 
   let findLabelRelName := baseName ++ `findStepLabel
-  let findLabelCmd ← `(command|
+  elabCommandChecked (← `(command|
     def $(mkIdent findLabelRelName):ident (ctx : $ctxId) (w w' : $packedTyStx) : Option $actLabelTyStx :=
       ctx.labels.find? fun l =>
-        let res := $nextFoldId l ctx.th w (Veil.Extract.FoldAcc.mk 0 false ())
-          (fun _ found _ dst => found || dst == w') (fun u _ => u)
-        res.accS)
-  elabCommandChecked findLabelCmd
+        ($nextFoldId l ctx.th w (Veil.Extract.FoldAcc.mk 0 false ())
+          (fun _ found _ dst => found || dst == w') (fun u _ => u)).accS))
   let findLabelFullName ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo (mkIdent findLabelRelName)
 
-  let instRelName := baseName ++ `instPackedModel
-  let instId := mkIdent instRelName
   let checkTermFn ← match checkTermRelName? with
     | some tRel => `(fun (ctx : $ctxId) (st : $packedTyStx) => $(mkIdent tRel) ctx.th st)
     | none => `(fun (_ : $ctxId) (_ : $packedTyStx) => true)
-  let instCmd ← if isSingle then
-    `(command|
-      @[inline] instance $instId:ident : Veil.ModelChecker.Packed.Packed1Model $ctxId where
-        initStates ctx :=
-          ((Veil.Extract.extractValidStates $initId ctx.th (0 : UInt64)).filterMap id).toArray
-        checkInv ctx w := $checkInvId ctx.th w
-        checkTerm := $checkTermFn
-        expand emit ctx w acc :=
-          let res := Array.foldl (fun facc l =>
-            $nextFoldId l ctx.th w facc (fun _ a _ w' => emit a w') (fun u _ => u))
-            (Veil.Extract.FoldAcc.mk 0 acc ()) ctx.labels
-          res.accS)
-  else
-    `(command|
-      @[inline] instance $instId:ident : Veil.ModelChecker.Packed.PackedKModel $ctxId where
-        numWords := $kLit
-        initStates ctx :=
-          ((Veil.Extract.extractValidStates $initId ctx.th (Veil.ModelChecker.Packed.PackedK.zero $kLit)).filterMap id).toArray
-        checkInv ctx p := $checkInvId ctx.th p
-        checkTerm := $checkTermFn
-        expand emit ctx p acc :=
-          let res := Array.foldl (fun facc l =>
-            $nextFoldId l ctx.th p facc (fun _ a _ p' => emit a p') (fun u _ => u))
-            (Veil.Extract.FoldAcc.mk 0 acc ()) ctx.labels
-          res.accS)
-  elabCommandChecked instCmd
+  elabCommandChecked (← `(command|
+    @[inline] instance $(mkIdent (baseName ++ `instPackedModel)):ident :
+        Veil.ModelChecker.Packed.PackedKModel $ctxId where
+      numWords := $kLit
+      initStates ctx :=
+        ((Veil.Extract.extractValidStates $initId ctx.th $zeroPackedStx).filterMap id).toArray
+      checkInv ctx p := $checkInvId ctx.th p
+      checkTerm := $checkTermFn
+      expand emit ctx p acc :=
+        (Array.foldl (fun facc l =>
+          $nextFoldId l ctx.th p facc (fun _ a _ p' => emit a p') (fun u _ => u))
+          (Veil.Extract.FoldAcc.mk 0 acc ()) ctx.labels).accS))
 
-  let reconstructRelName := baseName ++ `reconstructTrace
-  let decodeId := mkIdent decodeRelName
-  let findLabelId := mkIdent findLabelRelName
-  let recFn :=
-    if isSingle then mkCIdent ``reconstructPacked1Trace
-    else mkCIdent ``reconstructPackedKTrace
-  let recCmd ← `(command|
-    def $(mkIdent reconstructRelName):ident (ctx : $ctxId) (res : Veil.ModelChecker.Packed.PackedResult) :
+  elabCommandChecked (← `(command|
+    def $(mkIdent (baseName ++ `reconstructTrace)):ident (ctx : $ctxId) (res : Veil.ModelChecker.Packed.PackedResult) :
         Option (Veil.ModelChecker.Trace $theoryTyStx $stateStx $actLabelTyStx) :=
-      $recFn ctx.th ctx $decodeId $findLabelId res)
-  elabCommandChecked recCmd
+      $(mkCIdent ``reconstructPackedKTrace) ctx.th ctx $(mkIdent decodeRelName) $(mkIdent findLabelRelName) res))
 
   if !quiet then
-    let tag := if isSingle then "Packed1Model" else s!"PackedKModel (K={numWords})"
-    logInfo m!"[veil_pack_model] derived {baseName} : {tag} ({totalBits} bits, kernel-checked)"
+    logInfo m!"[veil_pack_model] derived {baseName} : PackedKModel (K={layout.numWords}) ({layout.totalBits} bits, kernel-checked)"
 
   return {
-    numWords
-    totalBits
-    decodeDefName := decodeFullName
-    encodeDefName := encodeFullName
-    ctxName := ctxFullName
-    findLabelDefName := findLabelFullName
-    actLabelTy
+    numWords := layout.numWords, totalBits := layout.totalBits,
+    decodeDefName := decodeFullName, encodeDefName := encodeFullName,
+    ctxName := ctxFullName, findLabelDefName := findLabelFullName, actLabelTy
   }
 
 end Veil.ModelChecker.Packed

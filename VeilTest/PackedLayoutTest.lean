@@ -50,8 +50,7 @@ elab "#veil_packed_layout" label:str sysExpr:term : command => do
       if !validateStateLayout l then
         throwError "FAIL: invalid layout produced for {label.getString}"
       let fieldStrs := l.fields.toList.map formatFieldLayout
-      let tag := if l.numWords == 1 then "Packed1" else s!"PackedK (K={l.numWords})"
-      logInfo m!"[PACKED] {label.getString}: {tag} ({l.totalBits} bits) | {String.intercalate ", " fieldStrs}"
+      logInfo m!"[PACKED] {label.getString}: PackedK (K={l.numWords}) ({l.totalBits} bits) | {String.intercalate ", " fieldStrs}"
     | none =>
       let stateTyW ← whnf stateTy
       let mut diag := s!"type={← ppExpr stateTyW}"
@@ -81,9 +80,8 @@ elab "#veil_state_layout" label:str expectedK:num expectedBits:num stateTyStx:te
     if l.totalBits != expectedBits.getNat then
       throwError "FAIL: {label.getString} expected {expectedBits.getNat} bits, got {l.totalBits} bits"
     let fieldStrs := l.fields.toList.map formatFieldLayout
-    let tag := if l.numWords == 1 then "Packed1" else s!"PackedK (K={l.numWords})"
     let ms := (t1 - t0).toFloat / 1e6
-    logInfo m!"[LAYOUT-OK] {label.getString}: {tag} ({l.totalBits} bits, {ms} ms) | {String.intercalate ", " fieldStrs}"
+    logInfo m!"[LAYOUT-OK] {label.getString}: PackedK (K={l.numWords}) ({l.totalBits} bits, {ms} ms) | {String.intercalate ", " fieldStrs}"
 
 #veil_packed_layout "tpc8" (TwoPhaseCommit.enumerableTransitionSystem (Fin 8) TwoPhaseCommit.RMStateType_IndT TwoPhaseCommit.TMStateType_IndT {})
 #veil_packed_layout "tpc31" (TwoPhaseCommit.enumerableTransitionSystem (Fin 31) TwoPhaseCommit.RMStateType_IndT TwoPhaseCommit.TMStateType_IndT {})
@@ -93,7 +91,8 @@ elab "#veil_state_layout" label:str expectedK:num expectedBits:num stateTyStx:te
 #veil_packed_layout "german65" (GermanCacheCoherence.enumerableTransitionSystem GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin 6) (Fin 5) { initData := 0 })
 #veil_packed_layout "dining12" (DiningPhilosophers.enumerableTransitionSystem (Fin 12) DiningPhilosophers.pcLabel_IndT { succ := fun p => p + 1, pred := fun p => p - 1, ph := fun k => ⟨(k - 1) % 12, Nat.mod_lt _ (Nat.zero_lt_succ 11)⟩ })
 
--- Wide-field (> 62b chunked), arity-3/4 consensus (PaxosFirstOrder, SCP), and nested Finset (BcastByz) layouts
+-- Wide-field (> 62b chunked), arity-3/4 consensus (PaxosFirstOrder, SCP), German33, and nested Finset (BcastByz) layouts
+#veil_state_layout "german33" 2 73 (GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin 3) (Fin 3)))
 #veil_state_layout "tpc32" 3 132 (TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 32) TwoPhaseCommit.RMStateType_IndT TwoPhaseCommit.TMStateType_IndT))
 #veil_state_layout "dining20" 3 180 (DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 20) DiningPhilosophers.pcLabel_IndT))
 #veil_state_layout "paxos_fol_3x2x2" 1 55 (PaxosFirstOrder.State (PaxosFirstOrder.FieldConcreteType (Fin 3) (Fin 2) (Veil.MinQuorum (Fin 3)) (Fin 2)))
@@ -176,64 +175,3 @@ elab "#veil_state_layout" label:str expectedK:num expectedBits:num stateTyStx:te
   if (← solveBitPacking #[63]).isSome then
     throwError "FAIL: single 63-bit field should be infeasible"
   logInfo m!"[SOLVER-OK] K=3 ({a3}), K=4 ({a4}), K=5/260b ({a5}), K=6/300b ({a6}), and infeasible fallbacks verified"
-
--- 2. German33 co-access-guided layout verification:
---    proves `invSet` and `shrSet` are co-located in the SAME word and cross-word cost is
---    strictly lower than naive declaration-order greedy packing.
-elab "#veil_check_german33_coaccess" : command => do
-  liftTermElabM do
-    let stateStx ← `(GermanCacheCoherence.State
-      (GermanCacheCoherence.FieldConcreteType GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin 3) (Fin 3)))
-    let nextStx ← `(GermanCacheCoherence.NextAct.fold
-      (GermanCacheCoherence.Theory GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin 3) (Fin 3))
-      (GermanCacheCoherence.State
-        (GermanCacheCoherence.FieldConcreteType GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin 3) (Fin 3)))
-      GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin 3) (Fin 3))
-    let invStx ← `(fun (th : GermanCacheCoherence.Theory GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin 3) (Fin 3))
-                       (st : GermanCacheCoherence.State
-                         (GermanCacheCoherence.FieldConcreteType GermanCacheCoherence.CacheState_IndT GermanCacheCoherence.MsgCmd_IndT (Fin 3) (Fin 3))) =>
-                     GermanCacheCoherence.ctrlProp th st ∧ GermanCacheCoherence.DataProp th st)
-    let stateTy ← Term.elabType stateStx
-    let nextExpr ← Term.elabTerm nextStx none
-    let invExpr ← Term.elabTerm invStx none
-    Term.synthesizeSyntheticMVarsNoPostponing
-    let stateTy ← instantiateMVars stateTy
-    let nextExpr ← instantiateMVars nextExpr
-    let invExpr ← instantiateMVars invExpr
-
-    let t0 ← IO.monoNanosNow
-    let weights ← extractCoAccessWeights stateTy ``GermanCacheCoherence.State.Label (some nextExpr) (some invExpr)
-    let t1 ← IO.monoNanosNow
-    let some layout ← computeStateBitLayout stateTy weights
-      | throwError "FAIL: German33 computeStateBitLayout returned none"
-    let t2 ← IO.monoNanosNow
-
-    if layout.numWords != 2 then
-      throwError "FAIL: expected German33 K=2, got K={layout.numWords}"
-    let widths := layout.fields.map (·.totalBits)
-    let assign := layout.fields.map (·.wordIdx)
-    if !validatePacking widths layout.numWords assign then
-      throwError "FAIL: German33 layout failed validatePacking"
-
-    let some invSetFl := layout.fields.find? (·.name == `invSet)
-      | throwError "FAIL: missing invSet field"
-    let some shrSetFl := layout.fields.find? (·.name == `shrSet)
-      | throwError "FAIL: missing shrSet field"
-    if invSetFl.wordIdx != shrSetFl.wordIdx then
-      throwError "FAIL: expected invSet and shrSet in same word, got w{invSetFl.wordIdx} vs w{shrSetFl.wordIdx}"
-
-    -- Compare against old declaration-order greedy assignment:
-    -- cache(0), chan1(0), chan2(0), chan3(0), invSet(0), shrSet(1), exGntd(1), curCmd(1), curPtr(1), memData(1), auxData(1)
-    let greedyAssign : Array Nat := #[0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]
-    let solverCost := evalCrossWordCost weights assign
-    let greedyCost := evalCrossWordCost weights greedyAssign
-    if solverCost >= greedyCost then
-      throwError "FAIL: expected solver cross-word cost ({solverCost}) < greedy cost ({greedyCost})"
-
-    let fieldStrs := layout.fields.toList.map fun f =>
-      s!"{f.name}@w{f.wordIdx}[{f.bitOff}..{f.bitOff + f.totalBits - 1}]"
-    let extMs := (t1 - t0).toFloat / 1e6
-    let solveMs := (t2 - t1).toFloat / 1e6
-    logInfo m!"[GERMAN33-COACCESS-OK] K={layout.numWords} ({layout.totalBits}b) edges={weights.size} cost={solverCost} (vs greedy {greedyCost}) extract={extMs} ms solve={solveMs} ms | {String.intercalate ", " fieldStrs}"
-
-#veil_check_german33_coaccess

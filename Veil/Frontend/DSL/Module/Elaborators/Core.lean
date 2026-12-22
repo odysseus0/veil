@@ -893,11 +893,10 @@ def elabModelCheckBuild : CommandElab := fun stx => do
     mkModelCheckerCall ecctx.executable commandCfg.toModelCheckerConfig commandCfg.fingerprintType
       commandCfg.seenSet ecctx.instantiation ecctx.theory
 
-/-- Attempt to build a packed (`Packed1` for `K = 1`, `PackedK` for `K ≥ 2`) model checker call
-    for `#model_check`. Returns `some callExpr` when all fields fit in 62-bit lanes, there are no
-    unsupported features (transitions, state constraints, assertions, depth bounds, custom
-    fingerprint/seenSet), and all definitions kernel-check cleanly; otherwise rolls back all state
-    and returns `none` for silent fallback to Veil's generic A–H engine. -/
+/-- Attempt to build a universal `PackedK` (`K = 1..32`) model checker call for `#model_check`.
+    Returns `some callExpr` when all fields fit in 62-bit lanes, there are no unsupported features
+    (transitions, state constraints, assertions, depth bounds, custom fingerprint/seenSet), and all
+    definitions kernel-check cleanly; otherwise rolls back cleanly for silent generic fallback. -/
 private def tryMkPackedModelCheckerCall (em : ExecutableModule) (commandCfg : ModelCheckCommandConfig)
     (instantiation theoryTerm : Term) : CommandElabM (Option Term) := do
   let opts ← getOptions
@@ -974,10 +973,7 @@ private def tryMkPackedModelCheckerCall (em : ExecutableModule) (commandCfg : Mo
     let instSortArgs ← em.instantiationFields.mapM fun field => `($inst.$(mkIdent field))
     let sp ← mkSearchParameters em config
     let pickSource ← mkPickSourceTerm em instSortArgs th
-    let isSingle := packedMeta.numWords == 1
-    let runFn :=
-      if isSingle then mkCIdent ``Veil.ModelChecker.Packed.runPacked1ForModelCheck
-      else mkCIdent ``Veil.ModelChecker.Packed.runPackedKForModelCheck
+    let runFn := mkCIdent ``Veil.ModelChecker.Packed.runPackedKForModelCheck
     let ctxCtor := mkCIdent (packedMeta.ctxName ++ `mk)
     let decodeId := mkCIdent packedMeta.decodeDefName
     let encodeId := mkCIdent packedMeta.encodeDefName
@@ -993,8 +989,7 @@ private def tryMkPackedModelCheckerCall (em : ExecutableModule) (commandCfg : Mo
         let $inst : $(mkIdentWithModName em instantiationTypeName) := $instantiation
         let $th : $(mkIdentWithModName em theoryName) $instSortArgs* := $theoryTerm
         $call))
-    let tag := if isSingle then "Packed1" else s!"PackedK (K={packedMeta.numWords})"
-    trace[veil.packed] "auto-dispatched #model_check to {tag} ({packedMeta.totalBits} bits)"
+    trace[veil.packed] "auto-dispatched #model_check to PackedK (K={packedMeta.numWords}) ({packedMeta.totalBits} bits)"
     return some fullCall
   catch ex =>
     let ts := (← get).traceState

@@ -1,16 +1,13 @@
 module
 
 /-!
-# Unboxed Packed State Words (`Packed1` for `K = 1`, `PackedK` for all `K ≥ 2`)
+# Unboxed Packed State Words (`PackedK` for all `K ≥ 1`)
 
 Pure Lean 4, zero `unsafe`, zero `@[implemented_by]`, strictly 3 axioms.
-Supports finite-domain Veil states with two clean representations:
-- `Packed1`: `K = 1` (`≤ 62` bits), a single unboxed `UInt64` in one CPU register.
-- `PackedK`: `K ≥ 2` (arbitrary `K × 62` bits), a contiguous `Array Nat` of `K` unboxed
-  tagged scalars (`< 2^62 < 2^63`).
-
-Each lane uses at most 62 bits so `lane.toNat + 1 < 2^63` is ALWAYS an unboxed tagged
-scalar in Lean 4's `Array Nat` with zero heap allocation and zero atomic RC traffic.
+Every finite-domain Veil state (`K ∈ 1..32`, up to `1,984` bits) is represented uniformly as
+`PackedK`: a contiguous `Array Nat` of `K` unboxed 62-bit lanes (`< 2^62 < 2^63`).
+Because every stored `Nat` (including `+ 1` occupied tags) is `< 2^63`, Lean 4 stores unboxed
+tagged scalars inline in `Array Nat` with zero heap allocation and zero atomic RC traffic.
 -/
 
 @[expose] public section
@@ -23,28 +20,21 @@ namespace Veil.ModelChecker.Packed
   let h := (h ^^^ (h >>> 27)) * 0x94d049bb133111eb
   h ^^^ (h >>> 31)
 
-/-- 1-word packed state (`≤ 62` bits). -/
-abbrev Packed1 := UInt64
-
-@[inline] def Packed1.hash (w : Packed1) : UInt64 := mix64 w
-
-/-- Arbitrary-width multi-word packed state (`K ≥ 2` lanes of 62 bits each, stored as unboxed
-    tagged `Nat` scalars in a contiguous `Array Nat` of length `K`). Single-field structure
-    compiles with zero wrapper allocation while owning a dedicated SplitMix64 `Hashable`. -/
+/-- Universal packed state (`K ≥ 1` lanes of 62 bits stored as unboxed tagged `Nat` scalars).
+    Single-field structure compiles with zero wrapper allocation while owning SplitMix64 `Hashable`. -/
 structure PackedK where
   words : Array Nat
   deriving DecidableEq, Inhabited
 
 theorem usize_sub_succ_lt (j k : USize) (hj : j < k) :
     k.toNat - (j + 1).toNat < k.toNat - j.toNat := by
-  have h1 : j.toNat < k.toNat := USize.lt_iff_toNat_lt.mp hj
-  have h2 : k.toNat < 2 ^ System.Platform.numBits := by
-    simpa [USize.size] using k.toNat_lt_size
+  have h1 := USize.lt_iff_toNat_lt.mp hj
+  have h2 : k.toNat < 2 ^ System.Platform.numBits := by simpa [USize.size] using k.toNat_lt_size
   have h3 : (j + 1).toNat = j.toNat + 1 := by
     rw [USize.toNat_add, USize.toNat_one, Nat.mod_eq_of_lt (by omega)]
   omega
 
-/-- Hash `k` raw `w.toNat` words starting at `base` in `arr` (pure unboxed `USize` loop). -/
+/-- Hash lanes `j .. k-1` starting at `base` in `arr` (pure unboxed `USize` loop). -/
 @[inline] def hashSliceGo (arr : @& Array Nat) (base k j : USize) (h : UInt64) : UInt64 :=
   if hj : j < k then
     let idx := base + j
@@ -56,19 +46,23 @@ theorem usize_sub_succ_lt (j k : USize) (hj : j < k) :
 termination_by k.toNat - j.toNat
 decreasing_by exact usize_sub_succ_lt j k hj
 
-/-- Hash `k` raw `w.toNat` words starting at `base` in `arr`. -/
+/-- Hash `k` raw `w.toNat` words starting at `base` in `arr` (unrolled lane 0 for zero-call `K=1`). -/
 @[inline] def hashSlice (arr : @& Array Nat) (base k : USize) : UInt64 :=
-  hashSliceGo arr base k 0 0x9e3779b97f4a7c15
+  if h0 : base.toNat < arr.size then
+    let w0 := (arr.uget base h0).toUInt64
+    let h1 := mix64 (0x9e3779b97f4a7c15 ^^^ (w0 + 0x9e3779b97f4a7c15))
+    if k == 1 then h1 else hashSliceGo arr base k 1 h1
+  else 0x9e3779b97f4a7c15
 
-/-- Hash an occupied `FlatPackedKSet` slot (where lane `0` stores `w0 + 1` and lanes `1..k-1` store `w_j`). -/
+/-- Hash an occupied `FlatPackedKSet` slot (lane `0` stores `w0 + 1`; lanes `1..k-1` store `w_j`). -/
 @[inline] def hashSlotOccupied (slots : @& Array Nat) (base k : USize) : UInt64 :=
   if h0 : base.toNat < slots.size then
     let w0 := (slots.uget base h0 - 1).toUInt64
     let h1 := mix64 (0x9e3779b97f4a7c15 ^^^ (w0 + 0x9e3779b97f4a7c15))
-    hashSliceGo slots base k 1 h1
+    if k == 1 then h1 else hashSliceGo slots base k 1 h1
   else 0
 
-/-- Copy `k` words from `src[srcOff .. srcOff + k - 1]` into an RC=1 scratch buffer `dst` in-place. -/
+/-- Copy lanes `j .. k-1` from `src[srcOff + j]` into an RC=1 scratch buffer `dst` in-place. -/
 @[inline] def copySliceGo (dst : Array Nat) (src : @& Array Nat) (srcOff k j : USize) : Array Nat :=
   if hj : j < k then
     let sIdx := srcOff + j
@@ -82,9 +76,14 @@ termination_by k.toNat - j.toNat
 decreasing_by exact usize_sub_succ_lt j k hj
 
 @[inline] def copySlice (dst : Array Nat) (src : @& Array Nat) (srcOff k : USize) : Array Nat :=
-  copySliceGo dst src srcOff k 0
+  if hd : 0 < dst.size then
+    if hs : srcOff.toNat < src.size then
+      let d1 := dst.uset 0 (src.uget srcOff hs) hd
+      if k == 1 then d1 else copySliceGo d1 src srcOff k 1
+    else dst
+  else dst
 
-/-- Append `k` words from `src[srcOff .. srcOff + k - 1]` onto a flat stride-`k` `Array Nat`. -/
+/-- Append lanes `j .. k-1` from `src[srcOff + j]` onto a flat stride-`k` `Array Nat`. -/
 @[inline] def pushSliceGo (dst : Array Nat) (src : @& Array Nat) (srcOff k j : USize) : Array Nat :=
   if hj : j < k then
     let sIdx := srcOff + j
@@ -96,7 +95,10 @@ termination_by k.toNat - j.toNat
 decreasing_by exact usize_sub_succ_lt j k hj
 
 @[inline] def pushSlice (dst : Array Nat) (src : @& Array Nat) (srcOff k : USize) : Array Nat :=
-  pushSliceGo dst src srcOff k 0
+  if hs : srcOff.toNat < src.size then
+    let d1 := dst.push (src.uget srcOff hs)
+    if k == 1 then d1 else pushSliceGo d1 src srcOff k 1
+  else dst
 
 namespace PackedK
 
@@ -116,24 +118,16 @@ namespace PackedK
     ⟨arr.uset lane (f w).toNat h⟩
   else p
 
-@[inline] def hash (p : @& PackedK) : UInt64 :=
-  hashSlice p.words 0 p.words.size.toUSize
-
 /-- Encode all `K` words into a single deterministic `Nat` fingerprint (violation path only). -/
 def toFpNat (p : @& PackedK) : Nat :=
-  let rec go (i shift acc : Nat) : Nat :=
-    if hi : i < p.words.size then
-      go (i + 1) (shift + 64) (acc + (p.words[i] <<< shift))
-    else acc
-  termination_by p.words.size - i
-  go 0 0 0
+  p.words.foldr (fun w acc => (acc <<< 64) + w) 0
 
 end PackedK
 
 instance : Hashable PackedK where
-  hash := PackedK.hash
+  hash p := hashSlice p.words 0 p.words.size.toUSize
 
-/-! ## Proved Bit-Slice Accessors on a 62-bit `UInt64` Lane -/
+/-! ## Bit-Slice Accessors on a 62-bit `UInt64` Lane -/
 
 /-- Read `width` bits starting at `off` from `w` (`mask = (1 <<< width) - 1`). -/
 @[inline] def getSlice (w : UInt64) (off mask : UInt64) : UInt64 :=
@@ -146,9 +140,5 @@ instance : Hashable PackedK where
 /-- Read a single bit at `off`. -/
 @[inline] def getBit (w : UInt64) (off : UInt64) : Bool :=
   ((w >>> off) &&& 1) != 0
-
-/-- Set or clear a single bit at `off`. -/
-@[inline] def setBit (w : UInt64) (off : UInt64) (b : Bool) : UInt64 :=
-  if b then w ||| (1 <<< off) else w &&& (~~~(1 <<< off))
 
 end Veil.ModelChecker.Packed
