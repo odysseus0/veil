@@ -925,8 +925,13 @@ def mkWorkerKRefs (k initShardPow2 : Nat) : IO (Array WorkerKRefs) :=
     (shouldStop : IO Bool := pure false)
     (onProgress : Nat → Nat → Nat → IO Unit := fun _ _ _ => pure ()) : IO PackedResult := do
   let k := max (PackedKModel.numWords (Ctx := Ctx)) 1
+  if k >= USize.size then
+    return { states := 0, safe := true, capped := true, levels := 0 }
   let kUS := k.toUSize
   let workers ← mkWorkerKRefs k initShardPow2
+  for wk in workers do
+    if (← wk.shard.get).k != k then
+      return { states := 0, safe := true, capped := true, levels := 0 }
   let mut violation := false
   let mut violKind? : Option PackedViolationKind := none
   let mut violWords : Array Nat := #[]
@@ -966,7 +971,12 @@ def promoteSeqToPar {Ctx : Type} [PackedKModel Ctx]
     (ctx : Ctx) (k : Nat) (kUS : USize) (maxStates level : Nat)
     (seen : FlatPackedKSet) (cur : Array Nat)
     (shouldStop : IO Bool) (onProgress : Nat → Nat → Nat → IO Unit) : IO PackedResult := do
+  if k >= USize.size then
+    return { states := seen.count, safe := true, capped := true, levels := level }
   let workers ← mkWorkerKRefs k 12
+  for wk in workers do
+    if (← wk.shard.get).k != k then
+      return { states := seen.count, safe := true, capped := true, levels := level }
   let mut initCapped := false
   let numSlots := seen.mask.toNat + 1
   let mut scratch := Array.replicate k 0

@@ -1563,6 +1563,55 @@ example : Veil.LawfulStateAccess
 #guard_msgs (whitespace := lax) in
 #print axioms Veil.ModelChecker.Packed.PackedKRefinement.safety_of_packed
 
+-- 7b. Concrete non-vacuity instantiation of `LawfulPackedKModel` + `PackedKRefinement.safety_of_packed`
+section NonVacuityRefinement
+structure EmptyPackedCtx where
+
+instance : PackedKModel EmptyPackedCtx where
+  numWords := 1
+  initStates _ := #[]
+  checkInv _ p := p.getWord 0 == 0
+  checkTerm _ _ := true
+  expand _ _ _ acc := acc
+
+instance : LawfulPackedKModel EmptyPackedCtx where
+  init_words_size _ p hp := by simp [PackedKModel.initStates] at hp
+  step_words_size _ _ _ _ hp' := by simp [PackedKModel.expand] at hp'
+  expand_eq_foldl _ _ _ _ := rfl
+
+abbrev emptyRelSys : Veil.RelationalTransitionSystem Unit Bool Unit :=
+  ⟨⟨⟩, fun _ => True, fun _ _ => False, fun _ _ _ _ => False⟩
+
+def emptyRefinement :
+    PackedKRefinement emptyRelSys () (EmptyPackedCtx.mk) (fun s => s = false) where
+  encode b := ⟨#[if b then 1 else 0]⟩
+  init_ok _ hs := by dsimp [emptyRelSys] at hs
+  step_ok _ _ hnext := by rcases hnext with ⟨_, h⟩; dsimp [emptyRelSys] at h
+  inv_ok s hinv := by
+    cases s with
+    | false => rfl
+    | true => simp [PackedKModel.checkInv, PackedK.getWord] at hinv
+
+theorem emptyRefinement_safety_of_packed :
+    ∀ s, emptyRelSys.reachable () s → s = false := by
+  have hbits : 4 < 2 ^ System.Platform.numBits := by
+    rcases System.Platform.numBits_eq with h | h <;> simp [h]
+  have h4 : (4 : Nat) < USize.size := by rw [USize.size]; exact hbits
+  have hnotge : ¬ ((1 : Nat) ≥ USize.size) := by omega
+  have hmod3 : 3 % 2 ^ System.Platform.numBits = 3 := Nat.mod_eq_of_lt (by omega)
+  have hempty : (FlatPackedKSet.empty 1 2).k = 1 := by
+    simp [FlatPackedKSet.empty, h4, hmod3]
+  have hrun : (runPackedKSeq EmptyPackedCtx.mk 0 2 4).safe = true ∧
+      (runPackedKSeq EmptyPackedCtx.mk 0 2 4).capped = false := by
+    unfold runPackedKSeq
+    simp [PackedKModel.numWords, hnotge, hempty, PackedKModel.initStates, bfsSeqK]
+  exact emptyRefinement.safety_of_packed 0 2 4 hrun.1 hrun.2
+
+/-- info: 'VeilTest.PackedAxiomAudit.emptyRefinement_safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms emptyRefinement_safety_of_packed
+end NonVacuityRefinement
+
 -- 8. [P0 #3] `res.capped`, `maxLevels` exhaustion, `cancelToken`, and `thresholdToParallel` contracts
 meta section EngineContracts
 structure ChainCtx where

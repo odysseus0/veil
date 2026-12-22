@@ -427,7 +427,9 @@ def packModelCore
 
   -- Step 0: Elaborate state/label/spec types and solve the optimal `cvc5` `QF_LIA` bit layout
   -- directly from `(toDomain, toCodomain)` (handles `CanonicalField` & catches wide individuals).
-  let (layout, labelTy, domExpr, codExpr, stateTy, stateConstName, labelConstName) ← liftTermElabM do
+  let nBefore0 := (← get).messages.toList.length
+  let (layout, labelTy, domExpr, codExpr, stateTy, stateConstName, labelConstName) ← liftTermElabM <|
+    Term.withoutErrToSorry do
     let labelTy ← instantiateMVars (← Term.elabType labelStx)
     let domExpr ← instantiateMVars (← Term.elabTerm domStx none)
     let codExpr ← instantiateMVars (← Term.elabTerm codStx none)
@@ -440,6 +442,8 @@ def packModelCore
     let some layout ← computeStateBitLayoutFromSpec stateConstName labelConstName domExpr codExpr structInfo.fieldNames
       | throwError "state type is unbounded or infeasible for packed layout; use generic engine"
     pure (layout, labelTy, domExpr, codExpr, stateTy, stateConstName, labelConstName)
+  if ((← get).messages.toList.drop nBefore0).any (·.severity == .error) then
+    throwError "elaboration error while inspecting packed state specification"
 
   -- Step 1: Derive `StateAccess` & kernel-checked `LawfulStateAccess` on `PackedK`,
   -- auto-deriving all codomain `BitCodec`s and kernel-checking widths/cardinalities.
@@ -449,9 +453,11 @@ def packModelCore
 
   -- Step 2: Compile `initializer.ext` and each `NextAct.fold` arm's `<act>.ext` directly onto
   -- `PackedK` via `StateAccess`, extract via Loom, and stream-fold via `streamFoldMultiExec`.
+  let nBefore2 := (← get).messages.toList.length
   let (theoryTy, actLabelTy,
        initPackedVal, initPackedTy, nextFoldPackedVal, nextFoldPackedTy,
        checkInvVal, checkInvTy, checkTermPair?) ← liftTermElabM <|
+    Term.withoutErrToSorry <|
     withOptions (fun opts =>
       if Meta.synthInstance.maxSize.get opts < 4096 then Meta.synthInstance.maxSize.set opts 4096 else opts) do
     let some structInfo := getStructureInfo? (← getEnv) stateConstName
@@ -593,6 +599,8 @@ def packModelCore
         pure (← unfoldPackedSA saFullName v, t)
       pure (theoryTy, actLabelTy, initPackedVal, initPackedTy, nextFoldPackedVal, nextFoldPackedTy,
             checkInvVal, checkInvTy, checkTermPair?)
+  if ((← get).messages.toList.drop nBefore2).any (·.severity == .error) then
+    throwError "elaboration error while retargeting packed actions"
 
   -- Step 3: Synchronously typecheck, kernel-add, and compile retargeted definitions.
   let isPrivate := (← getEnv).header.isModule && !(← getScope).isPublic

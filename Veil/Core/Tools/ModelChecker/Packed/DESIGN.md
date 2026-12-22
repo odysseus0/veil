@@ -53,14 +53,17 @@ fields, `Option α`, and nested finite-set codomains (`BitVecAsFinset`, `ArrayAs
    code, and initializing `initStates` from `encodePacked (default : State)` so non-zero `Inhabited.default`
    fields match generic Veil). All emitted definitions are synchronously kernel-typechecked and verified
    computable, while per-model semantic equivalence between the retargeted `PackedKModel` and Veil's
-   `RelationalTransitionSystem` is currently not kernel-proved per module (empirically oracle-checked
+   `RelationalTransitionSystem` (including `[LawfulPackedKModel Ctx]` and `PackedKRefinement` instantiation)
+   is currently not auto-emitted per module (empirically oracle-checked
    against generic Veil across all test models and `bench_mc --oracle`).
 2. **`runPackedKPar` / `runPackedKIO` 8-thread IO sharding (`Engine.lean`, `Runner.lean`):** pure Lean
    `partial_fixpoint` IO loops (zero `unsafe`, zero `@[implemented_by]`, zero arbitrary level cutoffs),
    honoring `cancelToken`, `pcfg.thresholdToParallel` (sequential below threshold, seamless promotion
    to 8 shards above), `maxStates` (`res.capped = true` always maps to `.earlyTermination (.reachedStateBound _)`),
-   and `Concrete.updateModelCheckProgress`. Concurrency/sharding equivalence to `runPackedKSeq` is
-   empirically oracle-checked rather than proved in the kernel.
+   and `Concrete.updateModelCheckProgress`. Even 1-thread `#model_check (sequential := true)` executes
+   through `runPackedKIO` (`runPackedKSeqIOLoop`, calling the verified `emitSeqK`/`expandLevelSeqK`
+   steps inside an unbounded `partial_fixpoint` IO loop) rather than invoking `runPackedKSeq` directly;
+   driver/sharding equivalence to `runPackedKSeq` is empirically oracle-checked rather than proved in the kernel.
 
 ## Architecture (CoqEAL-Style Refinement)
 

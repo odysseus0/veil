@@ -12,8 +12,8 @@ to a whole-state typeclass so that the same Veil action/invariant definition can
 instantiated both on Veil's standard `structure State (χ)` (definitionally equal to
 `FieldRepresentation.get` / `setSingle`, preserving all existing WP/VC proofs) and on
 unboxed packed state representations (`PackedK`, arbitrary `K ≥ 1`)
-with zero `MetaM` expression rewriting and a single parametric refinement theorem
-proved once for all models and actions.
+with per-model kernel-checked `LawfulStateAccess` instances and observational
+equivalence (`StateAccess.setField_preserves_rel`).
 -/
 
 @[expose] public section
