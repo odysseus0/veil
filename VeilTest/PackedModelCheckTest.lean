@@ -194,11 +194,170 @@ invariant counter ≤ 3
 
 #gen_spec
 
-/-- info: ✅ No violation (explored 4 states) -/
+    /-- info: ✅ No violation (explored 4 states) -/
 #guard_msgs in
 #model_check interpreted {} {} (sequential := true)
 
 end UnboundedFallbackMC
+
+-- 4b. Full `Packed4` (K = 4, 163 bits) end-to-end `#model_check` (SAFE + counterexample trace)
+veil module Packed4SafeMC
+
+type slot
+function lane0 : slot → Fin 16
+function lane1 : slot → Fin 16
+function lane2 : slot → Fin 16
+function lane3 : slot → Fin 16
+individual phase : Fin 4
+
+#gen_state
+
+after_init {
+  lane0 S := 0
+  lane1 S := 0
+  lane2 S := 0
+  lane3 S := 0
+  phase := 0
+}
+
+action step (s : slot) {
+  require phase < 3
+  if phase = 0 then
+    lane0 s := 1
+    lane1 s := 2
+    phase := 1
+  else if phase = 1 then
+    lane2 s := 3
+    phase := 2
+  else
+    lane3 s := 4
+    phase := 3
+}
+
+invariant [lane3_matches_phase]
+  ∀ s : slot, lane3 s = 4 → phase = 3
+
+#gen_spec
+
+/-- info: ✅ No violation (explored 1111 states) -/
+#guard_msgs in
+#model_check interpreted { slot := Fin 10 } {} (sequential := true)
+
+/-- info: ✅ No violation (explored 1111 states) -/
+#guard_msgs in
+#model_check compiled { slot := Fin 10 } {} (sequential := true)
+
+/-- info: ✅ No violation (explored 1111 states) -/
+#guard_msgs in
+set_option veil.modelChecker.packed false in
+#model_check interpreted { slot := Fin 10 } {} (sequential := true)
+
+end Packed4SafeMC
+
+veil module Packed4ViolationMC
+
+type slot
+function lane0 : slot → Fin 16
+function lane1 : slot → Fin 16
+function lane2 : slot → Fin 16
+function lane3 : slot → Fin 16
+individual phase : Fin 4
+individual bad : Bool
+
+#gen_state
+
+after_init {
+  lane0 S := 0
+  lane1 S := 0
+  lane2 S := 0
+  lane3 S := 0
+  phase := 0
+  bad := false
+}
+
+action bump {
+  require phase < 2
+  phase := phase + 1
+}
+
+action trip {
+  require phase = 2
+  bad := true
+}
+
+safety [never_bad] ¬ bad
+
+#gen_spec
+
+/--
+error: ❌ Violation: safety_failure (violates: never_bad)
+  State 0 (via init):
+    lane0 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane1 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane2 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane3 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    phase = 0
+    bad = false
+  State 1 (via bump):
+    lane0 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane1 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane2 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane3 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    phase = 1
+    bad = false
+  State 2 (via bump):
+    lane0 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane1 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane2 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane3 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    phase = 2
+    bad = false
+  State 3 (via trip):
+    lane0 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane1 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane2 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane3 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    phase = 2
+    bad = true
+-/
+#guard_msgs in
+#model_check interpreted { slot := Fin 10 } {} (sequential := true)
+
+/--
+error: ❌ Violation: safety_failure (violates: never_bad)
+  State 0 (via init):
+    lane0 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane1 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane2 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane3 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    phase = 0
+    bad = false
+  State 1 (via bump):
+    lane0 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane1 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane2 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane3 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    phase = 1
+    bad = false
+  State 2 (via bump):
+    lane0 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane1 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane2 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane3 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    phase = 2
+    bad = false
+  State 3 (via trip):
+    lane0 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane1 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane2 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    lane3 = {0 ↦ 0, 1 ↦ 0, 2 ↦ 0, 3 ↦ 0, 4 ↦ 0, 5 ↦ 0, 6 ↦ 0, 7 ↦ 0, 8 ↦ 0, 9 ↦ 0}
+    phase = 2
+    bad = true
+-/
+#guard_msgs in
+#model_check compiled { slot := Fin 10 } {} (sequential := true)
+
+end Packed4ViolationMC
 
 -- 5. Axiom audit on generated packed model defs for unmodified Veil modules
 @[expose] public section
@@ -329,6 +488,39 @@ info: [veil_pack_model] derived AuditAwsBuggy : Packed1Model (61 bits, kernel-ch
 /-- info: 'VeilTest.PackedAxiomAudit.AuditAwsBuggy.reconstructTrace' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms AuditAwsBuggy.reconstructTrace
+
+/--
+info: [veil_pack] derived AuditGerman55.instStateAccess : StateAccess ... Packed4 (138 bits)
+---
+info: [veil_pack_model] derived AuditGerman55 : Packed4Model (138 bits, kernel-checked)
+-/
+#guard_msgs in
+#veil_pack_model AuditGerman55
+  (label := GermanCacheCoherence.State.Label)
+  (dom := GermanCacheCoherence.State.Label.toDomain GCache GMsg (Fin 5) (Fin 5))
+  (cod := GermanCacheCoherence.State.Label.toCodomain GCache GMsg (Fin 5) (Fin 5))
+  (state := GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GCache GMsg (Fin 5) (Fin 5)))
+  (init := GermanCacheCoherence.initializer.ext.extracted
+             (GermanCacheCoherence.Theory GCache GMsg (Fin 5) (Fin 5))
+             (GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GCache GMsg (Fin 5) (Fin 5)))
+             GCache GMsg (Fin 5) (Fin 5))
+  (nextFold := GermanCacheCoherence.NextAct.fold
+                 (GermanCacheCoherence.Theory GCache GMsg (Fin 5) (Fin 5))
+                 (GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GCache GMsg (Fin 5) (Fin 5)))
+                 GCache GMsg (Fin 5) (Fin 5))
+  (inv := fun th st => GermanCacheCoherence.ctrlProp th st ∧ GermanCacheCoherence.DataProp th st)
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditGerman55.nextFoldPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditGerman55.nextFoldPacked
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditGerman55.checkInvPacked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditGerman55.checkInvPacked
+
+/-- info: 'VeilTest.PackedAxiomAudit.AuditGerman55.reconstructTrace' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms AuditGerman55.reconstructTrace
 
 end VeilTest.PackedAxiomAudit
 end

@@ -48,8 +48,14 @@ structure Packed4 where
 instance : Hashable Packed2 where
   hash := Packed2.hash
 
+@[inline] def hash4 (w0 w1 w2 w3 : UInt64) : UInt64 :=
+  mix64 ((w0 ^^^ mix64 w1) ^^^ mix64 (w2 ^^^ mix64 w3))
+
 @[inline] def Packed4.hash (w : Packed4) : UInt64 :=
-  mix64 ((w.w0 ^^^ mix64 w.w1) ^^^ mix64 (w.w2 ^^^ mix64 w.w3))
+  hash4 w.w0 w.w1 w.w2 w.w3
+
+instance : Hashable Packed4 where
+  hash := Packed4.hash
 
 /-! ## Proved Bit-Slice Accessors on a 62-bit `UInt64` Lane -/
 

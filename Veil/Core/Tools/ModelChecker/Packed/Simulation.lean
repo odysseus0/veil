@@ -96,4 +96,45 @@ theorem Packed2Refinement.safety_of_packed {ρ σ l Ctx : Type} [Packed2Model Ct
   intro s hreach
   exact ref.inv_ok s (hpacked (ref.encode s) (ref.reachable_sound s hreach))
 
+/-! ## `Packed4` Forward Simulation -/
+
+/-- Reachability of the packed 4-word transition system. -/
+inductive Packed4.reachable {Ctx : Type} [Packed4Model Ctx] (ctx : Ctx) : Packed4 → Prop where
+  | init {w : Packed4} :
+      w ∈ (Packed4Model.initStates ctx).toList →
+      Packed4.reachable ctx w
+  | step {w w' : Packed4} :
+      Packed4.reachable ctx w →
+      w' ∈ (Packed4Model.expand (fun acc a b c d => acc.push ⟨a, b, c, d⟩) ctx w.w0 w.w1 w.w2 w.w3 #[]).toList →
+      Packed4.reachable ctx w'
+
+/-- Forward simulation witness from a Veil `RelationalTransitionSystem` to a `Packed4Model`. -/
+structure Packed4Refinement {ρ σ l Ctx : Type} [Packed4Model Ctx]
+    (sys : Veil.RelationalTransitionSystem ρ σ l) (th : ρ) (ctx : Ctx) (inv : σ → Prop) where
+  encode  : σ → Packed4
+  init_ok : ∀ s, sys.init th s → encode s ∈ (Packed4Model.initStates ctx).toList
+  step_ok : ∀ s s', sys.next th s s' →
+    encode s' ∈ (Packed4Model.expand (fun acc a b c d => acc.push ⟨a, b, c, d⟩) ctx
+      (encode s).w0 (encode s).w1 (encode s).w2 (encode s).w3 #[]).toList
+  inv_ok  : ∀ s, Packed4Model.checkInv ctx (encode s).w0 (encode s).w1 (encode s).w2 (encode s).w3 = true → inv s
+
+/-- Every reachable abstract state encodes to a reachable packed 4-word state. -/
+theorem Packed4Refinement.reachable_sound {ρ σ l Ctx : Type} [Packed4Model Ctx]
+    {sys : Veil.RelationalTransitionSystem ρ σ l} {th : ρ} {ctx : Ctx} {inv : σ → Prop}
+    (ref : Packed4Refinement sys th ctx inv) :
+    ∀ s, sys.reachable th s → Packed4.reachable ctx (ref.encode s) := by
+  intro s hreach
+  induction hreach with
+  | init s _ hinit => exact Packed4.reachable.init (ref.init_ok s hinit)
+  | step s s' _ hnext ih => exact Packed4.reachable.step ih (ref.step_ok s s' hnext)
+
+/-- Safety transfer for 4-word packed models. -/
+theorem Packed4Refinement.safety_of_packed {ρ σ l Ctx : Type} [Packed4Model Ctx]
+    {sys : Veil.RelationalTransitionSystem ρ σ l} {th : ρ} {ctx : Ctx} {inv : σ → Prop}
+    (ref : Packed4Refinement sys th ctx inv)
+    (hpacked : ∀ w, Packed4.reachable ctx w → Packed4Model.checkInv ctx w.w0 w.w1 w.w2 w.w3 = true) :
+    ∀ s, sys.reachable th s → inv s := by
+  intro s hreach
+  exact ref.inv_ok s (hpacked (ref.encode s) (ref.reachable_sound s hreach))
+
 end Veil.ModelChecker.Packed

@@ -5,16 +5,17 @@ public import Veil.Frontend.DSL.State.StateAccess
 public import Veil.Core.Tools.ModelChecker.Packed.Word
 public import Veil.Core.Tools.ModelChecker.Packed.BitCodec
 public import Veil.Core.Tools.ModelChecker.Packed.PackedStateAccess
-public import Veil.Core.Tools.ModelChecker.Packed.Layout
+public meta import Veil.Core.Tools.ModelChecker.Packed.Layout
 
 /-!
-# Automatic `StateAccess` Derivation for `Packed1` (`UInt64`) & `Packed2`
+# Automatic `StateAccess` Derivation for `Packed1`, `Packed2`, and `Packed4`
 
 Given any concrete Veil `State` type (`State FieldConcreteType`), runs `computeStateBitLayout`
-from `Layout.lean`, auto-derives O(1) `BitCodec` instances for all codomain types (including
-general N-field flat data structures via `BitCodec.ofEquiv` / `BitCodec.ofProd2` / `BitCodec.prod`),
-and generates a `@[inline]` `StateAccess Dom Cod UInt64` (for ≤ 62b) or `StateAccess Dom Cod Packed2`
-(for ≤ 124b), failing cleanly when a model is unbounded or unsupported so Veil falls back to the
+from `Layout.lean` (or uses a pre-solved co-access-optimized layout), auto-derives O(1) `BitCodec`
+instances for all codomain types (including general N-field flat data structures via
+`BitCodec.ofEquiv` / `BitCodec.ofProd2` / `BitCodec.prod`), and generates a `@[inline]`
+`StateAccess Dom Cod UInt64` (`K=1`, ≤ 62b), `Packed2` (`K=2`, ≤ 124b), or `Packed4` (`K=3..4`,
+≤ 248b), failing cleanly when a model is unbounded or unsupported so Veil falls back to the
 generic A–H engine.
 -/
 
@@ -179,7 +180,8 @@ partial def ensureBitCodecForType (ty : Expr) (isLocal : Bool := false) : Comman
     `#veil_derive_packed_state_access`, `#veil_pack_model`, and `#model_check` auto-dispatch).
     Returns `(layout, fieldArities)` on success or throws cleanly on unsupported/unbounded models. -/
 def derivePackedStateAccess (instName : Name) (labelStx domStx codStx stateTyStx : Term)
-    (asInstance : Bool := true) (isLocalBitCodec : Bool := false) (quiet : Bool := false) :
+    (asInstance : Bool := true) (isLocalBitCodec : Bool := false) (quiet : Bool := false)
+    (layout? : Option StateBitLayout := none) :
     CommandElabM (StateBitLayout × Array (FieldBitLayout × FieldArity)) := do
   let (layout, fieldInfo, labelConstName) ← liftTermElabM do
     let labelTy ← Term.elabType labelStx
@@ -193,12 +195,16 @@ def derivePackedStateAccess (instName : Name) (labelStx domStx codStx stateTyStx
     let stateTy ← instantiateMVars stateTy
     let some labelConstName := labelTy.getAppFn.constName?
       | throwError "expected inductive State.Label type"
-    let some layout ← computeStateBitLayout stateTy
-      | throwError "state type is unbounded or exceeds 248 bits; use generic engine"
+    let layout ← match layout? with
+      | some l => pure l
+      | none =>
+        let some l ← computeStateBitLayout stateTy
+          | throwError "state type is unbounded or exceeds 248 bits; use generic engine"
+        pure l
     if layout.fields.isEmpty then
       throwError "empty state structure; use generic engine"
-    if layout.numWords > 2 then
-      throwError "packed layout requires {layout.numWords} words ({layout.totalBits} bits); Packed1/Packed2 supports ≤ 124 bits"
+    if layout.numWords == 0 || layout.numWords > 4 then
+      throwError "packed layout requires {layout.numWords} words ({layout.totalBits} bits); Packed1/Packed2/Packed4 supports ≤ 248 bits"
     let mut info : Array (FieldBitLayout × FieldArity × Expr) := #[]
     for fl in layout.fields do
       let ctor := mkConst (labelConstName ++ fl.name)
@@ -208,7 +214,7 @@ def derivePackedStateAccess (instName : Name) (labelStx domStx codStx stateTyStx
         | 0 => pure FieldArity.arity0
         | 1 => pure FieldArity.arity1
         | 2 => pure FieldArity.arity2
-        | n => throwError "arity-{n} field {fl.name} is not supported in Packed1/Packed2; use generic engine"
+        | n => throwError "arity-{n} field {fl.name} is not supported in Packed1/Packed2/Packed4; use generic engine"
       let codTy ← withTransparency .reducible <| whnf (← instantiateMVars (mkApp codExpr ctor))
       info := info.push (fl, arity, codTy)
     pure (layout, info, labelConstName)
@@ -218,7 +224,11 @@ def derivePackedStateAccess (instName : Name) (labelStx domStx codStx stateTyStx
     ensureBitCodecForType codTy (isLocal := isLocalBitCodec)
 
   -- Emit `@[inline] instance` (or `def`) `<instName> : Veil.StateAccess <Dom> <Cod> <TargetTy>`
-  let targetTyStx ← if layout.numWords == 1 then `(term| UInt64) else `(term| Veil.ModelChecker.Packed.Packed2)
+  let reprWords := layout.reprWords
+  let targetTyStx ←
+    if reprWords == 1 then `(term| UInt64)
+    else if reprWords == 2 then `(term| Veil.ModelChecker.Packed.Packed2)
+    else `(term| Veil.ModelChecker.Packed.Packed4)
   let fId := mkIdent `f
   let wId := mkIdent `w
   let faId := mkIdent `fa
@@ -230,13 +240,26 @@ def derivePackedStateAccess (instName : Name) (labelStx domStx codStx stateTyStx
     let offLit := Syntax.mkNumLit (toString fl.bitOff)
     let isBool := codTy.isConstOf ``Bool
     let laneGetStx ←
-      if layout.numWords == 1 then `($wId)
-      else if fl.wordIdx == 0 then `(($wId).w0)
-      else `(($wId).w1)
+      if reprWords == 1 then `($wId)
+      else if reprWords == 2 then
+        if fl.wordIdx == 0 then `(($wId).w0) else `(($wId).w1)
+      else
+        match fl.wordIdx with
+        | 0 => `(($wId).w0)
+        | 1 => `(($wId).w1)
+        | 2 => `(($wId).w2)
+        | _ => `(($wId).w3)
     let wrapSetStx (fnStx : TSyntax `term) : CommandElabM (TSyntax `term) :=
-      if layout.numWords == 1 then `($fnStx $wId)
-      else if fl.wordIdx == 0 then `(Veil.ModelChecker.Packed.onW0 ($fnStx) $wId)
-      else `(Veil.ModelChecker.Packed.onW1 ($fnStx) $wId)
+      if reprWords == 1 then `($fnStx $wId)
+      else if reprWords == 2 then
+        if fl.wordIdx == 0 then `(Veil.ModelChecker.Packed.onW0 ($fnStx) $wId)
+        else `(Veil.ModelChecker.Packed.onW1 ($fnStx) $wId)
+      else
+        match fl.wordIdx with
+        | 0 => `(Veil.ModelChecker.Packed.Packed4.onW0 ($fnStx) $wId)
+        | 1 => `(Veil.ModelChecker.Packed.Packed4.onW1 ($fnStx) $wId)
+        | 2 => `(Veil.ModelChecker.Packed.Packed4.onW2 ($fnStx) $wId)
+        | _ => `(Veil.ModelChecker.Packed.Packed4.onW3 ($fnStx) $wId)
     let (getRhs, setRhs) ← match arity with
       | .arity0 =>
         if isBool then
@@ -286,12 +309,12 @@ def derivePackedStateAccess (instName : Name) (labelStx domStx codStx stateTyStx
           $(mkIdent `setField):ident $fId:ident $faId:ident $vId:ident $wId:ident := match $fId:ident with $setAlts:matchAlt*)
   elabCommand cmd
   if !quiet then
-    logInfo m!"[veil_pack] derived {instName} : StateAccess ... Packed{layout.numWords} ({layout.totalBits} bits)"
+    logInfo m!"[veil_pack] derived {instName} : StateAccess ... Packed{reprWords} ({layout.totalBits} bits)"
   return (layout, fieldInfo.map fun (fl, ar, _) => (fl, ar))
 
 /-- Command `#veil_derive_packed_state_access <instName> <Label> <Dom> <Cod> <StateTy>`
     automatically derives and registers a `@[inline] instance` of `StateAccess Dom Cod UInt64`
-    (if ≤ 62b) or `StateAccess Dom Cod Packed2` (if ≤ 124b) using `Layout.lean`. -/
+    (≤ 62b), `Packed2` (≤ 124b), or `Packed4` (≤ 248b) using `Layout.lean`. -/
 elab "#veil_derive_packed_state_access" instId:ident labelStx:term:max domStx:term:max codStx:term:max stateTyStx:term:max : command => do
   discard <| derivePackedStateAccess instId.getId labelStx domStx codStx stateTyStx
 

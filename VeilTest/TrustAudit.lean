@@ -102,13 +102,18 @@ def run : CoreM Unit := do
     mustBeClean "packed1P  Packed.runPacked1Par               " [``Veil.ModelChecker.Packed.runPacked1Par],
     mustBeClean "packed2S  Packed.runPacked2Seq               " [``Veil.ModelChecker.Packed.runPacked2Seq],
     mustBeClean "packed2P  Packed.runPacked2Par               " [``Veil.ModelChecker.Packed.runPacked2Par],
-    mustBeClean "packedTr  Packed.reconstructPacked1/2Path    " [
+    mustBeClean "packed4S  Packed.runPacked4Seq               " [``Veil.ModelChecker.Packed.runPacked4Seq],
+    mustBeClean "packed4P  Packed.runPacked4Par               " [``Veil.ModelChecker.Packed.runPacked4Par],
+    mustBeClean "packedTr  Packed.reconstructPacked1/2/4Path  " [
       ``Veil.ModelChecker.Packed.reconstructPacked1Path,
       ``Veil.ModelChecker.Packed.reconstructPacked2Path,
+      ``Veil.ModelChecker.Packed.reconstructPacked4Path,
       ``Veil.ModelChecker.Packed.reconstructPacked1Trace,
       ``Veil.ModelChecker.Packed.reconstructPacked2Trace,
+      ``Veil.ModelChecker.Packed.reconstructPacked4Trace,
       ``Veil.ModelChecker.Packed.runPacked1ForModelCheck,
-      ``Veil.ModelChecker.Packed.runPacked2ForModelCheck
+      ``Veil.ModelChecker.Packed.runPacked2ForModelCheck,
+      ``Veil.ModelChecker.Packed.runPacked4ForModelCheck
     ],
     mustBeClean "packedOps Packed.BitCodec/PackedStateAccess  " [
       ``Veil.ModelChecker.Packed.BitCodec.ofEquiv,
@@ -121,11 +126,18 @@ def run : CoreM Unit := do
       ``Veil.ModelChecker.Packed.allRel1,
       ``Veil.ModelChecker.Packed.anyRel1,
       ``Veil.ModelChecker.Packed.copyRel1,
-      ``Veil.ModelChecker.Packed.setAllRel1
+      ``Veil.ModelChecker.Packed.setAllRel1,
+      ``Veil.ModelChecker.Packed.Packed4.onW0,
+      ``Veil.ModelChecker.Packed.Packed4.onW1,
+      ``Veil.ModelChecker.Packed.Packed4.onW2,
+      ``Veil.ModelChecker.Packed.Packed4.onW3,
+      ``Veil.ModelChecker.Packed.onW2,
+      ``Veil.ModelChecker.Packed.onW3
     ],
-    mustBeClean "packedSim Packed.Packed1/2Refinement.safety  " [
+    mustBeClean "packedSim Packed.Packed1/2/4Refinement.safety" [
       ``Veil.ModelChecker.Packed.Packed1Refinement.safety_of_packed,
       ``Veil.ModelChecker.Packed.Packed2Refinement.safety_of_packed,
+      ``Veil.ModelChecker.Packed.Packed4Refinement.safety_of_packed,
       ``Veil.StateAccess.setField_preserves_rel
     ],
     mustBeDirty "CONTROL   VeilTest.TrustAudit.checkFairTraced" [``VeilTest.TrustAudit.checkFairTraced]

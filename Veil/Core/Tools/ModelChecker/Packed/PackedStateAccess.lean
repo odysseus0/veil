@@ -230,12 +230,30 @@ namespace Veil.ModelChecker.Packed
   let m := (rel1Mask count) <<< off
   if b then w ||| m else w &&& (~~~m)
 
-/-! ## `Packed2` Lane Lift Helpers -/
+/-! ## `Packed2` & `Packed4` Lane Lift Helpers -/
 
 @[inline] def onW0 (f : UInt64 → UInt64) (p : Packed2) : Packed2 :=
   ⟨f p.w0, p.w1⟩
 
 @[inline] def onW1 (f : UInt64 → UInt64) (p : Packed2) : Packed2 :=
   ⟨p.w0, f p.w1⟩
+
+@[inline] def Packed4.onW0 (f : UInt64 → UInt64) (p : Packed4) : Packed4 :=
+  ⟨f p.w0, p.w1, p.w2, p.w3⟩
+
+@[inline] def Packed4.onW1 (f : UInt64 → UInt64) (p : Packed4) : Packed4 :=
+  ⟨p.w0, f p.w1, p.w2, p.w3⟩
+
+@[inline] def Packed4.onW2 (f : UInt64 → UInt64) (p : Packed4) : Packed4 :=
+  ⟨p.w0, p.w1, f p.w2, p.w3⟩
+
+@[inline] def Packed4.onW3 (f : UInt64 → UInt64) (p : Packed4) : Packed4 :=
+  ⟨p.w0, p.w1, p.w2, f p.w3⟩
+
+@[inline] def onW2 (f : UInt64 → UInt64) (p : Packed4) : Packed4 :=
+  Packed4.onW2 f p
+
+@[inline] def onW3 (f : UInt64 → UInt64) (p : Packed4) : Packed4 :=
+  Packed4.onW3 f p
 
 end Veil.ModelChecker.Packed

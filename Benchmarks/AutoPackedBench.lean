@@ -102,6 +102,66 @@ abbrev GMsg := GermanCacheCoherence.MsgCmd_IndT
                  GCache GMsg (Fin 3) (Fin 3))
   (inv := fun th st => GermanCacheCoherence.ctrlProp th st ∧ GermanCacheCoherence.DataProp th st)
 
+#veil_pack_model German43
+  (label := GermanCacheCoherence.State.Label)
+  (dom := GermanCacheCoherence.State.Label.toDomain GCache GMsg (Fin 4) (Fin 3))
+  (cod := GermanCacheCoherence.State.Label.toCodomain GCache GMsg (Fin 4) (Fin 3))
+  (state := GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GCache GMsg (Fin 4) (Fin 3)))
+  (init := GermanCacheCoherence.initializer.ext.extracted
+             (GermanCacheCoherence.Theory GCache GMsg (Fin 4) (Fin 3))
+             (GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GCache GMsg (Fin 4) (Fin 3)))
+             GCache GMsg (Fin 4) (Fin 3))
+  (nextFold := GermanCacheCoherence.NextAct.fold
+                 (GermanCacheCoherence.Theory GCache GMsg (Fin 4) (Fin 3))
+                 (GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GCache GMsg (Fin 4) (Fin 3)))
+                 GCache GMsg (Fin 4) (Fin 3))
+  (inv := fun th st => GermanCacheCoherence.ctrlProp th st ∧ GermanCacheCoherence.DataProp th st)
+
+#veil_pack_model German55
+  (label := GermanCacheCoherence.State.Label)
+  (dom := GermanCacheCoherence.State.Label.toDomain GCache GMsg (Fin 5) (Fin 5))
+  (cod := GermanCacheCoherence.State.Label.toCodomain GCache GMsg (Fin 5) (Fin 5))
+  (state := GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GCache GMsg (Fin 5) (Fin 5)))
+  (init := GermanCacheCoherence.initializer.ext.extracted
+             (GermanCacheCoherence.Theory GCache GMsg (Fin 5) (Fin 5))
+             (GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GCache GMsg (Fin 5) (Fin 5)))
+             GCache GMsg (Fin 5) (Fin 5))
+  (nextFold := GermanCacheCoherence.NextAct.fold
+                 (GermanCacheCoherence.Theory GCache GMsg (Fin 5) (Fin 5))
+                 (GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GCache GMsg (Fin 5) (Fin 5)))
+                 GCache GMsg (Fin 5) (Fin 5))
+  (inv := fun th st => GermanCacheCoherence.ctrlProp th st ∧ GermanCacheCoherence.DataProp th st)
+
+#veil_pack_model German65
+  (label := GermanCacheCoherence.State.Label)
+  (dom := GermanCacheCoherence.State.Label.toDomain GCache GMsg (Fin 6) (Fin 5))
+  (cod := GermanCacheCoherence.State.Label.toCodomain GCache GMsg (Fin 6) (Fin 5))
+  (state := GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GCache GMsg (Fin 6) (Fin 5)))
+  (init := GermanCacheCoherence.initializer.ext.extracted
+             (GermanCacheCoherence.Theory GCache GMsg (Fin 6) (Fin 5))
+             (GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GCache GMsg (Fin 6) (Fin 5)))
+             GCache GMsg (Fin 6) (Fin 5))
+  (nextFold := GermanCacheCoherence.NextAct.fold
+                 (GermanCacheCoherence.Theory GCache GMsg (Fin 6) (Fin 5))
+                 (GermanCacheCoherence.State (GermanCacheCoherence.FieldConcreteType GCache GMsg (Fin 6) (Fin 5)))
+                 GCache GMsg (Fin 6) (Fin 5))
+  (inv := fun th st => GermanCacheCoherence.ctrlProp th st ∧ GermanCacheCoherence.DataProp th st)
+
+#veil_pack_model Tpc31
+  (label := TwoPhaseCommit.State.Label)
+  (dom := TwoPhaseCommit.State.Label.toDomain (Fin 31) RMSt TMSt)
+  (cod := TwoPhaseCommit.State.Label.toCodomain (Fin 31) RMSt TMSt)
+  (state := TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 31) RMSt TMSt))
+  (init := TwoPhaseCommit.initializer.ext.extracted
+             (TwoPhaseCommit.Theory (Fin 31) RMSt TMSt)
+             (TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 31) RMSt TMSt))
+             (Fin 31) RMSt TMSt)
+  (nextFold := TwoPhaseCommit.NextAct.fold
+                 (TwoPhaseCommit.Theory (Fin 31) RMSt TMSt)
+                 (TwoPhaseCommit.State (TwoPhaseCommit.FieldConcreteType (Fin 31) RMSt TMSt))
+                 (Fin 31) RMSt TMSt)
+  (inv := fun th st => TwoPhaseCommit.TCConsistency th st)
+
 -- 3. DiningPhilosophers (ghost-calling module with `Fork` 2-field struct → `Packed1` / `Packed2`)
 abbrev DPc := DiningPhilosophers.pcLabel_IndT
 
@@ -191,12 +251,28 @@ def runTpcBenches (envMax : Nat) : IO Unit := do
 def runGermanBenches (envMax : Nat) : IO Unit := do
   let g22Ctx : German22.Ctx := ⟨{ initData := 0 }, (Veil.Enumeration.allValues (α := GermanCacheCoherence.Label GCache GMsg (Fin 2) (Fin 2))).toArray⟩
   let g33Ctx : German33.Ctx := ⟨{ initData := 0 }, (Veil.Enumeration.allValues (α := GermanCacheCoherence.Label GCache GMsg (Fin 3) (Fin 3))).toArray⟩
+  let g43Ctx : German43.Ctx := ⟨{ initData := 0 }, (Veil.Enumeration.allValues (α := GermanCacheCoherence.Label GCache GMsg (Fin 4) (Fin 3))).toArray⟩
+  let g55Ctx : German55.Ctx := ⟨{ initData := 0 }, (Veil.Enumeration.allValues (α := GermanCacheCoherence.Label GCache GMsg (Fin 5) (Fin 5))).toArray⟩
+  let g65Ctx : German65.Ctx := ⟨{ initData := 0 }, (Veil.Enumeration.allValues (α := GermanCacheCoherence.Label GCache GMsg (Fin 6) (Fin 5))).toArray⟩
+  let tpc31Ctx : Tpc31.Ctx := ⟨{}, (Veil.Enumeration.allValues (α := TwoPhaseCommit.Label (Fin 31) RMSt TMSt)).toArray⟩
   let (rg22, msg22) ← timePure fun () => runPacked1Seq g22Ctx envMax 16
   let (rg33s, msg33s) ← timePure fun () => runPacked2Seq g33Ctx (1000000 + envMax) 21
   let (rg33p, msg33p) ← timeIO (runPacked2Par g33Ctx (1000000 + envMax) 18)
+  let (rg43s, msg43s) ← timePure fun () => runPacked2Seq g43Ctx (1000000 + envMax) 21
+  let (rg43p, msg43p) ← timeIO (runPacked2Par g43Ctx (1000000 + envMax) 18)
+  let (rg55s, msg55s) ← timePure fun () => runPacked4Seq g55Ctx (1000000 + envMax) 21
+  let (rg55p, msg55p) ← timeIO (runPacked4Par g55Ctx (1000000 + envMax) 18)
+  let (rg65p, msg65p) ← timeIO (runPacked4Par g65Ctx (1000000 + envMax) 18)
+  let (rt31p, mst31p) ← timeIO (runPacked4Par tpc31Ctx (1000000 + envMax) 18)
   IO.println s!"german22 1t: states={rg22.states} safe={rg22.safe} {fmtF msg22} ms"
   IO.println s!"german33 1t: states={rg33s.states} safe={rg33s.safe} capped={rg33s.capped} {fmtF msg33s} ms ({fmtF (msg33s * 1e6 / rg33s.states.toFloat)} ns/st)"
   IO.println s!"german33 8t: states={rg33p.states} safe={rg33p.safe} capped={rg33p.capped} {fmtF msg33p} ms ({fmtF (msg33p * 1e6 / rg33p.states.toFloat)} ns/st)"
+  IO.println s!"german43 1t: states={rg43s.states} safe={rg43s.safe} capped={rg43s.capped} {fmtF msg43s} ms ({fmtF (msg43s * 1e6 / rg43s.states.toFloat)} ns/st)"
+  IO.println s!"german43 8t: states={rg43p.states} safe={rg43p.safe} capped={rg43p.capped} {fmtF msg43p} ms ({fmtF (msg43p * 1e6 / rg43p.states.toFloat)} ns/st)"
+  IO.println s!"german55 1t: states={rg55s.states} safe={rg55s.safe} capped={rg55s.capped} {fmtF msg55s} ms ({fmtF (msg55s * 1e6 / rg55s.states.toFloat)} ns/st)"
+  IO.println s!"german55 8t: states={rg55p.states} safe={rg55p.safe} capped={rg55p.capped} {fmtF msg55p} ms ({fmtF (msg55p * 1e6 / rg55p.states.toFloat)} ns/st)"
+  IO.println s!"german65 8t: states={rg65p.states} safe={rg65p.safe} capped={rg65p.capped} {fmtF msg65p} ms ({fmtF (msg65p * 1e6 / rg65p.states.toFloat)} ns/st)"
+  IO.println s!"tpc31    8t: states={rt31p.states} safe={rt31p.safe} capped={rt31p.capped} {fmtF mst31p} ms ({fmtF (mst31p * 1e6 / rt31p.states.toFloat)} ns/st)"
 
 def runDiningBenches (envMax : Nat) : IO Unit := do
   let d5Th : DiningPhilosophers.Theory (Fin 5) DPc :=
