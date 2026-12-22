@@ -35,6 +35,7 @@ initialize
   registerTraceClass `veil.wp
   registerTraceClass `veil.timing
   registerTraceClass `veil.extraction
+  registerTraceClass `veil.packed
   -- Performance trace classes (integrate with Lean's profiler)
   registerTraceClass `veil.perf (inherited := true)
   registerTraceClass `veil.perf.elaborator
@@ -231,6 +232,12 @@ register_option veil.modelChecker.irOnly : Bool := {
   `.lake/model_checker_ir/<module>/<command>_<position>.ir`, and report it as an info message whose \
   last line is `VEIL_IR_ONLY` followed by a JSON object. Takes precedence over \
   `veil.modelChecker.buildOnly`."
+}
+
+register_option veil.modelChecker.packed : Bool := {
+  defValue := true
+  descr := "Automatically dispatch finite-domain `#model_check` invocations (≤ 124 bits) to the \
+  unboxed `Packed1`/`Packed2` BFS engine, falling back silently to the generic engine otherwise."
 }
 
 end Veil

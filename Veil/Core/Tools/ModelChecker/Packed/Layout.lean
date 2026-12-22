@@ -55,7 +55,7 @@ partial def analyzeFiniteType (ty : Expr) : MetaM (Option FiniteTypeLayout) := d
   if ty.isConstOf ``Bool then
     return some { card := 2, bits := 1 }
   if ty.isConstOf ``Unit || ty.isConstOf ``PUnit then
-    return some { card := 1, bits := 0 }
+    return some { card := 1, bits := 1 }
   if let some nExpr := ty.app1? ``Fin then
     let nExpr ← whnf nExpr
     if let some n := nExpr.rawNatLit? then
@@ -84,18 +84,21 @@ partial def analyzeFiniteType (ty : Expr) : MetaM (Option FiniteTypeLayout) := d
   if allNullary then
     let k := ind.ctors.length
     return some { card := k, bits := bitsForCard k }
-  -- Flat non-recursive structure (e.g., `CacheEntry`, `MsgEntry`)
+  -- Flat non-recursive structure (e.g., `CacheEntry`, `MsgEntry`, `Fork`)
   if isStructure env name then
     let fields := getStructureFieldsFlattened env name (includeSubobjectFields := false)
-    let mut totalCard := 1
-    let mut totalBits := 0
-    for f in fields do
-      let proj ← mkProjection (← mkFreshExprMVar ty) f
-      let fTy ← inferType proj
-      let some lf ← analyzeFiniteType fTy | return none
-      totalCard := totalCard * lf.card
-      totalBits := totalBits + lf.bits
-    return some { card := totalCard, bits := totalBits }
+    return ← withLocalDeclD `_s ty fun s => do
+      let mut totalCard := 1
+      let mut totalBits := 0
+      for f in fields do
+        let proj ← mkProjection s f
+        let fTy ← instantiateMVars (← inferType proj)
+        if (← isProp fTy) || fTy.containsFVar s.fvarId! then
+          return none
+        let some lf ← analyzeFiniteType fTy | return none
+        totalCard := totalCard * lf.card
+        totalBits := totalBits + lf.bits
+      return some { card := totalCard, bits := totalBits }
   return none
 
 /-- Analyze a single concrete Veil state field type (individual, `ArrayAsFinset`, `BitVecAsFinset`,
@@ -133,41 +136,41 @@ def computeStateBitLayout (stateTy : Expr) : MetaM (Option StateBitLayout) := do
   let env ← getEnv
   if !isStructure env structName then return none
   let fieldNames := getStructureFieldsFlattened env structName (includeSubobjectFields := false)
-  let dummy ← mkFreshExprMVar stateTy
-  let mut curWord := 0
-  let mut curBit := 0
-  let mut totalBits := 0
-  let mut layouts : Array FieldBitLayout := #[]
-  for fname in fieldNames do
-    let proj ← mkProjection dummy fname
-    let fTy ← inferType proj
-    let some (domCard, elemBits) ← analyzeFieldType fTy | return none
-    let fBits := domCard * elemBits
-    if fBits > 62 then
-      -- Field alone exceeds a single 62-bit lane (future: split per-element across lanes)
-      return none
-    if curBit + fBits > 62 then
-      curWord := curWord + 1
-      curBit := 0
-    if curWord >= 4 then
-      return none
-    layouts := layouts.push {
-      name := fname
-      wordIdx := curWord
-      bitOff := curBit
-      domCard := domCard
-      elemBits := elemBits
-      totalBits := fBits
+  withLocalDeclD `_st stateTy fun dummy => do
+    let mut curWord := 0
+    let mut curBit := 0
+    let mut totalBits := 0
+    let mut layouts : Array FieldBitLayout := #[]
+    for fname in fieldNames do
+      let proj ← mkProjection dummy fname
+      let fTy ← instantiateMVars (← inferType proj)
+      let some (domCard, elemBits) ← analyzeFieldType fTy | return none
+      let fBits := domCard * elemBits
+      if fBits > 62 then
+        -- Field alone exceeds a single 62-bit lane (future: split per-element across lanes)
+        return none
+      if curBit + fBits > 62 then
+        curWord := curWord + 1
+        curBit := 0
+      if curWord >= 4 then
+        return none
+      layouts := layouts.push {
+        name := fname
+        wordIdx := curWord
+        bitOff := curBit
+        domCard := domCard
+        elemBits := elemBits
+        totalBits := fBits
+      }
+      curBit := curBit + fBits
+      totalBits := totalBits + fBits
+    let wordsUsed := if layouts.isEmpty then 1 else curWord + 1
+    let numWords := if wordsUsed <= 1 then 1 else if wordsUsed <= 2 then 2 else 4
+    return some {
+      structName := structName
+      numWords := numWords
+      totalBits := totalBits
+      fields := layouts
     }
-    curBit := curBit + fBits
-    totalBits := totalBits + fBits
-  let wordsUsed := if layouts.isEmpty then 1 else curWord + 1
-  let numWords := if wordsUsed <= 1 then 1 else if wordsUsed <= 2 then 2 else 4
-  return some {
-    structName := structName
-    numWords := numWords
-    totalBits := totalBits
-    fields := layouts
-  }
 
 end Veil.ModelChecker.Packed

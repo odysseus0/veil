@@ -22,6 +22,8 @@ public meta import Veil.Util.Multiprocessing
 public meta import Veil.Frontend.DSL.Module.AssertionInfo
 public import Veil.Core.Tools.LivenessMC.Interface
 public meta import Veil.Core.Tools.LivenessMC.Runtime
+public import Veil.Core.Tools.ModelChecker.Packed.Runner
+public meta import Veil.Core.Tools.ModelChecker.Packed.BridgeCore
 
 public meta section
 
@@ -529,14 +531,16 @@ structure ModelCheckCommandConfig extends ModelCheckerConfig where
   /-- Applied to the fingerprint type, the map type of the shards of the parallel search's seen set,
   as a function of the type of its values; defaults to `TreeMapShard` (`Std.TreeMap`). -/
   seenSet : Term := mkCIdent ``TreeMapShard
+  /-- True when the user explicitly customized `fingerprintType` or `seenSet` (disables packed auto-dispatch). -/
+  hasCustomFingerprintOrSeenSet : Bool := false
 
 declare_command_config_elab elabModelCheckCommandConfig ModelCheckCommandConfig where
   option fingerprintType := fun cfg item => do
     item.checkNotBool
-    return { cfg with fingerprintType := ⟨item.value⟩ }
+    return { cfg with fingerprintType := ⟨item.value⟩, hasCustomFingerprintOrSeenSet := true }
   option seenSet := fun cfg item => do
     item.checkNotBool
-    return { cfg with seenSet := ⟨item.value⟩ }
+    return { cfg with seenSet := ⟨item.value⟩, hasCustomFingerprintOrSeenSet := true }
   -- A full ordinary configuration leaves the separately specified fingerprint type and seen set
   -- unchanged.
   option config := fun cfg item => do
@@ -889,6 +893,110 @@ def elabModelCheckBuild : CommandElab := fun stx => do
     mkModelCheckerCall ecctx.executable commandCfg.toModelCheckerConfig commandCfg.fingerprintType
       commandCfg.seenSet ecctx.instantiation ecctx.theory
 
+/-- Attempt to build a packed (`Packed1`/`Packed2`) model checker call for `#model_check`.
+    Returns `some callExpr` when the model fits ≤ 124 bits, has no unsupported features
+    (transitions, state constraints, assertions, depth bounds, custom fingerprint/seenSet),
+    and kernel-checks cleanly; otherwise rolls back all state and returns `none` for silent
+    fallback to Veil's generic A–H engine. -/
+private def tryMkPackedModelCheckerCall (em : ExecutableModule) (commandCfg : ModelCheckCommandConfig)
+    (instantiation theoryTerm : Term) : CommandElabM (Option Term) := do
+  let opts ← getOptions
+  unless veil.modelChecker.packed.get opts do return none
+  if veil.modelChecker.irOnly.get opts then return none
+  let config := commandCfg.toModelCheckerConfig
+  if config.maxDepth > 0 || commandCfg.hasCustomFingerprintOrSeenSet then return none
+  unless em.stateConstraints.isEmpty do return none
+  let some mod := (← localEnv.get).currentModule | return none
+  if mod.procedures.any (·.info.isTransition) then return none
+  if mod.mutableComponents.isEmpty then return none
+
+  let savedState ← get
+  try
+    -- Extract concrete sort arguments from `__veil_instantiation% ...`
+    let sortArgs ← liftTermElabM <| Term.withoutErrToSorry do
+      let instTy ← Term.elabType (mkIdentWithModName em instantiationTypeName)
+      let instExpr ← Term.elabTermEnsuringType instantiation instTy
+      Term.synthesizeSyntheticMVarsNoPostponing
+      if ← MonadLog.hasErrors then throwAbortTerm
+      let instExpr ← instantiateMVars instExpr
+      if instExpr.hasMVar then
+        throwError "instantiation contains unresolved metavariables"
+      em.instantiationFields.mapM fun field => do
+        let proj ← Meta.mkProjection instExpr field
+        let val ← Meta.whnfR (← instantiateMVars proj)
+        Veil.ModelChecker.Packed.delabClean val
+
+    -- Build a unique prefix per `#model_check` invocation so repeated checks never collide
+    let posTag := match (← getRef).getPos? with
+      | some p => toString p.byteIdx
+      | none => "0"
+    let baseName := Name.mkSimple s!"_veil_packed_{posTag}"
+
+    let labelStx : Term := mkIdentWithModName em (structureFieldLabelTypeName stateName)
+    let domStx : Term ← `($(mkIdentWithModName em (fieldLabelToDomainName stateName)) $sortArgs*)
+    let codStx : Term ← `($(mkIdentWithModName em (fieldLabelToCodomainName stateName)) $sortArgs*)
+    let theoryTyStx : Term ← `($(mkIdentWithModName em theoryName) $sortArgs*)
+    let fieldConcStx : Term ← `($(mkIdentWithModName em fieldConcreteDispatcherName) $sortArgs*)
+    let stateStx : Term ← `($(mkIdentWithModName em stateName) $fieldConcStx)
+    let initStx : Term ← `($(mkIdentWithModName em (toExtractedName <| toExtName initializerName))
+      $theoryTyStx $stateStx $sortArgs*)
+    let nextFoldStx : Term ← `($(mkIdentWithModName em (toFoldName assembledNextActName))
+      $theoryTyStx $stateStx $sortArgs*)
+
+    let thB := mkIdent `th
+    let stB := mkIdent `st
+    let invStx : Term ←
+      if em.invariants.isEmpty then
+        `(fun ($thB : $theoryTyStx) ($stB : $stateStx) => True)
+      else do
+        let mut conj ← `($(mkIdentWithModName em em.invariants[0]!) $thB $stB)
+        for i in [1 : em.invariants.size] do
+          let invI ← `($(mkIdentWithModName em em.invariants[i]!) $thB $stB)
+          conj ← `($conj ∧ $invI)
+        `(fun ($thB : $theoryTyStx) ($stB : $stateStx) => $conj)
+
+    let termStx? : Option Term ← match em.terminations[0]? with
+      | some tName =>
+        let t ← `(fun ($thB : $theoryTyStx) ($stB : $stateStx) => $(mkIdentWithModName em tName) $thB $stB)
+        pure (some t)
+      | none => pure none
+
+    let packedMeta ← Veil.ModelChecker.Packed.packModelCore
+      baseName labelStx domStx codStx stateStx initStx nextFoldStx invStx
+      (termStx? := termStx?) (quiet := true) (rejectAssertions := true)
+
+    -- Build continuation call matching `mkModelCheckerCall`'s exact signature
+    let inst := mkVeilImplementationDetailIdent `inst
+    let th := mkVeilImplementationDetailIdent `th
+    let instSortArgs ← em.instantiationFields.mapM fun field => `($inst.$(mkIdent field))
+    let sp ← mkSearchParameters em config
+    let pickSource ← mkPickSourceTerm em instSortArgs th
+    let runFn := if packedMeta.numWords == 1
+      then mkCIdent ``Veil.ModelChecker.Packed.runPacked1ForModelCheck
+      else mkCIdent ``Veil.ModelChecker.Packed.runPacked2ForModelCheck
+    let ctxCtor := mkCIdent (packedMeta.ctxName ++ `mk)
+    let decodeId := mkCIdent packedMeta.decodeDefName
+    let encodeId := mkCIdent packedMeta.encodeDefName
+    let findLabelId := mkCIdent packedMeta.findLabelDefName
+    let actLabelTyStx ← liftTermElabM <| Veil.ModelChecker.Packed.delabClean packedMeta.actLabelTy
+    let labelsExpr ← `(($(mkCIdent ``Veil.Enumeration.allValues) (α := $actLabelTyStx)).toArray)
+    let call ← `(
+      ((fun parallelCfg progressInstanceId cancelToken finish =>
+          let ctx := $ctxCtor $th $labelsExpr
+          $runFn $th ctx $decodeId $encodeId $findLabelId (fun _ => $pickSource)
+            $sp parallelCfg progressInstanceId cancelToken finish) : _ → _ → _ → _ → IO _))
+    let fullCall ← `(veil_dsimp_field_reads% (
+        let $inst : $(mkIdentWithModName em instantiationTypeName) := $instantiation
+        let $th : $(mkIdentWithModName em theoryName) $instSortArgs* := $theoryTerm
+        $call))
+    trace[veil.packed] "auto-dispatched #model_check to Packed{packedMeta.numWords} ({packedMeta.totalBits} bits)"
+    return some fullCall
+  catch ex =>
+    let ts := (← get).traceState
+    set { savedState with traceState := ts }
+    trace[veil.packed] "packed auto-dispatch falling back to generic engine: {ex.toMessageData}"
+    return none
+
 @[command_elab Veil.modelCheck, incremental]
 def elabModelCheck : CommandElab :=
   elabExecutionCommand "model_check" `veil.perf.elaborator.modelCheck .modelCheck
@@ -900,7 +1008,9 @@ def elabModelCheck : CommandElab :=
       | true, _ => pure none
       | false, some cfg => pure (some cfg)
       | false, none => pure (some { numSubTasks := ← getNumCores, thresholdToParallel := defaultThresholdToParallel })
-    let callExpr ← mkModelCheckerCall ecctx.executable config commandCfg.fingerprintType commandCfg.seenSet ecctx.instantiation ecctx.theory
+    let callExpr ← match ← tryMkPackedModelCheckerCall ecctx.executable commandCfg ecctx.instantiation ecctx.theory with
+      | some packedCall => pure packedCall
+      | none => mkModelCheckerCall ecctx.executable config commandCfg.fingerprintType commandCfg.seenSet ecctx.instantiation ecctx.theory
     return (callExpr, parallelCfg)
 
 /-- Resolve simulation bounds from command syntax and options, and choose a seed. -/

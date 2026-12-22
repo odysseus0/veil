@@ -3,6 +3,7 @@ module
 import Veil
 import Veil.Frontend.DSL.State.StateAccess
 import Veil.Core.Tools.ModelChecker.Packed.Simulation
+import Veil.Core.Tools.ModelChecker.Packed.Runner
 import VeilTest.TrustAuditControl
 
 meta section
@@ -101,6 +102,27 @@ def run : CoreM Unit := do
     mustBeClean "packed1P  Packed.runPacked1Par               " [``Veil.ModelChecker.Packed.runPacked1Par],
     mustBeClean "packed2S  Packed.runPacked2Seq               " [``Veil.ModelChecker.Packed.runPacked2Seq],
     mustBeClean "packed2P  Packed.runPacked2Par               " [``Veil.ModelChecker.Packed.runPacked2Par],
+    mustBeClean "packedTr  Packed.reconstructPacked1/2Path    " [
+      ``Veil.ModelChecker.Packed.reconstructPacked1Path,
+      ``Veil.ModelChecker.Packed.reconstructPacked2Path,
+      ``Veil.ModelChecker.Packed.reconstructPacked1Trace,
+      ``Veil.ModelChecker.Packed.reconstructPacked2Trace,
+      ``Veil.ModelChecker.Packed.runPacked1ForModelCheck,
+      ``Veil.ModelChecker.Packed.runPacked2ForModelCheck
+    ],
+    mustBeClean "packedOps Packed.BitCodec/PackedStateAccess  " [
+      ``Veil.ModelChecker.Packed.BitCodec.ofEquiv,
+      ``Veil.ModelChecker.Packed.BitCodec.ofProd2,
+      ``Veil.ModelChecker.Packed.BitCodec.prod,
+      ``Veil.ModelChecker.Packed.packedGet2,
+      ``Veil.ModelChecker.Packed.packedSet2,
+      ``Veil.ModelChecker.Packed.packedGetRel2,
+      ``Veil.ModelChecker.Packed.packedSetRel2,
+      ``Veil.ModelChecker.Packed.allRel1,
+      ``Veil.ModelChecker.Packed.anyRel1,
+      ``Veil.ModelChecker.Packed.copyRel1,
+      ``Veil.ModelChecker.Packed.setAllRel1
+    ],
     mustBeClean "packedSim Packed.Packed1/2Refinement.safety  " [
       ``Veil.ModelChecker.Packed.Packed1Refinement.safety_of_packed,
       ``Veil.ModelChecker.Packed.Packed2Refinement.safety_of_packed,
@@ -118,6 +140,7 @@ end VeilTest.TrustAudit
   let env ← Lean.importModules
     #[{ «module» := `Veil.Core.Tools.LivenessMC.LivenessMC },
       { «module» := `Veil.Core.Tools.ModelChecker.Packed.Simulation },
+      { «module» := `Veil.Core.Tools.ModelChecker.Packed.Runner },
       { «module» := `VeilTest.TrustAuditControl }] {}
     (level := .private)
   Lean.withEnv env VeilTest.TrustAudit.run

@@ -2,6 +2,8 @@ import Veil
 import Veil.Core.Tools.ModelChecker.Packed.Bridge
 import Examples.TLA.TwoPhaseCommit
 import Examples.TLA.German
+import Examples.LivenessMC.TLAPlus.DiningPhilosophers
+import Examples.AWS.AWSBuggy
 
 /-!
 # End-to-End Auto-Packed Benchmark on Unmodified Veil Modules
@@ -15,13 +17,11 @@ and executed directly on `Packed1` (`UInt64`, ≤ 62b) or `Packed2` (`UInt64 × 
 namespace Benchmarks.AutoPackedBench
 
 open Veil Veil.ModelChecker.Packed
-open scoped Veil TwoPhaseCommit GermanCacheCoherence
+open scoped Veil TwoPhaseCommit GermanCacheCoherence DiningPhilosophers AWSDnsRace
 
 -- 1. TwoPhaseCommit (`ArrayAsFinmap`/`ArrayAsFinset` → `Packed1`, ≤ 36b)
 abbrev RMSt := TwoPhaseCommit.RMStateType_IndT
 abbrev TMSt := TwoPhaseCommit.TMStateType_IndT
-@[inline] instance : BitCodec RMSt := BitCodec.ofFinEncodable RMSt (by decide)
-@[inline] instance : BitCodec TMSt := BitCodec.ofFinEncodable TMSt (by decide)
 
 #veil_pack_model Tpc3
   (label := TwoPhaseCommit.State.Label)
@@ -71,18 +71,6 @@ abbrev TMSt := TwoPhaseCommit.TMStateType_IndT
 -- 2. GermanCacheCoherence (`ArrayAsFinmap`/`ArrayAsFinset` + `pick` → `Packed1` 41b / `Packed2` 73b)
 abbrev GCache := GermanCacheCoherence.CacheState_IndT
 abbrev GMsg := GermanCacheCoherence.MsgCmd_IndT
-@[inline] instance : BitCodec GCache := BitCodec.ofFinEncodable GCache (by decide)
-@[inline] instance : BitCodec GMsg := BitCodec.ofFinEncodable GMsg (by decide)
-@[inline] instance : BitCodec (Fin 2) := BitCodec.ofFinEncodable (Fin 2) (by decide)
-@[inline] instance : BitCodec (Fin 3) := BitCodec.ofFinEncodable (Fin 3) (by decide)
-@[inline] instance : BitCodec (GermanCacheCoherence.CacheEntry GCache (Fin 2)) :=
-  BitCodec.ofProd2 (fun e => (e.state, e.dat)) (fun s d => ⟨s, d⟩) (fun ⟨_, _⟩ => rfl) (by decide)
-@[inline] instance : BitCodec (GermanCacheCoherence.MsgEntry GMsg (Fin 2)) :=
-  BitCodec.ofProd2 (fun e => (e.cmd, e.dat)) (fun c d => ⟨c, d⟩) (fun ⟨_, _⟩ => rfl) (by decide)
-@[inline] instance : BitCodec (GermanCacheCoherence.CacheEntry GCache (Fin 3)) :=
-  BitCodec.ofProd2 (fun e => (e.state, e.dat)) (fun s d => ⟨s, d⟩) (fun ⟨_, _⟩ => rfl) (by decide)
-@[inline] instance : BitCodec (GermanCacheCoherence.MsgEntry GMsg (Fin 3)) :=
-  BitCodec.ofProd2 (fun e => (e.cmd, e.dat)) (fun c d => ⟨c, d⟩) (fun ⟨_, _⟩ => rfl) (by decide)
 
 #veil_pack_model German22
   (label := GermanCacheCoherence.State.Label)
@@ -114,6 +102,57 @@ abbrev GMsg := GermanCacheCoherence.MsgCmd_IndT
                  GCache GMsg (Fin 3) (Fin 3))
   (inv := fun th st => GermanCacheCoherence.ctrlProp th st ∧ GermanCacheCoherence.DataProp th st)
 
+-- 3. DiningPhilosophers (ghost-calling module with `Fork` 2-field struct → `Packed1` / `Packed2`)
+abbrev DPc := DiningPhilosophers.pcLabel_IndT
+
+#veil_pack_model Dining5
+  (label := DiningPhilosophers.State.Label)
+  (dom := DiningPhilosophers.State.Label.toDomain (Fin 5) DPc)
+  (cod := DiningPhilosophers.State.Label.toCodomain (Fin 5) DPc)
+  (state := DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 5) DPc))
+  (init := DiningPhilosophers.initializer.ext.extracted
+             (DiningPhilosophers.Theory (Fin 5) DPc)
+             (DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 5) DPc))
+             (Fin 5) DPc)
+  (nextFold := DiningPhilosophers.NextAct.fold
+                 (DiningPhilosophers.Theory (Fin 5) DPc)
+                 (DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 5) DPc))
+                 (Fin 5) DPc)
+  (inv := fun th st => DiningPhilosophers.ExclusiveAccess th st)
+
+#veil_pack_model Dining12
+  (label := DiningPhilosophers.State.Label)
+  (dom := DiningPhilosophers.State.Label.toDomain (Fin 12) DPc)
+  (cod := DiningPhilosophers.State.Label.toCodomain (Fin 12) DPc)
+  (state := DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 12) DPc))
+  (init := DiningPhilosophers.initializer.ext.extracted
+             (DiningPhilosophers.Theory (Fin 12) DPc)
+             (DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 12) DPc))
+             (Fin 12) DPc)
+  (nextFold := DiningPhilosophers.NextAct.fold
+                 (DiningPhilosophers.Theory (Fin 12) DPc)
+                 (DiningPhilosophers.State (DiningPhilosophers.FieldConcreteType (Fin 12) DPc))
+                 (Fin 12) DPc)
+  (inv := fun th st => DiningPhilosophers.ExclusiveAccess th st)
+
+-- 4. AWSDnsRace (`AWSBuggy`: violation at step 13 → `Packed2`)
+abbrev AwsPc := AWSDnsRace.EnactorPC_IndT
+
+#veil_pack_model AwsBuggy
+  (label := AWSDnsRace.State.Label)
+  (dom := AWSDnsRace.State.Label.toDomain (Fin 2) AwsPc)
+  (cod := AWSDnsRace.State.Label.toCodomain (Fin 2) AwsPc)
+  (state := AWSDnsRace.State (AWSDnsRace.FieldConcreteType (Fin 2) AwsPc))
+  (init := AWSDnsRace.initializer.ext.extracted
+             (AWSDnsRace.Theory (Fin 2) AwsPc)
+             (AWSDnsRace.State (AWSDnsRace.FieldConcreteType (Fin 2) AwsPc))
+             (Fin 2) AwsPc)
+  (nextFold := AWSDnsRace.NextAct.fold
+                 (AWSDnsRace.Theory (Fin 2) AwsPc)
+                 (AWSDnsRace.State (AWSDnsRace.FieldConcreteType (Fin 2) AwsPc))
+                 (Fin 2) AwsPc)
+  (inv := fun th st => AWSDnsRace.DnsConsistent th st)
+
 @[noinline] def timeIO {α : Type} (act : IO α) : IO (α × Float) := do
   let t0 ← IO.monoNanosNow
   let r ← act
@@ -136,31 +175,75 @@ def fmtF (x : Float) (dec : Nat := 2) : String :=
   let pad := String.ofList (List.replicate (dec - fracStr.length) '0')
   s!"{whole}.{pad}{fracStr}"
 
-def main : IO Unit := do
-  let envMax := match ← IO.getEnv "VEIL_BENCH_MAX" with
-    | some s => s.toNat?.getD 0
-    | none => 0
+def runTpcBenches (envMax : Nat) : IO Unit := do
   let tpc3Ctx : Tpc3.Ctx := ⟨{}, (Veil.Enumeration.allValues (α := TwoPhaseCommit.Label (Fin 3) RMSt TMSt)).toArray⟩
   let tpc5Ctx : Tpc5.Ctx := ⟨{}, (Veil.Enumeration.allValues (α := TwoPhaseCommit.Label (Fin 5) RMSt TMSt)).toArray⟩
   let tpc8Ctx : Tpc8.Ctx := ⟨{}, (Veil.Enumeration.allValues (α := TwoPhaseCommit.Label (Fin 8) RMSt TMSt)).toArray⟩
-  let g22Ctx : German22.Ctx := ⟨{ initData := 0 }, (Veil.Enumeration.allValues (α := GermanCacheCoherence.Label GCache GMsg (Fin 2) (Fin 2))).toArray⟩
-  let g33Ctx : German33.Ctx := ⟨{ initData := 0 }, (Veil.Enumeration.allValues (α := GermanCacheCoherence.Label GCache GMsg (Fin 3) (Fin 3))).toArray⟩
-
   let (r3, ms3) ← timePure fun () => runPacked1Seq tpc3Ctx envMax 12
   let (r5, ms5) ← timePure fun () => runPacked1Seq tpc5Ctx envMax 16
   let (r8s, ms8s) ← timePure fun () => runPacked1Seq tpc8Ctx envMax 22
   let (r8p, ms8p) ← timeIO (runPacked1Par tpc8Ctx envMax 19)
-  let (rg22, msg22) ← timePure fun () => runPacked1Seq g22Ctx envMax 16
-  let (rg33s, msg33s) ← timePure fun () => runPacked2Seq g33Ctx (1000000 + envMax) 21
-  let (rg33p, msg33p) ← timeIO (runPacked2Par g33Ctx (1000000 + envMax) 18)
-
   IO.println s!"tpc3     1t: states={r3.states} safe={r3.safe} {fmtF ms3} ms"
   IO.println s!"tpc5     1t: states={r5.states} safe={r5.safe} {fmtF ms5} ms"
   IO.println s!"tpc8     1t: states={r8s.states} safe={r8s.safe} {fmtF ms8s} ms ({fmtF (ms8s * 1e6 / r8s.states.toFloat)} ns/st)"
   IO.println s!"tpc8     8t: states={r8p.states} safe={r8p.safe} {fmtF ms8p} ms ({fmtF (ms8p * 1e6 / r8p.states.toFloat)} ns/st)"
+
+def runGermanBenches (envMax : Nat) : IO Unit := do
+  let g22Ctx : German22.Ctx := ⟨{ initData := 0 }, (Veil.Enumeration.allValues (α := GermanCacheCoherence.Label GCache GMsg (Fin 2) (Fin 2))).toArray⟩
+  let g33Ctx : German33.Ctx := ⟨{ initData := 0 }, (Veil.Enumeration.allValues (α := GermanCacheCoherence.Label GCache GMsg (Fin 3) (Fin 3))).toArray⟩
+  let (rg22, msg22) ← timePure fun () => runPacked1Seq g22Ctx envMax 16
+  let (rg33s, msg33s) ← timePure fun () => runPacked2Seq g33Ctx (1000000 + envMax) 21
+  let (rg33p, msg33p) ← timeIO (runPacked2Par g33Ctx (1000000 + envMax) 18)
   IO.println s!"german22 1t: states={rg22.states} safe={rg22.safe} {fmtF msg22} ms"
   IO.println s!"german33 1t: states={rg33s.states} safe={rg33s.safe} capped={rg33s.capped} {fmtF msg33s} ms ({fmtF (msg33s * 1e6 / rg33s.states.toFloat)} ns/st)"
   IO.println s!"german33 8t: states={rg33p.states} safe={rg33p.safe} capped={rg33p.capped} {fmtF msg33p} ms ({fmtF (msg33p * 1e6 / rg33p.states.toFloat)} ns/st)"
+
+def runDiningBenches (envMax : Nat) : IO Unit := do
+  let d5Th : DiningPhilosophers.Theory (Fin 5) DPc :=
+    { succ := fun p => p + 1, pred := fun p => p - 1, ph := fun k => ⟨(k - 1) % 5, Nat.mod_lt _ (by decide)⟩ }
+  let d12Th : DiningPhilosophers.Theory (Fin 12) DPc :=
+    { succ := fun p => p + 1, pred := fun p => p - 1, ph := fun k => ⟨(k - 1) % 12, Nat.mod_lt _ (by decide)⟩ }
+  let d5Ctx : Dining5.Ctx := ⟨d5Th, (Veil.Enumeration.allValues (α := DiningPhilosophers.Label (Fin 5) DPc)).toArray⟩
+  let d12Ctx : Dining12.Ctx := ⟨d12Th, (Veil.Enumeration.allValues (α := DiningPhilosophers.Label (Fin 12) DPc)).toArray⟩
+  let (rd5, msd5) ← timePure fun () => runPacked1Seq d5Ctx envMax 10
+  let (rd12, msd12) ← timePure fun () => runPacked2Seq d12Ctx envMax 15
+  IO.println s!"dining5  1t: states={rd5.states} safe={rd5.safe} {fmtF msd5} ms"
+  IO.println s!"dining12 1t: states={rd12.states} safe={rd12.safe} {fmtF msd12} ms"
+
+def runAwsBenches (envMax : Nat) : IO Unit := do
+  let th : AWSDnsRace.Theory (Fin 2) AwsPc := { max_plan := 3, plan_age_threshold := 2 }
+  let awsCtx : AwsBuggy.Ctx := ⟨th,
+    (Veil.Enumeration.allValues (α := AWSDnsRace.Label (Fin 2) AwsPc)).toArray⟩
+  let (raws, msaws) ← timePure fun () => runPacked1Seq awsCtx envMax 16
+  let (tr?, msTrace) ← timePure fun () => AwsBuggy.reconstructTrace awsCtx raws
+  let traceInfo ← match tr? with
+    | none => throw <| IO.userError "FAIL: AwsBuggy counterexample trace reconstruction returned none"
+    | some tr =>
+      let sys :=
+        letI : Veil.LogSwitch := ⟨false⟩
+        AWSDnsRace.enumerableTransitionSystem (Fin 2) AwsPc th
+      let initOk := sys.initStates.contains tr.initialState
+      let mut cur := tr.initialState
+      let mut allStepsOk := true
+      for st in tr.steps do
+        let succs := (sys.tr th cur).successes
+        let stepOk := succs.any fun (lbl, s') => lbl == st.transitionLabel && s' == st.nextState
+        if !stepOk then allStepsOk := false
+        cur := st.nextState
+      let invViolated := !decide (AWSDnsRace.DnsConsistent th cur)
+      if !initOk || !allStepsOk || !invViolated || tr.steps.size != 13 then
+        throw <| IO.userError s!"FAIL: invalid AwsBuggy trace (initOk={initOk}, allStepsOk={allStepsOk}, invViolated={invViolated}, steps={tr.steps.size})"
+      pure s!"trace_steps={tr.steps.size} valid=true inv_violated={invViolated} trace_ms={fmtF msTrace}"
+  IO.println s!"awsbuggy 1t: states={raws.states} safe={raws.safe} levels={raws.levels} {fmtF msaws} ms ({traceInfo})"
+
+def main : IO Unit := do
+  let envMax := match ← IO.getEnv "VEIL_BENCH_MAX" with
+    | some s => s.toNat?.getD 0
+    | none => 0
+  runTpcBenches envMax
+  runGermanBenches envMax
+  runDiningBenches envMax
+  runAwsBenches envMax
 
 end Benchmarks.AutoPackedBench
 

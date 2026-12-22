@@ -2,19 +2,29 @@ module
 
 public import Veil.Core.Tools.ModelChecker.Packed.Word
 public import Veil.Core.Tools.ModelChecker.Packed.FlatSet
+public import Std.Data.HashMap
 
 /-!
 # Typeclass-Specialized 1-Thread and 8-Thread Sharded Packed BFS Engine (`Packed1`, `Packed2`)
 
 Pure Lean 4, zero `unsafe`, zero `@[implemented_by]`, strictly 3 axioms.
 Using `Packed1Model` / `Packed2Model` typeclasses guarantees Lean's specializer
-monomorphizes `expand`, `checkInv`, and `emit` completely to unboxed `uint64_t`
+monomorphizes `expand`, `checkInv`, `checkTerm`, and `emit` completely to unboxed `uint64_t`
 registers — zero `lean_box_uint64`, zero `lean_apply_*`, zero closure allocations.
+
+Counterexample shortest-path reconstruction (`reconstructPacked1Path`, `reconstructPacked2Path`)
+runs ONLY when a violation is detected, adding zero overhead to the SAFE hot path.
 -/
 
 @[expose] public section
 
 namespace Veil.ModelChecker.Packed
+
+/-- Kind of violation detected by packed BFS. -/
+inductive PackedViolationKind where
+  | safety
+  | deadlock
+  deriving Repr, Inhabited, DecidableEq
 
 /-- Result of packed BFS exploration. -/
 structure PackedResult where
@@ -22,6 +32,10 @@ structure PackedResult where
   safe      : Bool
   capped    : Bool
   levels    : Nat
+  cancelled : Bool := false
+  violKind  : Option PackedViolationKind := none
+  violW0    : UInt64 := 0
+  violW1    : UInt64 := 0
   deriving Repr, Inhabited
 
 /-! ## `Packed1` (≤ 62-bit) Typeclass & Engine -/
@@ -29,31 +43,36 @@ structure PackedResult where
 class Packed1Model (Ctx : Type) where
   initStates : Ctx → Array UInt64
   checkInv   : Ctx → UInt64 → Bool
+  checkTerm  : Ctx → UInt64 → Bool := fun _ _ => true
   expand     : {α : Type} → (α → UInt64 → α) → Ctx → UInt64 → α → α
 
 structure Seq1State (Ctx : Type) where
-  seen      : FlatPacked1Set
-  next      : Array Nat
-  ctx       : Ctx
-  maxStates : Nat
-  viol      : Bool
-  capped    : Bool
+  seen         : FlatPacked1Set
+  next         : Array Nat
+  ctx          : Ctx
+  maxStates    : Nat
+  viol         : Bool
+  violDeadlock : Bool
+  violW        : UInt64
+  hadSucc      : Bool
+  capped       : Bool
 
 @[inline] def emitSeq1 {Ctx : Type} [Packed1Model Ctx] (st : Seq1State Ctx) (w : UInt64) : Seq1State Ctx :=
   if st.viol || st.capped then st
-  else if st.seen.contains w then st
+  else if st.seen.contains w then
+    if st.hadSucc then st else { st with hadSucc := true }
   else
-    let ⟨seen, next, ctx, maxStates, _, _⟩ := st
+    let ⟨seen, next, ctx, maxStates, _, _, _, _, _⟩ := st
     let (seen', added) := seen.insert w
     if added then
       if !Packed1Model.checkInv ctx w then
-        { seen := seen', next, ctx, maxStates, viol := true, capped := false }
+        { seen := seen', next, ctx, maxStates, viol := true, violDeadlock := false, violW := w, hadSucc := true, capped := false }
       else if maxStates > 0 && seen'.count >= maxStates then
-        { seen := seen', next := next.push w.toNat, ctx, maxStates, viol := false, capped := true }
+        { seen := seen', next := next.push w.toNat, ctx, maxStates, viol := false, violDeadlock := false, violW := 0, hadSucc := true, capped := true }
       else
-        { seen := seen', next := next.push w.toNat, ctx, maxStates, viol := false, capped := false }
+        { seen := seen', next := next.push w.toNat, ctx, maxStates, viol := false, violDeadlock := false, violW := 0, hadSucc := true, capped := false }
     else
-      { seen := seen', next, ctx, maxStates, viol := false, capped := false }
+      { seen := seen', next, ctx, maxStates, viol := false, violDeadlock := false, violW := 0, hadSucc := true, capped := false }
 
 @[specialize] def expandLevelSeq1 {Ctx : Type} [Packed1Model Ctx]
     (cur : Array Nat) (rem i : Nat) (st : Seq1State Ctx) : Seq1State Ctx :=
@@ -64,8 +83,13 @@ structure Seq1State (Ctx : Type) where
       if st.viol || st.capped then st
       else
         let w := cur[i].toUInt64
-        let st' := Packed1Model.expand emitSeq1 st.ctx w st
-        expandLevelSeq1 cur rem' (i + 1) st'
+        let isTerm := Packed1Model.checkTerm st.ctx w
+        let st0 := if isTerm then st else { st with hadSucc := false }
+        let st' := Packed1Model.expand emitSeq1 st0.ctx w st0
+        if !isTerm && !st'.viol && !st'.hadSucc then
+          { st' with viol := true, violDeadlock := true, violW := w }
+        else
+          expandLevelSeq1 cur rem' (i + 1) st'
     else st
 
 @[specialize] def runPacked1Seq {Ctx : Type} [Packed1Model Ctx]
@@ -81,10 +105,11 @@ structure Seq1State (Ctx : Type) where
   let st0 := seedInit init.size 0 {
     seen := FlatPacked1Set.empty initPow2
     next := Array.mkEmpty 1024
-    ctx, maxStates, viol := false, capped := false
+    ctx, maxStates, viol := false, violDeadlock := false, violW := 0, hadSucc := true, capped := false
   }
   if st0.viol then
-    { states := st0.seen.count, safe := false, capped := false, levels := 0 }
+    { states := st0.seen.count, safe := false, capped := false, levels := 0,
+      violKind := some .safety, violW0 := st0.violW }
   else if st0.capped then
     { states := st0.seen.count, safe := true, capped := true, levels := 0 }
   else
@@ -96,10 +121,16 @@ structure Seq1State (Ctx : Type) where
           { states := seen.count, safe := true, capped := false, levels := lvl }
         else
           let res := expandLevelSeq1 cur cur.size 0 {
-            seen, next := next.shrink 0, ctx, maxStates, viol := false, capped := false
+            seen, next := next.shrink 0, ctx, maxStates,
+            viol := false, violDeadlock := false, violW := 0, hadSucc := true, capped := false
           }
           if res.viol then
-            { states := res.seen.count, safe := false, capped := false, levels := lvl + 1 }
+            if res.violDeadlock then
+              { states := res.seen.count, safe := false, capped := false, levels := lvl,
+                violKind := some .deadlock, violW0 := res.violW }
+            else
+              { states := res.seen.count, safe := false, capped := false, levels := lvl + 1,
+                violKind := some .safety, violW0 := res.violW }
           else if res.capped then
             { states := res.seen.count, safe := true, capped := true, levels := lvl + 1 }
           else
@@ -138,6 +169,10 @@ structure Par1ExpState where
   b6 : Array Nat
   b7 : Array Nat
 
+@[inline] def Par1ExpState.totalLen (st : Par1ExpState) : Nat :=
+  st.b0.size + st.b1.size + st.b2.size + st.b3.size +
+  st.b4.size + st.b5.size + st.b6.size + st.b7.size
+
 @[inline] def emitPar1 (acc : Par1ExpState) (w : UInt64) : Par1ExpState :=
   let ⟨b0, b1, b2, b3, b4, b5, b6, b7⟩ := acc
   let dst := (mix64 w) &&& 7
@@ -152,68 +187,78 @@ structure Par1ExpState where
   else { b0, b1, b2, b3, b4, b5, b6, b7 := b7.push wn }
 
 @[inline] def expandShardFrontier1 {Ctx : Type} [Packed1Model Ctx]
-    (ctx : @& Ctx) (myFrontier : Array Nat) : Buckets1_8 :=
-  let rec go (rem i : Nat) (st : Par1ExpState) : Par1ExpState :=
+    (ctx : @& Ctx) (myFrontier : Array Nat) : Buckets1_8 × Bool × UInt64 :=
+  let rec go (rem i : Nat) (st : Par1ExpState) : Par1ExpState × Bool × UInt64 :=
     match rem with
-    | 0 => st
+    | 0 => (st, false, 0)
     | rem' + 1 =>
       if hi : i < myFrontier.size then
         let w := myFrontier[i].toUInt64
-        let st' := Packed1Model.expand emitPar1 ctx w st
-        go rem' (i + 1) st'
-      else st
+        if Packed1Model.checkTerm ctx w then
+          let st' := Packed1Model.expand emitPar1 ctx w st
+          go rem' (i + 1) st'
+        else
+          let prevLen := st.totalLen
+          let st' := Packed1Model.expand emitPar1 ctx w st
+          if st'.totalLen == prevLen then
+            (st', true, w)
+          else
+            go rem' (i + 1) st'
+      else (st, false, 0)
   let init : Par1ExpState := {
     b0 := Array.mkEmpty 256, b1 := Array.mkEmpty 256, b2 := Array.mkEmpty 256, b3 := Array.mkEmpty 256,
     b4 := Array.mkEmpty 256, b5 := Array.mkEmpty 256, b6 := Array.mkEmpty 256, b7 := Array.mkEmpty 256
   }
-  let res := go myFrontier.size 0 init
-  { b0 := res.b0, b1 := res.b1, b2 := res.b2, b3 := res.b3,
-    b4 := res.b4, b5 := res.b5, b6 := res.b6, b7 := res.b7 }
+  let (res, dl, dlW) := go myFrontier.size 0 init
+  ({ b0 := res.b0, b1 := res.b1, b2 := res.b2, b3 := res.b3,
+     b4 := res.b4, b5 := res.b5, b6 := res.b6, b7 := res.b7 }, dl, dlW)
 
 @[inline] def dedupShardIncoming1 {Ctx : Type} [Packed1Model Ctx]
     (ctx : @& Ctx) (incoming : Array (Array Nat)) (myShard : FlatPacked1Set) :
-    FlatPacked1Set × Array Nat × Bool :=
-  let rec goArr (arr : Array Nat) (rem i : Nat) (sh : FlatPacked1Set) (nxt : Array Nat) (viol : Bool) :
-      FlatPacked1Set × Array Nat × Bool :=
+    FlatPacked1Set × Array Nat × Bool × UInt64 :=
+  let rec goArr (arr : Array Nat) (rem i : Nat) (sh : FlatPacked1Set) (nxt : Array Nat)
+      (viol : Bool) (violW : UInt64) : FlatPacked1Set × Array Nat × Bool × UInt64 :=
     match rem with
-    | 0 => (sh, nxt, viol)
+    | 0 => (sh, nxt, viol, violW)
     | rem' + 1 =>
-      if viol then (sh, nxt, true)
+      if viol then (sh, nxt, true, violW)
       else if hi : i < arr.size then
         let w := arr[i].toUInt64
         if sh.contains w then
-          goArr arr rem' (i + 1) sh nxt false
+          goArr arr rem' (i + 1) sh nxt false 0
         else
           let (sh', added) := sh.insert w
           if added then
             if !Packed1Model.checkInv ctx w then
-              (sh', nxt, true)
+              (sh', nxt, true, w)
             else
-              goArr arr rem' (i + 1) sh' (nxt.push w.toNat) false
+              goArr arr rem' (i + 1) sh' (nxt.push w.toNat) false 0
           else
-            goArr arr rem' (i + 1) sh' nxt false
-      else (sh, nxt, viol)
-  let rec goTid (rem tid : Nat) (sh : FlatPacked1Set) (nxt : Array Nat) (viol : Bool) :
-      FlatPacked1Set × Array Nat × Bool :=
+            goArr arr rem' (i + 1) sh' nxt false 0
+      else (sh, nxt, viol, violW)
+  let rec goTid (rem tid : Nat) (sh : FlatPacked1Set) (nxt : Array Nat)
+      (viol : Bool) (violW : UInt64) : FlatPacked1Set × Array Nat × Bool × UInt64 :=
     match rem with
-    | 0 => (sh, nxt, viol)
+    | 0 => (sh, nxt, viol, violW)
     | rem' + 1 =>
-      if viol then (sh, nxt, true)
+      if viol then (sh, nxt, true, violW)
       else if htid : tid < incoming.size then
         let arr := incoming[tid]
-        let (sh', nxt', v') := goArr arr arr.size 0 sh nxt false
-        goTid rem' (tid + 1) sh' nxt' v'
-      else (sh, nxt, viol)
-  goTid incoming.size 0 myShard (Array.mkEmpty 1024) false
+        let (sh', nxt', v', vw') := goArr arr arr.size 0 sh nxt false 0
+        goTid rem' (tid + 1) sh' nxt' v' vw'
+      else (sh, nxt, viol, violW)
+  goTid incoming.size 0 myShard (Array.mkEmpty 1024) false 0
 
 structure Worker1Refs where
   shard    : IO.Ref FlatPacked1Set
   frontier : IO.Ref (Array Nat)
   buckets  : IO.Ref Buckets1_8
   viol     : IO.Ref Bool
+  violW    : IO.Ref UInt64
 
 @[inline] def runPacked1Par {Ctx : Type} [Packed1Model Ctx]
-    (ctx : Ctx) (maxStates : Nat := 0) (initShardPow2 : Nat := 14) : IO PackedResult := do
+    (ctx : Ctx) (maxStates : Nat := 0) (initShardPow2 : Nat := 14)
+    (cancelToken? : Option IO.CancelToken := none) : IO PackedResult := do
   let numShards := 8
   let mut workers : Array Worker1Refs := Array.mkEmpty numShards
   for _ in [:numShards] do
@@ -222,11 +267,16 @@ structure Worker1Refs where
       frontier := ← IO.mkRef #[]
       buckets  := ← IO.mkRef Buckets1_8.empty
       viol     := ← IO.mkRef false
+      violW    := ← IO.mkRef 0
     }
   let mut violation := false
+  let mut violKind? : Option PackedViolationKind := none
+  let mut violW : UInt64 := 0
   for w in Packed1Model.initStates ctx do
-    if !Packed1Model.checkInv ctx w then
+    if !violation && !Packed1Model.checkInv ctx w then
       violation := true
+      violKind? := some .safety
+      violW := w
     let s := ((mix64 w) &&& 7).toNat
     if let some wk := workers[s]? then
       let sh ← wk.shard.swap (FlatPacked1Set.empty 1)
@@ -238,11 +288,17 @@ structure Worker1Refs where
   if violation then
     let mut tot := 0
     for wk in workers do tot := tot + (← wk.shard.get).count
-    return { states := tot, safe := false, capped := false, levels := 0 }
+    return { states := tot, safe := false, capped := false, levels := 0,
+             violKind := violKind?, violW0 := violW }
   let mut level := 0
   let mut capped := false
+  let mut cancelled := false
   let allBucketRefs := workers.map (·.buckets)
   for _ in [:1000000] do
+    if let some tk := cancelToken? then
+      if ← tk.isSet then
+        cancelled := true
+        break
     let mut totalFrontier := 0
     let mut totalSeen := 0
     for wk in workers do
@@ -256,11 +312,19 @@ structure Worker1Refs where
     for wk in workers do
       let t ← IO.asTask (prio := .dedicated) do
         let myFrontier ← wk.frontier.swap #[]
-        let bs := expandShardFrontier1 ctx myFrontier
+        let (bs, dl, dlW) := expandShardFrontier1 ctx myFrontier
         wk.buckets.set bs
+        wk.viol.set dl
+        wk.violW.set dlW
       expTasks := expTasks.push t
     for t in expTasks do
       let _ ← IO.ofExcept (← IO.wait t)
+    for wk in workers do
+      if !violation && (← wk.viol.get) then
+        violation := true
+        violKind? := some .deadlock
+        violW := ← wk.violW.get
+    if violation then break
     let mut dedupTasks : Array (Task (Except IO.Error Unit)) := Array.mkEmpty numShards
     let mut sIdx := 0
     for wk in workers do
@@ -271,28 +335,113 @@ structure Worker1Refs where
           let bs ← bRef.get
           incoming := incoming.push (bs.get s)
         let myShard ← wk.shard.swap (FlatPacked1Set.empty 1)
-        let (sh', nf, v) := dedupShardIncoming1 ctx incoming myShard
+        let (sh', nf, v, vw) := dedupShardIncoming1 ctx incoming myShard
         wk.shard.set sh'
         wk.frontier.set nf
         wk.viol.set v
+        wk.violW.set vw
       dedupTasks := dedupTasks.push t
       sIdx := sIdx + 1
     for t in dedupTasks do
       let _ ← IO.ofExcept (← IO.wait t)
     for wk in workers do
-      if ← wk.viol.get then violation := true
-    if violation then break
+      if !violation && (← wk.viol.get) then
+        violation := true
+        violKind? := some .safety
+        violW := ← wk.violW.get
+    if violation then
+      level := level + 1
+      break
     level := level + 1
   let mut total := 0
   for wk in workers do
     total := total + (← wk.shard.get).count
-  return { states := total, safe := !violation, capped, levels := level }
+  return { states := total, safe := !violation, capped, levels := level, cancelled,
+           violKind := violKind?, violW0 := violW }
+
+/-! ## Violation-Only Shortest-Path Reconstruction for `Packed1` (Zero Cost on SAFE Path) -/
+
+structure Trace1Acc where
+  parent : Std.HashMap UInt64 (Option UInt64)
+  next   : Array UInt64
+  src    : UInt64
+  target : UInt64
+  found  : Bool
+
+@[inline] def emitTrace1 (acc : Trace1Acc) (w : UInt64) : Trace1Acc :=
+  if acc.found then acc
+  else if acc.parent.contains w then acc
+  else
+    let ⟨parent, next, src, target, _⟩ := acc
+    let parent' := parent.insert w (some src)
+    if w == target then
+      { parent := parent', next, src, target, found := true }
+    else
+      { parent := parent', next := next.push w, src, target, found := false }
+
+/-- Reconstruct a shortest packed-state path `#[w_0, w_1, ..., target]` from an initial state
+    to `target` (within `maxDepth` transitions). Called ONLY after a violation is detected. -/
+@[specialize] def reconstructPacked1Path {Ctx : Type} [Packed1Model Ctx]
+    (ctx : Ctx) (target : UInt64) (maxDepth : Nat) : Option (Array UInt64) :=
+  let init := Packed1Model.initStates ctx
+  let rec seedInit (rem i : Nat) (parent : Std.HashMap UInt64 (Option UInt64))
+      (cur : Array UInt64) (found : Bool) : Std.HashMap UInt64 (Option UInt64) × Array UInt64 × Bool :=
+    match rem with
+    | 0 => (parent, cur, found)
+    | rem' + 1 =>
+      if hi : i < init.size then
+        let w := init[i]
+        if parent.contains w then
+          seedInit rem' (i + 1) parent cur found
+        else
+          let parent' := parent.insert w none
+          if w == target then
+            (parent', cur, true)
+          else
+            seedInit rem' (i + 1) parent' (cur.push w) found
+      else (parent, cur, found)
+  let (parent0, cur0, found0) := seedInit init.size 0 {} (Array.mkEmpty init.size) false
+  let backtrack (parent : Std.HashMap UInt64 (Option UInt64)) : Array UInt64 :=
+    let rec go (fuel : Nat) (cur : UInt64) (rev : Array UInt64) : Array UInt64 :=
+      match fuel with
+      | 0 => rev.reverse
+      | fuel' + 1 =>
+        match parent.get? cur with
+        | some (some p) => go fuel' p (rev.push p)
+        | _ => rev.reverse
+    go (maxDepth + 1) target #[target]
+  if found0 then
+    some #[target]
+  else
+    let rec expandCur (cur : Array UInt64) (rem i : Nat) (acc : Trace1Acc) : Trace1Acc :=
+      match rem with
+      | 0 => acc
+      | rem' + 1 =>
+        if acc.found then acc
+        else if hi : i < cur.size then
+          let w := cur[i]
+          let acc' := Packed1Model.expand emitTrace1 ctx w { acc with src := w }
+          expandCur cur rem' (i + 1) acc'
+        else acc
+    let rec bfs (fuel : Nat) (parent : Std.HashMap UInt64 (Option UInt64)) (cur : Array UInt64) : Option (Array UInt64) :=
+      match fuel with
+      | 0 => none
+      | fuel' + 1 =>
+        if cur.isEmpty then none
+        else
+          let res := expandCur cur cur.size 0 { parent, next := Array.mkEmpty 256, src := 0, target, found := false }
+          if res.found then
+            some (backtrack res.parent)
+          else
+            bfs fuel' res.parent res.next
+    bfs maxDepth parent0 cur0
 
 /-! ## `Packed2` (≤ 124-bit, SoA 2-lane) Typeclass & Engine -/
 
 class Packed2Model (Ctx : Type) where
   initStates : Ctx → Array Packed2
   checkInv   : Ctx → UInt64 → UInt64 → Bool
+  checkTerm  : Ctx → UInt64 → UInt64 → Bool := fun _ _ _ => true
   expand     : {α : Type} → (α → UInt64 → UInt64 → α) → Ctx → UInt64 → UInt64 → α → α
 
 structure Frontier2 where
@@ -317,28 +466,33 @@ namespace Frontier2
 end Frontier2
 
 structure Seq2State (Ctx : Type) where
-  seen      : FlatPacked2Set
-  next      : Frontier2
-  ctx       : Ctx
-  maxStates : Nat
-  viol      : Bool
-  capped    : Bool
+  seen         : FlatPacked2Set
+  next         : Frontier2
+  ctx          : Ctx
+  maxStates    : Nat
+  viol         : Bool
+  violDeadlock : Bool
+  violW0       : UInt64
+  violW1       : UInt64
+  hadSucc      : Bool
+  capped       : Bool
 
 @[inline] def emitSeq2 {Ctx : Type} [Packed2Model Ctx] (st : Seq2State Ctx) (w0 w1 : UInt64) : Seq2State Ctx :=
   if st.viol || st.capped then st
-  else if st.seen.contains w0 w1 then st
+  else if st.seen.contains w0 w1 then
+    if st.hadSucc then st else { st with hadSucc := true }
   else
-    let ⟨seen, next, ctx, maxStates, _, _⟩ := st
+    let ⟨seen, next, ctx, maxStates, _, _, _, _, _, _⟩ := st
     let (seen', added) := seen.insert w0 w1
     if added then
       if !Packed2Model.checkInv ctx w0 w1 then
-        { seen := seen', next, ctx, maxStates, viol := true, capped := false }
+        { seen := seen', next, ctx, maxStates, viol := true, violDeadlock := false, violW0 := w0, violW1 := w1, hadSucc := true, capped := false }
       else if maxStates > 0 && seen'.count >= maxStates then
-        { seen := seen', next := next.push w0 w1, ctx, maxStates, viol := false, capped := true }
+        { seen := seen', next := next.push w0 w1, ctx, maxStates, viol := false, violDeadlock := false, violW0 := 0, violW1 := 0, hadSucc := true, capped := true }
       else
-        { seen := seen', next := next.push w0 w1, ctx, maxStates, viol := false, capped := false }
+        { seen := seen', next := next.push w0 w1, ctx, maxStates, viol := false, violDeadlock := false, violW0 := 0, violW1 := 0, hadSucc := true, capped := false }
     else
-      { seen := seen', next, ctx, maxStates, viol := false, capped := false }
+      { seen := seen', next, ctx, maxStates, viol := false, violDeadlock := false, violW0 := 0, violW1 := 0, hadSucc := true, capped := false }
 
 @[specialize] def expandLevelSeq2 {Ctx : Type} [Packed2Model Ctx]
     (cur : Frontier2) (rem i : Nat) (st : Seq2State Ctx) : Seq2State Ctx :=
@@ -351,8 +505,13 @@ structure Seq2State (Ctx : Type) where
         else
           let w0 := cur.f0[i].toUInt64
           let w1 := cur.f1[i].toUInt64
-          let st' := Packed2Model.expand emitSeq2 st.ctx w0 w1 st
-          expandLevelSeq2 cur rem' (i + 1) st'
+          let isTerm := Packed2Model.checkTerm st.ctx w0 w1
+          let st0 := if isTerm then st else { st with hadSucc := false }
+          let st' := Packed2Model.expand emitSeq2 st0.ctx w0 w1 st0
+          if !isTerm && !st'.viol && !st'.hadSucc then
+            { st' with viol := true, violDeadlock := true, violW0 := w0, violW1 := w1 }
+          else
+            expandLevelSeq2 cur rem' (i + 1) st'
       else st
     else st
 
@@ -370,10 +529,11 @@ structure Seq2State (Ctx : Type) where
   let st0 := seedInit init.size 0 {
     seen := FlatPacked2Set.empty initPow2
     next := Frontier2.empty 1024
-    ctx, maxStates, viol := false, capped := false
+    ctx, maxStates, viol := false, violDeadlock := false, violW0 := 0, violW1 := 0, hadSucc := true, capped := false
   }
   if st0.viol then
-    { states := st0.seen.count, safe := false, capped := false, levels := 0 }
+    { states := st0.seen.count, safe := false, capped := false, levels := 0,
+      violKind := some .safety, violW0 := st0.violW0, violW1 := st0.violW1 }
   else if st0.capped then
     { states := st0.seen.count, safe := true, capped := true, levels := 0 }
   else
@@ -385,10 +545,16 @@ structure Seq2State (Ctx : Type) where
           { states := seen.count, safe := true, capped := false, levels := lvl }
         else
           let res := expandLevelSeq2 cur cur.size 0 {
-            seen, next := next.shrink0, ctx, maxStates, viol := false, capped := false
+            seen, next := next.shrink0, ctx, maxStates,
+            viol := false, violDeadlock := false, violW0 := 0, violW1 := 0, hadSucc := true, capped := false
           }
           if res.viol then
-            { states := res.seen.count, safe := false, capped := false, levels := lvl + 1 }
+            if res.violDeadlock then
+              { states := res.seen.count, safe := false, capped := false, levels := lvl,
+                violKind := some .deadlock, violW0 := res.violW0, violW1 := res.violW1 }
+            else
+              { states := res.seen.count, safe := false, capped := false, levels := lvl + 1,
+                violKind := some .safety, violW0 := res.violW0, violW1 := res.violW1 }
           else if res.capped then
             { states := res.seen.count, safe := true, capped := true, levels := lvl + 1 }
           else
@@ -427,6 +593,10 @@ structure Par2ExpState where
   b6 : Frontier2
   b7 : Frontier2
 
+@[inline] def Par2ExpState.totalLen (st : Par2ExpState) : Nat :=
+  st.b0.size + st.b1.size + st.b2.size + st.b3.size +
+  st.b4.size + st.b5.size + st.b6.size + st.b7.size
+
 @[inline] def emitPar2 (acc : Par2ExpState) (w0 w1 : UInt64) : Par2ExpState :=
   let ⟨b0, b1, b2, b3, b4, b5, b6, b7⟩ := acc
   let dst := (mix64 (w0 ^^^ mix64 w1)) &&& 7
@@ -440,74 +610,85 @@ structure Par2ExpState where
   else { b0, b1, b2, b3, b4, b5, b6, b7 := b7.push w0 w1 }
 
 @[inline] def expandShardFrontier2 {Ctx : Type} [Packed2Model Ctx]
-    (ctx : @& Ctx) (myFrontier : Frontier2) : Buckets2_8 :=
-  let rec go (rem i : Nat) (st : Par2ExpState) : Par2ExpState :=
+    (ctx : @& Ctx) (myFrontier : Frontier2) : Buckets2_8 × Bool × UInt64 × UInt64 :=
+  let rec go (rem i : Nat) (st : Par2ExpState) : Par2ExpState × Bool × UInt64 × UInt64 :=
     match rem with
-    | 0 => st
+    | 0 => (st, false, 0, 0)
     | rem' + 1 =>
       if h0 : i < myFrontier.f0.size then
         if h1 : i < myFrontier.f1.size then
           let w0 := myFrontier.f0[i].toUInt64
           let w1 := myFrontier.f1[i].toUInt64
-          let st' := Packed2Model.expand emitPar2 ctx w0 w1 st
-          go rem' (i + 1) st'
-        else st
-      else st
+          if Packed2Model.checkTerm ctx w0 w1 then
+            let st' := Packed2Model.expand emitPar2 ctx w0 w1 st
+            go rem' (i + 1) st'
+          else
+            let prevLen := st.totalLen
+            let st' := Packed2Model.expand emitPar2 ctx w0 w1 st
+            if st'.totalLen == prevLen then
+              (st', true, w0, w1)
+            else
+              go rem' (i + 1) st'
+        else (st, false, 0, 0)
+      else (st, false, 0, 0)
   let init : Par2ExpState := {
     b0 := Frontier2.empty 256, b1 := Frontier2.empty 256, b2 := Frontier2.empty 256, b3 := Frontier2.empty 256,
     b4 := Frontier2.empty 256, b5 := Frontier2.empty 256, b6 := Frontier2.empty 256, b7 := Frontier2.empty 256
   }
-  let res := go myFrontier.size 0 init
-  { b0 := res.b0, b1 := res.b1, b2 := res.b2, b3 := res.b3,
-    b4 := res.b4, b5 := res.b5, b6 := res.b6, b7 := res.b7 }
+  let (res, dl, dl0, dl1) := go myFrontier.size 0 init
+  ({ b0 := res.b0, b1 := res.b1, b2 := res.b2, b3 := res.b3,
+     b4 := res.b4, b5 := res.b5, b6 := res.b6, b7 := res.b7 }, dl, dl0, dl1)
 
 @[inline] def dedupShardIncoming2 {Ctx : Type} [Packed2Model Ctx]
     (ctx : @& Ctx) (incoming : Array Frontier2) (myShard : FlatPacked2Set) :
-    FlatPacked2Set × Frontier2 × Bool :=
-  let rec goFr (fr : Frontier2) (rem i : Nat) (sh : FlatPacked2Set) (nxt : Frontier2) (viol : Bool) :
-      FlatPacked2Set × Frontier2 × Bool :=
+    FlatPacked2Set × Frontier2 × Bool × UInt64 × UInt64 :=
+  let rec goFr (fr : Frontier2) (rem i : Nat) (sh : FlatPacked2Set) (nxt : Frontier2)
+      (viol : Bool) (v0 v1 : UInt64) : FlatPacked2Set × Frontier2 × Bool × UInt64 × UInt64 :=
     match rem with
-    | 0 => (sh, nxt, viol)
+    | 0 => (sh, nxt, viol, v0, v1)
     | rem' + 1 =>
-      if viol then (sh, nxt, true)
+      if viol then (sh, nxt, true, v0, v1)
       else if h0 : i < fr.f0.size then
         if h1 : i < fr.f1.size then
           let w0 := fr.f0[i].toUInt64
           let w1 := fr.f1[i].toUInt64
           if sh.contains w0 w1 then
-            goFr fr rem' (i + 1) sh nxt false
+            goFr fr rem' (i + 1) sh nxt false 0 0
           else
             let (sh', added) := sh.insert w0 w1
             if added then
               if !Packed2Model.checkInv ctx w0 w1 then
-                (sh', nxt, true)
+                (sh', nxt, true, w0, w1)
               else
-                goFr fr rem' (i + 1) sh' (nxt.push w0 w1) false
+                goFr fr rem' (i + 1) sh' (nxt.push w0 w1) false 0 0
             else
-              goFr fr rem' (i + 1) sh' nxt false
-        else (sh, nxt, viol)
-      else (sh, nxt, viol)
-  let rec goTid (rem tid : Nat) (sh : FlatPacked2Set) (nxt : Frontier2) (viol : Bool) :
-      FlatPacked2Set × Frontier2 × Bool :=
+              goFr fr rem' (i + 1) sh' nxt false 0 0
+        else (sh, nxt, viol, v0, v1)
+      else (sh, nxt, viol, v0, v1)
+  let rec goTid (rem tid : Nat) (sh : FlatPacked2Set) (nxt : Frontier2)
+      (viol : Bool) (v0 v1 : UInt64) : FlatPacked2Set × Frontier2 × Bool × UInt64 × UInt64 :=
     match rem with
-    | 0 => (sh, nxt, viol)
+    | 0 => (sh, nxt, viol, v0, v1)
     | rem' + 1 =>
-      if viol then (sh, nxt, true)
+      if viol then (sh, nxt, true, v0, v1)
       else if htid : tid < incoming.size then
         let fr := incoming[tid]
-        let (sh', nxt', v') := goFr fr fr.size 0 sh nxt false
-        goTid rem' (tid + 1) sh' nxt' v'
-      else (sh, nxt, viol)
-  goTid incoming.size 0 myShard (Frontier2.empty 1024) false
+        let (sh', nxt', v', w0', w1') := goFr fr fr.size 0 sh nxt false 0 0
+        goTid rem' (tid + 1) sh' nxt' v' w0' w1'
+      else (sh, nxt, viol, v0, v1)
+  goTid incoming.size 0 myShard (Frontier2.empty 1024) false 0 0
 
 structure Worker2Refs where
   shard    : IO.Ref FlatPacked2Set
   frontier : IO.Ref Frontier2
   buckets  : IO.Ref Buckets2_8
   viol     : IO.Ref Bool
+  violW0   : IO.Ref UInt64
+  violW1   : IO.Ref UInt64
 
 @[inline] def runPacked2Par {Ctx : Type} [Packed2Model Ctx]
-    (ctx : Ctx) (maxStates : Nat := 0) (initShardPow2 : Nat := 14) : IO PackedResult := do
+    (ctx : Ctx) (maxStates : Nat := 0) (initShardPow2 : Nat := 14)
+    (cancelToken? : Option IO.CancelToken := none) : IO PackedResult := do
   let numShards := 8
   let mut workers : Array Worker2Refs := Array.mkEmpty numShards
   for _ in [:numShards] do
@@ -516,11 +697,19 @@ structure Worker2Refs where
       frontier := ← IO.mkRef (Frontier2.empty 64)
       buckets  := ← IO.mkRef Buckets2_8.empty
       viol     := ← IO.mkRef false
+      violW0   := ← IO.mkRef 0
+      violW1   := ← IO.mkRef 0
     }
   let mut violation := false
+  let mut violKind? : Option PackedViolationKind := none
+  let mut violW0 : UInt64 := 0
+  let mut violW1 : UInt64 := 0
   for w in Packed2Model.initStates ctx do
-    if !Packed2Model.checkInv ctx w.w0 w.w1 then
+    if !violation && !Packed2Model.checkInv ctx w.w0 w.w1 then
       violation := true
+      violKind? := some .safety
+      violW0 := w.w0
+      violW1 := w.w1
     let s := ((mix64 (w.w0 ^^^ mix64 w.w1)) &&& 7).toNat
     if let some wk := workers[s]? then
       let sh ← wk.shard.swap (FlatPacked2Set.empty 1)
@@ -532,11 +721,17 @@ structure Worker2Refs where
   if violation then
     let mut tot := 0
     for wk in workers do tot := tot + (← wk.shard.get).count
-    return { states := tot, safe := false, capped := false, levels := 0 }
+    return { states := tot, safe := false, capped := false, levels := 0,
+             violKind := violKind?, violW0, violW1 }
   let mut level := 0
   let mut capped := false
+  let mut cancelled := false
   let allBucketRefs := workers.map (·.buckets)
   for _ in [:1000000] do
+    if let some tk := cancelToken? then
+      if ← tk.isSet then
+        cancelled := true
+        break
     let mut totalFrontier := 0
     let mut totalSeen := 0
     for wk in workers do
@@ -550,11 +745,21 @@ structure Worker2Refs where
     for wk in workers do
       let t ← IO.asTask (prio := .dedicated) do
         let myFrontier ← wk.frontier.swap (Frontier2.empty 1)
-        let bs := expandShardFrontier2 ctx myFrontier
+        let (bs, dl, dl0, dl1) := expandShardFrontier2 ctx myFrontier
         wk.buckets.set bs
+        wk.viol.set dl
+        wk.violW0.set dl0
+        wk.violW1.set dl1
       expTasks := expTasks.push t
     for t in expTasks do
       let _ ← IO.ofExcept (← IO.wait t)
+    for wk in workers do
+      if !violation && (← wk.viol.get) then
+        violation := true
+        violKind? := some .deadlock
+        violW0 := ← wk.violW0.get
+        violW1 := ← wk.violW1.get
+    if violation then break
     let mut dedupTasks : Array (Task (Except IO.Error Unit)) := Array.mkEmpty numShards
     let mut sIdx := 0
     for wk in workers do
@@ -565,21 +770,109 @@ structure Worker2Refs where
           let bs ← bRef.get
           incoming := incoming.push (bs.get s)
         let myShard ← wk.shard.swap (FlatPacked2Set.empty 1)
-        let (sh', nf, v) := dedupShardIncoming2 ctx incoming myShard
+        let (sh', nf, v, v0, v1) := dedupShardIncoming2 ctx incoming myShard
         wk.shard.set sh'
         wk.frontier.set nf
         wk.viol.set v
+        wk.violW0.set v0
+        wk.violW1.set v1
       dedupTasks := dedupTasks.push t
       sIdx := sIdx + 1
     for t in dedupTasks do
       let _ ← IO.ofExcept (← IO.wait t)
     for wk in workers do
-      if ← wk.viol.get then violation := true
-    if violation then break
+      if !violation && (← wk.viol.get) then
+        violation := true
+        violKind? := some .safety
+        violW0 := ← wk.violW0.get
+        violW1 := ← wk.violW1.get
+    if violation then
+      level := level + 1
+      break
     level := level + 1
   let mut total := 0
   for wk in workers do
     total := total + (← wk.shard.get).count
-  return { states := total, safe := !violation, capped, levels := level }
+  return { states := total, safe := !violation, capped, levels := level, cancelled,
+           violKind := violKind?, violW0, violW1 }
+
+/-! ## Violation-Only Shortest-Path Reconstruction for `Packed2` (Zero Cost on SAFE Path) -/
+
+structure Trace2Acc where
+  parent : Std.HashMap Packed2 (Option Packed2)
+  next   : Array Packed2
+  src    : Packed2
+  target : Packed2
+  found  : Bool
+
+@[inline] def emitTrace2 (acc : Trace2Acc) (w0 w1 : UInt64) : Trace2Acc :=
+  if acc.found then acc
+  else
+    let w : Packed2 := ⟨w0, w1⟩
+    if acc.parent.contains w then acc
+    else
+      let ⟨parent, next, src, target, _⟩ := acc
+      let parent' := parent.insert w (some src)
+      if w == target then
+        { parent := parent', next, src, target, found := true }
+      else
+        { parent := parent', next := next.push w, src, target, found := false }
+
+/-- Reconstruct a shortest packed-state path `#[w_0, w_1, ..., target]` from an initial state
+    to `target` (within `maxDepth` transitions). Called ONLY after a violation is detected. -/
+@[specialize] def reconstructPacked2Path {Ctx : Type} [Packed2Model Ctx]
+    (ctx : Ctx) (target : Packed2) (maxDepth : Nat) : Option (Array Packed2) :=
+  let init := Packed2Model.initStates ctx
+  let rec seedInit (rem i : Nat) (parent : Std.HashMap Packed2 (Option Packed2))
+      (cur : Array Packed2) (found : Bool) : Std.HashMap Packed2 (Option Packed2) × Array Packed2 × Bool :=
+    match rem with
+    | 0 => (parent, cur, found)
+    | rem' + 1 =>
+      if hi : i < init.size then
+        let w := init[i]
+        if parent.contains w then
+          seedInit rem' (i + 1) parent cur found
+        else
+          let parent' := parent.insert w none
+          if w == target then
+            (parent', cur, true)
+          else
+            seedInit rem' (i + 1) parent' (cur.push w) found
+      else (parent, cur, found)
+  let (parent0, cur0, found0) := seedInit init.size 0 {} (Array.mkEmpty init.size) false
+  let backtrack (parent : Std.HashMap Packed2 (Option Packed2)) : Array Packed2 :=
+    let rec go (fuel : Nat) (cur : Packed2) (rev : Array Packed2) : Array Packed2 :=
+      match fuel with
+      | 0 => rev.reverse
+      | fuel' + 1 =>
+        match parent.get? cur with
+        | some (some p) => go fuel' p (rev.push p)
+        | _ => rev.reverse
+    go (maxDepth + 1) target #[target]
+  if found0 then
+    some #[target]
+  else
+    let rec expandCur (cur : Array Packed2) (rem i : Nat) (acc : Trace2Acc) : Trace2Acc :=
+      match rem with
+      | 0 => acc
+      | rem' + 1 =>
+        if acc.found then acc
+        else if hi : i < cur.size then
+          let w := cur[i]
+          let acc' := Packed2Model.expand emitTrace2 ctx w.w0 w.w1 { acc with src := w }
+          expandCur cur rem' (i + 1) acc'
+        else acc
+    let rec bfs (fuel : Nat) (parent : Std.HashMap Packed2 (Option Packed2)) (cur : Array Packed2) : Option (Array Packed2) :=
+      match fuel with
+      | 0 => none
+      | fuel' + 1 =>
+        if cur.isEmpty then none
+        else
+          let res := expandCur cur cur.size 0 { parent, next := Array.mkEmpty 256, src := ⟨0, 0⟩, target, found := false }
+          if res.found then
+            some (backtrack res.parent)
+          else
+            bfs fuel' res.parent res.next
+    bfs maxDepth parent0 cur0
 
 end Veil.ModelChecker.Packed

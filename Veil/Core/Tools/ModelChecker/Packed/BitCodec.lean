@@ -63,6 +63,26 @@ end BitCodec
   encode_lt _ := by decide
   decode_encode u := by cases u; rfl
 
+@[inline] instance : BitCodec PUnit where
+  width := 1
+  hwidth := by decide
+  encode _ := 0
+  decode _ := PUnit.unit
+  encode_lt _ := by decide
+  decode_encode u := by cases u; rfl
+
+/-- Zero-overhead `BitCodec` transported across an equivalence (`ofInner (toInner s) = s`). -/
+@[inline, instance_reducible] def BitCodec.ofEquiv {S α : Type} [c : BitCodec α]
+    (toInner : S → α) (ofInner : α → S)
+    (hround : ∀ s, ofInner (toInner s) = s) : BitCodec S where
+  width := c.width
+  hwidth := c.hwidth
+  encode s := c.encode (toInner s)
+  decode u := ofInner (c.decode u)
+  encode_lt s := c.encode_lt (toInner s)
+  decode_encode s := by
+    rw [c.decode_encode, hround]
+
 theorem lt_two_pow_bitWidthOfCard {n c : Nat} (h : n < c) :
     n < 2 ^ bitWidthOfCard c := by
   unfold bitWidthOfCard
@@ -214,5 +234,11 @@ theorem lt_two_pow_bitWidthOfCard {n c : Nat} (h : n < c) :
     dsimp only
     rw [hlow, hhigh, c1.decode_encode, c2.decode_encode]
     exact hround s
+
+/-- O(1) zero-allocation `BitCodec` for a pair `α × β` given explicit codecs `c1` and `c2`. -/
+@[inline, instance_reducible] def BitCodec.prod {α β : Type}
+    (c1 : BitCodec α) (c2 : BitCodec β)
+    (hw : c1.width + c2.width ≤ 62) : BitCodec (α × β) :=
+  @BitCodec.ofProd2 (α × β) α β c1 c2 id Prod.mk (fun ⟨_, _⟩ => rfl) hw
 
 end Veil.ModelChecker.Packed

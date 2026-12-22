@@ -45,6 +45,9 @@ structure Packed4 where
 @[inline] def Packed2.hash (w : Packed2) : UInt64 :=
   mix64 (w.w0 ^^^ (mix64 w.w1))
 
+instance : Hashable Packed2 where
+  hash := Packed2.hash
+
 @[inline] def Packed4.hash (w : Packed4) : UInt64 :=
   mix64 ((w.w0 ^^^ mix64 w.w1) ^^^ mix64 (w.w2 ^^^ mix64 w.w3))
 
