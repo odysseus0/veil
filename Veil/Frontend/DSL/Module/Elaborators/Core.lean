@@ -965,7 +965,7 @@ private def tryMkPackedModelCheckerCall (em : ExecutableModule) (commandCfg : Mo
 
     let packedMeta ← Veil.ModelChecker.Packed.packModelCore
       baseName labelStx domStx codStx stateStx initStx nextFoldStx invStx
-      (termStx? := termStx?) (quiet := true) (rejectAssertions := true)
+      (termStx? := termStx?) (quiet := true) (rejectAssertions := true) (requireRefinement := true)
 
     -- Build continuation call matching `mkModelCheckerCall`'s exact signature
     let inst := mkVeilImplementationDetailIdent `inst

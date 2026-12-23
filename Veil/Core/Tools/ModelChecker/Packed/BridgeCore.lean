@@ -423,7 +423,8 @@ def packModelCore
     (labelStx domStx codStx stateStx initStx nextFoldStx invStx : Term)
     (termStx? : Option Term := none)
     (quiet : Bool := false)
-    (rejectAssertions : Bool := true) : CommandElabM PackedModelMeta := do
+    (rejectAssertions : Bool := true)
+    (requireRefinement : Bool := false) : CommandElabM PackedModelMeta := do
   let currNs ← getCurrNamespace
   let saRelName := baseName ++ `instStateAccess
 
@@ -669,6 +670,7 @@ def packModelCore
       Meta.check val
       let decl := Declaration.defnDecl { name, levelParams := [], «type» := ty, value := val, hints := .abbrev, «safety» := .safe }
       addDecl decl (forceExpose := isPublic)
+      Lean.enableRealizationsForConst name
       if compile then
         compileDecl decl
         if inlineAttr then
@@ -862,6 +864,8 @@ def packModelCore
       buildSafetyOfPackedProof theoryTy (mkConst ctxFullName) invExpr
         pmInstFullName lawfulInstFullName refFullName sysLam ctxLam
     let _ ← addThm (baseName ++ `safety_of_packed) safeTy safeVal false
+  else if requireRefinement then
+    throwError "failed to emit kernel-checked PackedKRefinement; falling back to generic engine"
 
   if !quiet then
     logInfo m!"[veil_pack_model] derived {baseName} : PackedKModel (K={layout.numWords}) ({layout.totalBits} bits, kernel-checked)"
