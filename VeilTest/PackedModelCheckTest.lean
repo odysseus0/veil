@@ -1752,53 +1752,156 @@ example : LawfulPackedKModel AuditOptionFlat.Ctx := inferInstance
 #guard_msgs (whitespace := lax) in
 #print axioms Veil.ModelChecker.Packed.PackedKRefinement.safety_of_packed
 
--- 7b. Concrete non-vacuity instantiation of `LawfulPackedKModel` + `PackedKRefinement.safety_of_packed`
+-- 7b. Concrete non-vacuous 2-state instantiation of `LawfulPackedKModel` + `PackedKRefinement.safety_of_packed`
 section NonVacuityRefinement
-structure EmptyPackedCtx where
+structure TwoStatePackedCtx where
 
-instance : PackedKModel EmptyPackedCtx where
+instance : PackedKModel TwoStatePackedCtx where
   numWords := 1
-  initStates _ := #[]
-  checkInv _ p := p.getWord 0 == 0
+  initStates _ := #[⟨#[0]⟩]
+  checkInv _ p := p.getWord 0 < 2
   checkTerm _ _ := true
-  expand _ _ _ acc := acc
+  expand emit _ p acc := if p.getWord 0 == 0 then emit acc ⟨#[1]⟩ else acc
 
-instance : LawfulPackedKModel EmptyPackedCtx where
-  init_words_size _ p hp := by simp [PackedKModel.initStates] at hp
-  step_words_size _ _ _ _ hp' := by simp [PackedKModel.expand] at hp'
-  expand_eq_foldl _ _ _ _ := rfl
+instance : LawfulPackedKModel TwoStatePackedCtx where
+  init_words_size _ p hp := by
+    simp only [PackedKModel.initStates, List.toList_toArray, List.mem_singleton] at hp
+    subst hp; rfl
+  step_words_size _ p p' _ hp' := by
+    simp only [PackedKModel.expand] at hp'
+    split at hp'
+    · simp only [Array.push, List.toList_toArray, List.concat_eq_append, List.nil_append,
+        List.mem_singleton] at hp'
+      subst hp'; rfl
+    · simp at hp'
+  expand_eq_foldl emit _ p acc := by
+    simp only [PackedKModel.expand]
+    split <;> rfl
 
-abbrev emptyRelSys : Veil.RelationalTransitionSystem Unit Bool Unit :=
-  ⟨⟨⟩, fun _ => True, fun _ _ => False, fun _ _ _ _ => False⟩
+abbrev twoStateRelSys : Veil.RelationalTransitionSystem Unit (Fin 3) Unit :=
+  ⟨⟨⟩, fun _ => True, fun _ s => s = ⟨0, by decide⟩,
+   fun _ s _ s' => s = ⟨0, by decide⟩ ∧ s' = ⟨1, by decide⟩⟩
 
-def emptyRefinement :
-    PackedKRefinement emptyRelSys () (EmptyPackedCtx.mk) (fun s => s = false) where
-  encode b := ⟨#[if b then 1 else 0]⟩
-  init_ok _ hs := by dsimp [emptyRelSys] at hs
-  step_ok _ _ hnext := by rcases hnext with ⟨_, h⟩; dsimp [emptyRelSys] at h
+theorem twoState_reach0 : twoStateRelSys.reachable () ⟨0, by decide⟩ :=
+  Veil.RelationalTransitionSystem.reachable.init (⟨0, by decide⟩ : Fin 3) trivial rfl
+
+theorem twoState_reach1 : twoStateRelSys.reachable () ⟨1, by decide⟩ :=
+  Veil.RelationalTransitionSystem.reachable.step (⟨0, by decide⟩ : Fin 3) (⟨1, by decide⟩ : Fin 3)
+    twoState_reach0 ⟨(), rfl, rfl⟩
+
+theorem twoState_inv_nontrivial : ¬ (∀ s : Fin 3, s.val < 2) := fun h => by
+  have h2 := h ⟨2, by decide⟩
+  exact absurd h2 (by decide)
+
+def twoStateRefinement :
+    PackedKRefinement twoStateRelSys () TwoStatePackedCtx.mk (fun s => s.val < 2) where
+  encode s := ⟨#[s.val]⟩
+  init_ok s hs := by
+    dsimp [twoStateRelSys] at hs
+    subst hs; simp [PackedKModel.initStates]
+  step_ok s s' hnext := by
+    rcases hnext with ⟨_, h0, h1⟩
+    subst h0; subst h1
+    simp [PackedKModel.expand, PackedK.getWord]
   inv_ok s hinv := by
-    cases s with
-    | false => rfl
-    | true => simp [PackedKModel.checkInv, PackedK.getWord] at hinv
+    rcases s with ⟨v, hv⟩
+    match v, hv with
+    | 0, _ => exact Nat.zero_lt_succ 1
+    | 1, _ => exact Nat.lt_succ_self 1
+    | 2, _ => simp [PackedKModel.checkInv, PackedK.getWord] at hinv
 
-theorem emptyRefinement_safety_of_packed :
-    ∀ s, emptyRelSys.reachable () s → s = false := by
-  have hbits : 4 < 2 ^ System.Platform.numBits := by
+private theorem twoState_usize_and_3 (u : UInt64) : (u.toUSize &&& 3).toNat = u.toNat % 4 := by
+  have hbits := System.Platform.numBits_eq
+  have h4 : 4 < USize.size := by rw [USize.size]; rcases hbits with h | h <;> simp [h]
+  rw [USize.toNat_and, USize.toNat_ofNat_of_lt (by omega : 3 < USize.size),
+      UInt64.toUSize, USize.toNat_ofNat',
+      show (3 : Nat) = 2 ^ 2 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]
+  have hdvd : 4 ∣ 2 ^ System.Platform.numBits := by
+    rcases hbits with h | h <;> rw [h] <;> decide
+  exact Nat.mod_mod_of_dvd u.toNat hdvd
+
+theorem twoStateRefinement_safety_of_packed :
+    ∀ s, twoStateRelSys.reachable () s → s.val < 2 := by
+  have hpow : 4 < 2 ^ System.Platform.numBits := by
     rcases System.Platform.numBits_eq with h | h <;> simp [h]
-  have h4 : (4 : Nat) < USize.size := by rw [USize.size]; exact hbits
-  have hnotge : ¬ ((1 : Nat) ≥ USize.size) := by omega
-  have hmod3 : 3 % 2 ^ System.Platform.numBits = 3 := Nat.mod_eq_of_lt (by omega)
-  have hempty : (FlatPackedKSet.empty 1 2).k = 1 := by
-    simp [FlatPackedKSet.empty, h4, hmod3]
-  have hrun : (runPackedKSeq EmptyPackedCtx.mk 0 2 4).safe = true ∧
-      (runPackedKSeq EmptyPackedCtx.mk 0 2 4).capped = false := by
+  have hbits : 4 < USize.size := by rw [USize.size]; exact hpow
+  have h1toNat : (1 : USize).toNat = 1 := USize.toNat_ofNat_of_lt (by omega : 1 < USize.size)
+  have h3toNat : (3 : USize).toNat = 3 := USize.toNat_ofNat_of_lt (by omega : 3 < USize.size)
+  have h3mod : 3 % 2 ^ System.Platform.numBits = 3 := Nat.mod_eq_of_lt (by omega)
+  have hhash0 : (hashSlice #[0] 0 1).toUSize &&& 3 = 0 := by
+    have hv : hashSlice #[0] 0 1 = mix64 (0x9e3779b97f4a7c15 ^^^ (0 + 0x9e3779b97f4a7c15)) := by
+      unfold hashSlice; simp [Array.uget]
+    apply USize.toNat_inj.mp; rw [hv, twoState_usize_and_3, USize.toNat_zero]; decide
+  have hhash1 : (hashSlice #[1] 0 1).toUSize &&& 3 = 0 := by
+    have hv : hashSlice #[1] 0 1 = mix64 (0x9e3779b97f4a7c15 ^^^ (1 + 0x9e3779b97f4a7c15)) := by
+      unfold hashSlice; simp [Array.uget]
+    apply USize.toNat_inj.mp; rw [hv, twoState_usize_and_3, USize.toNat_zero]; decide
+  have h0mul1 : (0 : USize) * 1 = 0 := by
+    apply USize.toNat_inj.mp; simp
+  let s0 : FlatPackedKSet :=
+    { k := 1, kUS := 1, slots := #[0, 0, 0, 0], mask := 3, count := 0,
+      hk := by decide, hcap := by simp [h3toNat], hsz := by simpa using hbits }
+  let s1 : FlatPackedKSet :=
+    { k := 1, kUS := 1, slots := #[1, 0, 0, 0], mask := 3, count := 1,
+      hk := by decide, hcap := by simp [h3toNat], hsz := by simpa using hbits }
+  let s2 : FlatPackedKSet :=
+    { k := 1, kUS := 1, slots := #[1, 2, 0, 0], mask := 3, count := 2,
+      hk := by decide, hcap := by simp [h3toNat], hsz := by simpa using hbits }
+  have hempty : FlatPackedKSet.empty 1 2 = s0 := by
+    unfold FlatPackedKSet.empty
+    simp [s0, h3mod, hbits, Nat.toUSize]
+    exact ⟨rfl, rfl⟩
+  have hstep0 :
+      emitSeqK (SeqKState.mk s0 #[] TwoStatePackedCtx.mk 1 0 false false #[] true false) ⟨#[0]⟩ =
+        SeqKState.mk s1 #[0] TwoStatePackedCtx.mk 1 0 false false #[] true false := by
+    simp [s0, s1, emitSeqK, FlatPackedKSet.containsSliceH, FlatPackedKSet.containsAux,
+      FlatPackedKSet.insertSliceH, FlatPackedKSet.insertSliceHNoGrow,
+      FlatPackedKSet.probeInsertAux, PackedKModel.checkInv, PackedK.getWord,
+      pushSlice, Array.uget, Array.uset, h3toNat, hhash0, h0mul1]
+  have hstep1 :
+      emitSeqK (SeqKState.mk s1 #[] TwoStatePackedCtx.mk 1 0 false false #[] true false) ⟨#[1]⟩ =
+        SeqKState.mk s2 #[1] TwoStatePackedCtx.mk 1 0 false false #[] true false := by
+    simp [s1, s2, emitSeqK, FlatPackedKSet.containsSliceH, FlatPackedKSet.containsAux,
+      FlatPackedKSet.insertSliceH, FlatPackedKSet.insertSliceHNoGrow,
+      FlatPackedKSet.probeInsertAux, PackedKModel.checkInv, PackedK.getWord,
+      pushSlice, Array.uget, Array.uset, h1toNat, h3toNat, hhash1, h0mul1]
+  have hcp0 : copySlice (Array.replicate 1 0) #[0] 0 1 = #[0] := by
+    simp [copySlice, Array.uget, Array.uset]
+  have hcp1 : copySlice #[0] #[1] 0 1 = #[1] := by
+    simp [copySlice, Array.uget, Array.uset]
+  have hrun : (runPackedKSeq TwoStatePackedCtx.mk 0 2 4).safe = true ∧
+      (runPackedKSeq TwoStatePackedCtx.mk 0 2 4).capped = false ∧
+      (runPackedKSeq TwoStatePackedCtx.mk 0 2 4).states = 2 := by
+    have hnotge1 : ¬ ((1 : Nat) ≥ USize.size) := by omega
+    have hnotge0 : ¬ ((0 : Nat) ≥ USize.size) := by omega
+    have hsh0 : (#[] : Array Nat).shrink 0 = #[] := Array.eq_empty_of_size_eq_zero (by simp)
+    have hsh1 : (#[0] : Array Nat).shrink 0 = #[] := Array.eq_empty_of_size_eq_zero (by simp)
     unfold runPackedKSeq
-    simp [PackedKModel.numWords, hnotge, hempty, PackedKModel.initStates, bfsSeqK]
-  exact emptyRefinement.safety_of_packed 0 2 4 hrun.1 hrun.2
+    simp only [PackedKModel.numWords, Nat.max_self, hnotge1, ↓reduceIte,
+      show (1 : Nat).toUSize = 1 from rfl, hempty, show s0.k = 1 from rfl,
+      bne_self_eq_false, Bool.false_eq_true, PackedKModel.initStates,
+      Array.mkEmpty_eq, ← Array.foldl_toList, List.foldl_cons, List.foldl_nil, hstep0]
+    unfold bfsSeqK
+    simp only [List.size_toArray, List.length_cons, List.length_nil, hnotge1,
+      show 1 % 1 = 0 by decide, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
+      show 1 / 1 = 1 by decide, show (1 == 0) = false by decide,
+      hsh0, expandLevelSeqK, hcp0, PackedKModel.checkTerm, PackedKModel.expand,
+      show (PackedK.getWord ⟨#[0]⟩ 0 == 0) = true by simp [PackedK.getWord, Array.uget],
+      hstep1, Bool.not_true, Bool.false_and]
+    unfold bfsSeqK
+    simp only [List.size_toArray, List.length_cons, List.length_nil, hnotge1,
+      show 1 % 1 = 0 by decide, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
+      show 1 / 1 = 1 by decide, show (1 == 0) = false by decide,
+      hsh1, expandLevelSeqK, hcp1, PackedKModel.checkTerm, PackedKModel.expand,
+      show (PackedK.getWord ⟨#[1]⟩ 0 == 0) = false by simp [PackedK.getWord, Array.uget],
+      Bool.not_true, Bool.false_and]
+    unfold bfsSeqK
+    simp [s2, hnotge0]
+  exact twoStateRefinement.safety_of_packed 0 2 4 hrun.1 hrun.2.1
 
-/-- info: 'VeilTest.PackedAxiomAudit.emptyRefinement_safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'VeilTest.PackedAxiomAudit.twoStateRefinement_safety_of_packed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
-#print axioms emptyRefinement_safety_of_packed
+#print axioms twoStateRefinement_safety_of_packed
 end NonVacuityRefinement
 
 -- 8. [P0 #3] `res.capped`, `maxLevels` exhaustion, `cancelToken`, and `thresholdToParallel` contracts

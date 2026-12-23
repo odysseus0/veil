@@ -101,11 +101,6 @@ theorem apply_ite_eq {α : Sort u} {β : Sort v} (f : α → β) {c : Prop} [Dec
     (if c then f t else f e) = f (if c then t else e) := by
   by_cases h : c <;> simp [h]
 
-theorem apply_dite_eq {α : Sort u} {β : Sort v} (f : α → β) {c : Prop} [Decidable c]
-    (t : c → α) (e : ¬ c → α) :
-    (if h : c then f (t h) else f (e h)) = f (if h : c then t h else e h) := by
-  by_cases h : c <;> simp [h]
-
 theorem ite_words_size {K : Nat} {c : Prop} [Decidable c] {t e : PackedK}
     (ht : c → t.words.size = K) (he : ¬ c → e.words.size = K) :
     (if c then t else e).words.size = K := by
@@ -456,11 +451,158 @@ theorem hasOk_bind_iff {κ ε ρ σ α β : Type}
       refine ⟨logP, List.mem_flatMap.mpr ⟨(l, .res (.ok a, s₁)), hmr, ?_⟩⟩
       simp [hemp, hmemP]
 
+/-! ### Single-Sided `HasOkEq` Normalization Combinators -/
+
+/-- Two `VeilMultiExecM` result lists have the same successful `(value, post-state)` pairs
+    (ignoring pick logs). Every `AllOkSize` and `SimRes` normalization factors through `HasOkEq`. -/
+def HasOkEq {κ ε α σ : Type} (rs₁ rs₂ : List (List κ × DivM (Except ε α × σ))) : Prop :=
+  ∀ a s', HasOk rs₁ a s' ↔ HasOk rs₂ a s'
+
+theorem HasOkEq.refl {κ ε α σ : Type} (rs : List (List κ × DivM (Except ε α × σ))) :
+    HasOkEq rs rs :=
+  fun _ _ => Iff.rfl
+
+theorem getFrom_refl {σ : Type} (s : σ) :
+    @IsSubStateOf.getFrom σ σ (@instIsSubStateOfRefl σ) s = s := rfl
+
+theorem setIn_refl {σ : Type} (x s : σ) :
+    @IsSubStateOf.setIn σ σ (@instIsSubStateOfRefl σ) x s = x := rfl
+
+theorem readFrom_refl {ρ : Type} (r : ρ) :
+    @IsSubReaderOf.readFrom ρ ρ (@instIsSubReaderOfRefl ρ) r = r := rfl
+
+theorem hasOkEq_empty {κ ε ρ σ α : Type} {rd : ρ} {st : σ} :
+    HasOkEq ((liftM (Veil.Extract.TsilT.empty : TsilT (PeDivM (List κ)) α) :
+      Veil.VeilMultiExecM κ ε ρ σ α) rd st) [] := by
+  intro _ _; constructor <;> rintro ⟨_, h⟩ <;> cases h
+
+theorem hasOkEq_getThen {κ ε ρ σ τ α : Type} [IsSubStateOf τ σ]
+    {k : τ → Veil.VeilMultiExecM κ ε ρ σ α} {rd : ρ} {st : σ} {t : τ}
+    (ht : getFrom st = t) :
+    HasOkEq (Veil.Extract.VeilMultiExecM.getThen k rd st) (k t rd st) := by
+  change HasOkEq (k (getFrom st) rd st) (k t rd st)
+  rw [ht]; exact HasOkEq.refl _
+
+theorem hasOkEq_readThen {κ ε ρ ρ₀ σ α : Type} [IsSubReaderOf ρ₀ ρ]
+    {k : ρ₀ → Veil.VeilMultiExecM κ ε ρ σ α} {rd : ρ} {st : σ} {r : ρ₀}
+    (hr : readFrom rd = r) :
+    HasOkEq (Veil.Extract.VeilMultiExecM.readThen k rd st) (k r rd st) := by
+  change HasOkEq (k (readFrom rd) rd st) (k r rd st)
+  rw [hr]; exact HasOkEq.refl _
+
+theorem hasOkEq_modifyGetThen {κ ε ρ σ τ α β : Type} [IsSubStateOf τ σ]
+    {f : τ → α × τ} {k : α → Veil.VeilMultiExecM κ ε ρ σ β} {rd : ρ} {st : σ}
+    {t : τ} {a : α} {x' : τ} {st' : σ}
+    (ht : getFrom st = t) (hf : f t = (a, x')) (hset : setIn x' st = st') :
+    HasOkEq (Veil.Extract.VeilMultiExecM.modifyGetThen f k rd st) (k a rd st') := by
+  change HasOkEq (match f (getFrom st) with | (a, x') => k a rd (setIn x' st)) (k a rd st')
+  rw [ht, hf]; dsimp only; rw [hset]; exact HasOkEq.refl _
+
+theorem hasOkEq_go_get {κ ρ σ τ : Type} {m : Veil.Mode} [IsSubStateOf τ σ]
+    {rd : ρ} {st : σ} {t : τ} (ht : getFrom st = t) :
+    HasOkEq ((MonadFlatMapGo.go (m := Veil.VeilExecM m ρ σ)
+        (n := Veil.VeilMultiExecM κ Int ρ σ) (MonadState.get (σ := τ))) rd st)
+      ((pure t : Veil.VeilMultiExecM κ Int ρ σ τ) rd st) := by
+  subst ht; exact HasOkEq.refl _
+
+theorem hasOkEq_go_read {κ ρ ρ₀ σ : Type} {m : Veil.Mode} [IsSubReaderOf ρ₀ ρ]
+    {rd : ρ} {st : σ} {r : ρ₀} (hr : readFrom rd = r) :
+    HasOkEq ((MonadFlatMapGo.go (m := Veil.VeilExecM m ρ σ)
+        (n := Veil.VeilMultiExecM κ Int ρ σ) (MonadReader.read (ρ := ρ₀))) rd st)
+      ((pure r : Veil.VeilMultiExecM κ Int ρ σ ρ₀) rd st) := by
+  subst hr; exact HasOkEq.refl _
+
+theorem hasOkEq_go_modifyGet {κ ρ σ τ α : Type} {m : Veil.Mode} [IsSubStateOf τ σ]
+    {f : τ → α × τ} {rd : ρ} {st : σ} {t : τ} {a : α} {x' : τ} {st' : σ}
+    (ht : getFrom st = t) (hf : f t = (a, x')) (hset : setIn x' st = st') :
+    HasOkEq ((MonadFlatMapGo.go (m := Veil.VeilExecM m ρ σ)
+        (n := Veil.VeilMultiExecM κ Int ρ σ) (MonadState.modifyGet f)) rd st)
+      ((pure a : Veil.VeilMultiExecM κ Int ρ σ α) rd st') := by
+  intro a' s'
+  change HasOk [([], DivM.res (Except.ok (f (getFrom st)).1, setIn (f (getFrom st)).2 st))] a' s' ↔
+    HasOk [([], DivM.res (Except.ok a, st'))] a' s'
+  rw [ht, hf, hset]
+
+theorem hasOkEq_ite_app {κ ε ρ σ α : Type} {c : Prop} [Decidable c]
+    {t e : Veil.VeilMultiExecM κ ε ρ σ α} {rd : ρ} {st : σ} :
+    HasOkEq ((if c then t else e) rd st) (if c then t rd st else e rd st) := by
+  by_cases hc : c <;> simp [hc, HasOkEq.refl]
+
+theorem hasOkEq_dite_app {κ ε ρ σ α : Type} {c : Prop} [Decidable c]
+    {t : c → Veil.VeilMultiExecM κ ε ρ σ α} {e : ¬ c → Veil.VeilMultiExecM κ ε ρ σ α}
+    {rd : ρ} {st : σ} :
+    HasOkEq ((if h : c then t h else e h) rd st) (if h : c then t h rd st else e h rd st) := by
+  by_cases hc : c <;> simp [hc, HasOkEq.refl]
+
+theorem hasOkEq_bind_left {κ ε ρ σ α β : Type}
+    {m₁ m₂ : Veil.VeilMultiExecM κ ε ρ σ α} {k : α → Veil.VeilMultiExecM κ ε ρ σ β}
+    {rd : ρ} {st₁ st₂ : σ}
+    (hm : HasOkEq (m₁ rd st₁) (m₂ rd st₂)) :
+    HasOkEq ((m₁ >>= k) rd st₁) ((m₂ >>= k) rd st₂) := by
+  intro b s'
+  rw [hasOk_bind_iff, hasOk_bind_iff]
+  exact ⟨fun ⟨a, s₁, h1, h2⟩ => ⟨a, s₁, (hm a s₁).mp h1, h2⟩,
+         fun ⟨a, s₁, h1, h2⟩ => ⟨a, s₁, (hm a s₁).mpr h1, h2⟩⟩
+
+theorem hasOkEq_pure_bind {κ ε ρ σ α β : Type}
+    {x : α} {k : α → Veil.VeilMultiExecM κ ε ρ σ β} {rd : ρ} {st : σ} :
+    HasOkEq (((pure x : Veil.VeilMultiExecM κ ε ρ σ α) >>= k) rd st) (k x rd st) :=
+  HasOkEq.refl _
+
+theorem hasOkEq_empty_bind {κ ε ρ σ α β : Type}
+    {k : α → Veil.VeilMultiExecM κ ε ρ σ β} {rd : ρ} {st : σ} :
+    HasOkEq (((liftM (Veil.Extract.TsilT.empty : TsilT (PeDivM (List κ)) α) :
+      Veil.VeilMultiExecM κ ε ρ σ α) >>= k) rd st) [] := by
+  intro _ _; constructor <;> rintro ⟨_, h⟩ <;> cases h
+
+theorem hasOkEq_log_bind {κ ε ρ σ α : Type} [Veil.LogSwitch]
+    {w : κ} {k : PUnit → Veil.VeilMultiExecM κ ε ρ σ α} {rd : ρ} {st : σ} :
+    HasOkEq (((MonadPersistentLog.log w : Veil.VeilMultiExecM κ ε ρ σ PUnit) >>= k) rd st)
+      (k PUnit.unit rd st) :=
+  hasOk_log_bind_iff w k rd st
+
+theorem hasOkEq_bind_assoc {κ ε ρ σ α₁ α₂ β : Type}
+    {m : Veil.VeilMultiExecM κ ε ρ σ α₁}
+    {f : α₁ → Veil.VeilMultiExecM κ ε ρ σ α₂}
+    {g : α₂ → Veil.VeilMultiExecM κ ε ρ σ β} {rd : ρ} {st : σ} :
+    HasOkEq (((m >>= f) >>= g) rd st) ((m >>= fun x => f x >>= g) rd st) := by
+  rw [bind_assoc]; exact HasOkEq.refl _
+
+theorem hasOkEq_opMap_bind {κ ε ρ σ τ γ α : Type}
+    {xs : List τ} {f : τ → Veil.VeilMultiExecM κ ε ρ σ γ}
+    {k : γ → Veil.VeilMultiExecM κ ε ρ σ α} {rd : ρ} {st : σ} :
+    HasOkEq (((MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ ε ρ σ) xs f) >>= k) rd st)
+      (MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ ε ρ σ) xs (fun x => f x >>= k) rd st) := by
+  have hdist : ((MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ ε ρ σ) xs f) >>= k) =
+      MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ ε ρ σ) xs (fun x => f x >>= k) := by
+    rw [MonadFlatMap'.opMap_eq, MonadFlatMap'.opMap_eq, ← MonadFlatMap'BindDistributive.bind_distrib, List.map_map]
+    rfl
+  rw [hdist]; exact HasOkEq.refl _
+
+theorem hasOkEq_ite_bind {κ ε ρ σ γ α : Type} {c : Prop} [Decidable c]
+    {t e : Veil.VeilMultiExecM κ ε ρ σ γ} {k : γ → Veil.VeilMultiExecM κ ε ρ σ α}
+    {rd : ρ} {st : σ} :
+    HasOkEq (((if c then t else e) >>= k) rd st)
+      (if c then (t >>= k) rd st else (e >>= k) rd st) := by
+  by_cases hc : c <;> simp [hc, HasOkEq.refl]
+
+theorem hasOkEq_dite_bind {κ ε ρ σ γ α : Type} {c : Prop} [Decidable c]
+    {t : c → Veil.VeilMultiExecM κ ε ρ σ γ} {e : ¬ c → Veil.VeilMultiExecM κ ε ρ σ γ}
+    {k : γ → Veil.VeilMultiExecM κ ε ρ σ α} {rd : ρ} {st : σ} :
+    HasOkEq (((if h : c then t h else e h) >>= k) rd st)
+      (if h : c then (t h >>= k) rd st else (e h >>= k) rd st) := by
+  by_cases hc : c <;> simp [hc, HasOkEq.refl]
+
 /-! ### `AllOkSize` Combinators -/
 
-theorem allOkSize_of_eq {κ ε α : Type} {K : Nat} {rs₁ rs₂ : List (List κ × DivM (Except ε α × PackedK))}
-    (heq : rs₁ = rs₂) (h : AllOkSize K rs₂) : AllOkSize K rs₁ :=
-  heq ▸ h
+theorem allOkSize_of_hasOkEq {κ ε α : Type} {K : Nat}
+    {rs₁ rs₂ : List (List κ × DivM (Except ε α × PackedK))}
+    (heq : HasOkEq rs₁ rs₂) (h : AllOkSize K rs₂) : AllOkSize K rs₁ :=
+  fun a p' hok => h a p' ((heq a p').mp hok)
+
+theorem allOkSize_nil {κ ε α : Type} {K : Nat} :
+    AllOkSize (κ := κ) (ε := ε) (α := α) K [] := by
+  rintro _ _ ⟨_, hmem⟩; cases hmem
 
 theorem allOkSize_pure {κ ε ρ α : Type} {K : Nat} {x : α} {rd : ρ} {st : PackedK}
     (hsz : st.words.size = K) :
@@ -469,175 +611,6 @@ theorem allOkSize_pure {κ ε ρ α : Type} {K : Nat} {x : α} {rd : ρ} {st : P
   change (_, DivM.res (Except.ok a, p')) ∈ [([], DivM.res (Except.ok x, st))] at hmem
   simp only [List.mem_singleton, Prod.mk.injEq, DivM.res.injEq, Except.ok.injEq] at hmem
   rw [hmem.2.2]; exact hsz
-
-theorem allOkSize_empty {κ ε ρ α : Type} {K : Nat} {rd : ρ} {st : PackedK} :
-    AllOkSize K ((liftM (Veil.Extract.TsilT.empty : TsilT (PeDivM (List κ)) α) :
-      Veil.VeilMultiExecM κ ε ρ PackedK α) rd st) := by
-  rintro _ _ ⟨_, hmem⟩; cases hmem
-
-theorem allOkSize_nil {κ ε α : Type} {K : Nat} :
-    AllOkSize (κ := κ) (ε := ε) (α := α) K [] := by
-  rintro _ _ ⟨_, hmem⟩; cases hmem
-
-theorem allOkSize_modifyGet {κ ρ α : Type} {m : Veil.Mode} {K : Nat}
-    {τ : Type} [IsSubStateOf τ PackedK]
-    {f : τ → α × τ} {rd : ρ} {st : PackedK}
-    (hsz : (setIn (f (getFrom st)).2 st).words.size = K) :
-    AllOkSize K ((MonadFlatMapGo.go (m := Veil.VeilExecM m ρ PackedK)
-      (n := Veil.VeilMultiExecM κ Int ρ PackedK) (MonadState.modifyGet f)) rd st) := by
-  rintro a p' ⟨_, hmem⟩
-  change (_, DivM.res (Except.ok a, p')) ∈ [([], DivM.res (Except.ok (f (getFrom st)).1, setIn (f (getFrom st)).2 st))] at hmem
-  simp only [List.mem_singleton, Prod.mk.injEq, DivM.res.injEq, Except.ok.injEq] at hmem
-  rw [hmem.2.2]; exact hsz
-
-theorem allOkSize_modifyGet_refl {κ ρ α : Type} {m : Veil.Mode} {K : Nat}
-    {f : PackedK → α × PackedK} {rd : ρ} {st : PackedK} {a : α} {s' : PackedK}
-    (hf : f st = (a, s')) (hsz : s'.words.size = K) :
-    AllOkSize K ((MonadFlatMapGo.go (m := Veil.VeilExecM m ρ PackedK)
-      (n := Veil.VeilMultiExecM κ Int ρ PackedK) (MonadState.modifyGet f)) rd st) := by
-  rintro a' p' ⟨_, hmem⟩
-  change (_, DivM.res (Except.ok a', p')) ∈ [([], DivM.res (Except.ok (f st).1, (f st).2))] at hmem
-  rw [hf] at hmem
-  simp only [List.mem_singleton, Prod.mk.injEq, DivM.res.injEq, Except.ok.injEq] at hmem
-  rw [hmem.2.2]; exact hsz
-
-theorem allOkSize_get {κ ρ : Type} {m : Veil.Mode} {K : Nat}
-    {τ : Type} [IsSubStateOf τ PackedK] {rd : ρ} {st : PackedK}
-    (hsz : st.words.size = K) :
-    AllOkSize K ((MonadFlatMapGo.go (m := Veil.VeilExecM m ρ PackedK)
-      (n := Veil.VeilMultiExecM κ Int ρ PackedK) (MonadState.get (σ := τ))) rd st) := by
-  rintro a p' ⟨_, hmem⟩
-  change (_, DivM.res (Except.ok a, p')) ∈ [([], DivM.res (Except.ok (getFrom st), st))] at hmem
-  simp only [List.mem_singleton, Prod.mk.injEq, DivM.res.injEq, Except.ok.injEq] at hmem
-  rw [hmem.2.2]; exact hsz
-
-theorem allOkSize_read {κ ρ : Type} {m : Veil.Mode} {K : Nat}
-    {ρ₀ : Type} [IsSubReaderOf ρ₀ ρ] {rd : ρ} {st : PackedK}
-    (hsz : st.words.size = K) :
-    AllOkSize K ((MonadFlatMapGo.go (m := Veil.VeilExecM m ρ PackedK)
-      (n := Veil.VeilMultiExecM κ Int ρ PackedK) (MonadReader.read (ρ := ρ₀))) rd st) := by
-  rintro a p' ⟨_, hmem⟩
-  change (_, DivM.res (Except.ok a, p')) ∈ [([], DivM.res (Except.ok (readFrom rd), st))] at hmem
-  simp only [List.mem_singleton, Prod.mk.injEq, DivM.res.injEq, Except.ok.injEq] at hmem
-  rw [hmem.2.2]; exact hsz
-
-theorem allOkSize_go_get_bind {κ ρ α : Type} {m : Veil.Mode} {K : Nat}
-    {τ : Type} [IsSubStateOf τ PackedK]
-    {k : τ → Veil.VeilMultiExecM κ Int ρ PackedK α} {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K (k (getFrom st) rd st)) :
-    AllOkSize K (((MonadFlatMapGo.go (m := Veil.VeilExecM m ρ PackedK)
-      (n := Veil.VeilMultiExecM κ Int ρ PackedK) (MonadState.get (σ := τ))) >>= k) rd st) :=
-  hk
-
-theorem allOkSize_go_read_bind {κ ρ α : Type} {m : Veil.Mode} {K : Nat}
-    {ρ₀ : Type} [IsSubReaderOf ρ₀ ρ]
-    {k : ρ₀ → Veil.VeilMultiExecM κ Int ρ PackedK α} {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K (k (readFrom rd) rd st)) :
-    AllOkSize K (((MonadFlatMapGo.go (m := Veil.VeilExecM m ρ PackedK)
-      (n := Veil.VeilMultiExecM κ Int ρ PackedK) (MonadReader.read (ρ := ρ₀))) >>= k) rd st) :=
-  hk
-
-theorem allOkSize_go_modifyGet_bind {κ ρ α β : Type} {m : Veil.Mode} {K : Nat}
-    {τ : Type} [IsSubStateOf τ PackedK]
-    {f : τ → α × τ} {k : α → Veil.VeilMultiExecM κ Int ρ PackedK β} {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K (k (f (getFrom st)).1 rd (setIn (f (getFrom st)).2 st))) :
-    AllOkSize K (((MonadFlatMapGo.go (m := Veil.VeilExecM m ρ PackedK)
-      (n := Veil.VeilMultiExecM κ Int ρ PackedK) (MonadState.modifyGet f)) >>= k) rd st) :=
-  hk
-
-theorem allOkSize_go_modifyGet_bind_refl {κ ρ α β : Type} {m : Veil.Mode} {K : Nat}
-    {f : PackedK → α × PackedK} {k : α → Veil.VeilMultiExecM κ Int ρ PackedK β}
-    {rd : ρ} {st : PackedK} {a : α} {s' : PackedK}
-    (hf : f st = (a, s')) (hk : AllOkSize K (k a rd s')) :
-    AllOkSize K (((MonadFlatMapGo.go (m := Veil.VeilExecM m ρ PackedK)
-      (n := Veil.VeilMultiExecM κ Int ρ PackedK) (MonadState.modifyGet f)) >>= k) rd st) := by
-  have : AllOkSize K (k (f st).1 rd (f st).2) := by rw [hf]; exact hk
-  exact this
-
-theorem allOkSize_getThen {κ ε ρ τ α : Type} {K : Nat} [IsSubStateOf τ PackedK]
-    {k : τ → Veil.VeilMultiExecM κ ε ρ PackedK α} {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K (k (getFrom st) rd st)) :
-    AllOkSize K (Veil.Extract.VeilMultiExecM.getThen k rd st) := hk
-
-theorem allOkSize_getThen_refl {κ ε ρ α : Type} {K : Nat}
-    {k : PackedK → Veil.VeilMultiExecM κ ε ρ PackedK α} {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K (k st rd st)) :
-    AllOkSize K (Veil.Extract.VeilMultiExecM.getThen k rd st) := hk
-
-theorem allOkSize_readThen {κ ε ρ ρ₀ α : Type} {K : Nat} [IsSubReaderOf ρ₀ ρ]
-    {k : ρ₀ → Veil.VeilMultiExecM κ ε ρ PackedK α} {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K (k (readFrom rd) rd st)) :
-    AllOkSize K (Veil.Extract.VeilMultiExecM.readThen k rd st) := hk
-
-theorem allOkSize_readThen_refl {κ ε ρ α : Type} {K : Nat}
-    {k : ρ → Veil.VeilMultiExecM κ ε ρ PackedK α} {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K (k rd rd st)) :
-    AllOkSize K (Veil.Extract.VeilMultiExecM.readThen k rd st) := hk
-
-theorem allOkSize_modifyGetThen {κ ε ρ τ α β : Type} {K : Nat} [IsSubStateOf τ PackedK]
-    {f : τ → α × τ} {k : α → Veil.VeilMultiExecM κ ε ρ PackedK β} {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K (match f (getFrom st) with | (a, x') => k a rd (setIn x' st))) :
-    AllOkSize K (Veil.Extract.VeilMultiExecM.modifyGetThen f k rd st) := hk
-
-theorem allOkSize_modifyGetThen_refl {κ ε ρ α β : Type} {K : Nat}
-    {f : PackedK → α × PackedK} {k : α → Veil.VeilMultiExecM κ ε ρ PackedK β} {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K (match f st with | (a, x') => k a rd x')) :
-    AllOkSize K (Veil.Extract.VeilMultiExecM.modifyGetThen f k rd st) := hk
-
-theorem allOkSize_getThen_bind {κ ε ρ τ γ α : Type} {K : Nat} [IsSubStateOf τ PackedK]
-    {k1 : τ → Veil.VeilMultiExecM κ ε ρ PackedK γ} {k2 : γ → Veil.VeilMultiExecM κ ε ρ PackedK α}
-    {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K ((k1 (getFrom st) >>= k2) rd st)) :
-    AllOkSize K ((Veil.Extract.VeilMultiExecM.getThen k1 >>= k2) rd st) := hk
-
-theorem allOkSize_getThen_bind_refl {κ ε ρ γ α : Type} {K : Nat}
-    {k1 : PackedK → Veil.VeilMultiExecM κ ε ρ PackedK γ} {k2 : γ → Veil.VeilMultiExecM κ ε ρ PackedK α}
-    {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K ((k1 st >>= k2) rd st)) :
-    AllOkSize K ((Veil.Extract.VeilMultiExecM.getThen k1 >>= k2) rd st) := hk
-
-theorem allOkSize_readThen_bind {κ ε ρ ρ₀ γ α : Type} {K : Nat} [IsSubReaderOf ρ₀ ρ]
-    {k1 : ρ₀ → Veil.VeilMultiExecM κ ε ρ PackedK γ} {k2 : γ → Veil.VeilMultiExecM κ ε ρ PackedK α}
-    {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K ((k1 (readFrom rd) >>= k2) rd st)) :
-    AllOkSize K ((Veil.Extract.VeilMultiExecM.readThen k1 >>= k2) rd st) := hk
-
-theorem allOkSize_readThen_bind_refl {κ ε ρ γ α : Type} {K : Nat}
-    {k1 : ρ → Veil.VeilMultiExecM κ ε ρ PackedK γ} {k2 : γ → Veil.VeilMultiExecM κ ε ρ PackedK α}
-    {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K ((k1 rd >>= k2) rd st)) :
-    AllOkSize K ((Veil.Extract.VeilMultiExecM.readThen k1 >>= k2) rd st) := hk
-
-theorem allOkSize_modifyGetThen_bind {κ ε ρ τ δ γ α : Type} {K : Nat} [IsSubStateOf τ PackedK]
-    {f : τ → δ × τ} {k1 : δ → Veil.VeilMultiExecM κ ε ρ PackedK γ} {k2 : γ → Veil.VeilMultiExecM κ ε ρ PackedK α}
-    {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K (match f (getFrom st) with | (a, x') => (k1 a >>= k2) rd (setIn x' st))) :
-    AllOkSize K ((Veil.Extract.VeilMultiExecM.modifyGetThen f k1 >>= k2) rd st) := hk
-
-theorem allOkSize_modifyGetThen_bind_refl {κ ε ρ δ γ α : Type} {K : Nat}
-    {f : PackedK → δ × PackedK} {k1 : δ → Veil.VeilMultiExecM κ ε ρ PackedK γ} {k2 : γ → Veil.VeilMultiExecM κ ε ρ PackedK α}
-    {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K (match f st with | (a, x') => (k1 a >>= k2) rd x')) :
-    AllOkSize K ((Veil.Extract.VeilMultiExecM.modifyGetThen f k1 >>= k2) rd st) := hk
-
-theorem allOkSize_pure_bind {κ ε ρ α β : Type} {K : Nat}
-    {x : α} {k : α → Veil.VeilMultiExecM κ ε ρ PackedK β} {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K (k x rd st)) :
-    AllOkSize K (((pure x : Veil.VeilMultiExecM κ ε ρ PackedK α) >>= k) rd st) :=
-  hk
-
-theorem allOkSize_empty_bind {κ ε ρ α β : Type} {K : Nat}
-    {k : α → Veil.VeilMultiExecM κ ε ρ PackedK β} {rd : ρ} {st : PackedK} :
-    AllOkSize K (((liftM (Veil.Extract.TsilT.empty : TsilT (PeDivM (List κ)) α) :
-      Veil.VeilMultiExecM κ ε ρ PackedK α) >>= k) rd st) := by
-  rintro _ _ ⟨_, hmem⟩; cases hmem
-
-theorem allOkSize_log_bind {κ ε ρ α : Type} [Veil.LogSwitch] {K : Nat}
-    {w : κ} {k : PUnit → Veil.VeilMultiExecM κ ε ρ PackedK α} {rd : ρ} {st : PackedK}
-    (hk : AllOkSize K (k PUnit.unit rd st)) :
-    AllOkSize K (((MonadPersistentLog.log w : Veil.VeilMultiExecM κ ε ρ PackedK PUnit) >>= k) rd st) := by
-  intro a p' hok
-  exact hk a p' ((hasOk_log_bind_iff w k rd st a p').mp hok)
 
 theorem allOkSize_bind {κ ε ρ α β : Type} {K : Nat}
     {m : Veil.VeilMultiExecM κ ε ρ PackedK α} {k : α → Veil.VeilMultiExecM κ ε ρ PackedK β}
@@ -649,15 +622,6 @@ theorem allOkSize_bind {κ ε ρ α β : Type} {K : Nat}
   obtain ⟨a, p₁, hokM, hokK⟩ := (hasOk_bind_iff m k rd st b p').mp hok
   exact hk a p₁ (hm a p₁ hokM) b p' hokK
 
-theorem allOkSize_bind_assoc {κ ε ρ α₁ α₂ β : Type} {K : Nat}
-    {m : Veil.VeilMultiExecM κ ε ρ PackedK α₁}
-    {f : α₁ → Veil.VeilMultiExecM κ ε ρ PackedK α₂}
-    {g : α₂ → Veil.VeilMultiExecM κ ε ρ PackedK β}
-    {rd : ρ} {st : PackedK}
-    (h : AllOkSize K ((m >>= fun x => f x >>= g) rd st)) :
-    AllOkSize K (((m >>= f) >>= g) rd st) := by
-  rwa [bind_assoc]
-
 theorem allOkSize_opMap {κ ε ρ τ α : Type} {K : Nat}
     {xs : List τ} {f : τ → Veil.VeilMultiExecM κ ε ρ PackedK α} {rd : ρ} {st : PackedK}
     (hf : ∀ x, AllOkSize K (f x rd st)) :
@@ -666,35 +630,10 @@ theorem allOkSize_opMap {κ ε ρ τ α : Type} {K : Nat}
   obtain ⟨x, _, hokX⟩ := (hasOk_opMap_iff xs f rd st a p').mp hok
   exact hf x a p' hokX
 
-theorem allOkSize_opMap_bind {κ ε ρ τ γ α : Type} {K : Nat}
-    {xs : List τ} {f : τ → Veil.VeilMultiExecM κ ε ρ PackedK γ}
-    {k : γ → Veil.VeilMultiExecM κ ε ρ PackedK α} {rd : ρ} {st : PackedK}
-    (hf : ∀ x, AllOkSize K ((f x >>= k) rd st)) :
-    AllOkSize K (((MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ ε ρ PackedK) xs f) >>= k) rd st) := by
-  have hdist : ((MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ ε ρ PackedK) xs f) >>= k) =
-      MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ ε ρ PackedK) xs (fun x => f x >>= k) := by
-    rw [MonadFlatMap'.opMap_eq, MonadFlatMap'.opMap_eq, ← MonadFlatMap'BindDistributive.bind_distrib, List.map_map]
-    rfl
-  rw [hdist]
-  exact allOkSize_opMap hf
-
 theorem allOkSize_ite {κ ε α : Type} {K : Nat} {c : Prop} [Decidable c]
     {t e : List (List κ × DivM (Except ε α × PackedK))}
     (ht : c → AllOkSize K t) (he : ¬ c → AllOkSize K e) :
     AllOkSize K (if c then t else e) := by
-  by_cases hc : c <;> simp [hc, ht, he]
-
-theorem allOkSize_ite_app {κ ε ρ α : Type} {K : Nat} {c : Prop} [Decidable c]
-    {t e : Veil.VeilMultiExecM κ ε ρ PackedK α} {rd : ρ} {st : PackedK}
-    (ht : c → AllOkSize K (t rd st)) (he : ¬ c → AllOkSize K (e rd st)) :
-    AllOkSize K ((if c then t else e) rd st) := by
-  by_cases hc : c <;> simp [hc, ht, he]
-
-theorem allOkSize_ite_bind {κ ε ρ γ α : Type} {K : Nat} {c : Prop} [Decidable c]
-    {t e : Veil.VeilMultiExecM κ ε ρ PackedK γ} {k : γ → Veil.VeilMultiExecM κ ε ρ PackedK α}
-    {rd : ρ} {st : PackedK}
-    (ht : c → AllOkSize K ((t >>= k) rd st)) (he : ¬ c → AllOkSize K ((e >>= k) rd st)) :
-    AllOkSize K (((if c then t else e) >>= k) rd st) := by
   by_cases hc : c <;> simp [hc, ht, he]
 
 theorem allOkSize_dite {κ ε α : Type} {K : Nat} {c : Prop} [Decidable c]
@@ -704,34 +643,30 @@ theorem allOkSize_dite {κ ε α : Type} {K : Nat} {c : Prop} [Decidable c]
     AllOkSize K (if h : c then t h else e h) := by
   by_cases hc : c <;> simp [hc, ht, he]
 
-theorem allOkSize_dite_app {κ ε ρ α : Type} {K : Nat} {c : Prop} [Decidable c]
-    {t : c → Veil.VeilMultiExecM κ ε ρ PackedK α}
-    {e : ¬ c → Veil.VeilMultiExecM κ ε ρ PackedK α} {rd : ρ} {st : PackedK}
-    (ht : ∀ h, AllOkSize K (t h rd st)) (he : ∀ h, AllOkSize K (e h rd st)) :
-    AllOkSize K ((if h : c then t h else e h) rd st) := by
-  by_cases hc : c <;> simp [hc, ht, he]
-
-theorem allOkSize_dite_bind {κ ε ρ γ α : Type} {K : Nat} {c : Prop} [Decidable c]
-    {t : c → Veil.VeilMultiExecM κ ε ρ PackedK γ}
-    {e : ¬ c → Veil.VeilMultiExecM κ ε ρ PackedK γ}
-    {k : γ → Veil.VeilMultiExecM κ ε ρ PackedK α} {rd : ρ} {st : PackedK}
-    (ht : ∀ h, AllOkSize K ((t h >>= k) rd st)) (he : ∀ h, AllOkSize K ((e h >>= k) rd st)) :
-    AllOkSize K (((if h : c then t h else e h) >>= k) rd st) := by
-  by_cases hc : c <;> simp [hc, ht, he]
-
 /-! ### `SimRes` Combinators -/
 
-theorem simRes_of_eq_left {κ₁ κ₂ ε α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
+theorem simRes_of_hasOkEq_left {κ₁ κ₂ ε α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
     {rs₁ rs₁' : List (List κ₁ × DivM (Except ε α × σ₁))}
     {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (heq : rs₁ = rs₁') (h : SimRes enc rs₁' rs₂) : SimRes enc rs₁ rs₂ :=
-  heq ▸ h
+    (heq : HasOkEq rs₁ rs₁') (h : SimRes enc rs₁' rs₂) : SimRes enc rs₁ rs₂ :=
+  fun a s' hok => h a s' ((heq a s').mp hok)
+
+theorem simRes_of_hasOkEq_right {κ₁ κ₂ ε α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
+    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
+    {rs₂ rs₂' : List (List κ₂ × DivM (Except ε α × σ₂))}
+    (heq : HasOkEq rs₂ rs₂') (h : SimRes enc rs₁ rs₂') : SimRes enc rs₁ rs₂ :=
+  fun a s' hok => (heq a (enc s')).mpr (h a s' hok)
 
 theorem simRes_of_eq_right {κ₁ κ₂ ε α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
     {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
     {rs₂ rs₂' : List (List κ₂ × DivM (Except ε α × σ₂))}
     (heq : rs₂ = rs₂') (h : SimRes enc rs₁ rs₂') : SimRes enc rs₁ rs₂ :=
   heq ▸ h
+
+theorem simRes_nil_left {κ₁ κ₂ ε α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
+    {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))} :
+    SimRes (κ₁ := κ₁) enc [] rs₂ := by
+  rintro _ _ ⟨_, hmem⟩; cases hmem
 
 theorem simRes_pure {κ₁ κ₂ ε ρ σ₁ σ₂ α : Type} {enc : σ₁ → σ₂}
     {x₁ x₂ : α} {rd : ρ} {st₁ : σ₁} {st₂ : σ₂}
@@ -744,354 +679,6 @@ theorem simRes_pure {κ₁ κ₂ ε ρ σ₁ σ₂ α : Type} {enc : σ₁ → �
   simp only [List.mem_singleton, Prod.mk.injEq, DivM.res.injEq, Except.ok.injEq] at hmem
   rcases hmem with ⟨_, rfl, rfl⟩
   exact ⟨[], List.mem_cons_self⟩
-
-theorem simRes_empty_left {κ₁ κ₂ ε ρ σ₁ σ₂ α : Type} {enc : σ₁ → σ₂}
-    {rd : ρ} {st₁ : σ₁} {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))} :
-    SimRes enc ((liftM (Veil.Extract.TsilT.empty : TsilT (PeDivM (List κ₁)) α) :
-      Veil.VeilMultiExecM κ₁ ε ρ σ₁ α) rd st₁) rs₂ := by
-  rintro _ _ ⟨_, hmem⟩; cases hmem
-
-theorem simRes_nil_left {κ₁ κ₂ ε α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
-    {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))} :
-    SimRes (κ₁ := κ₁) enc [] rs₂ := by
-  rintro _ _ ⟨_, hmem⟩; cases hmem
-
-theorem simRes_modifyGet {κ₁ κ₂ ρ σ₁ σ₂ τ₁ τ₂ α : Type} {m₁ m₂ : Veil.Mode}
-    {enc : σ₁ → σ₂} [IsSubStateOf τ₁ σ₁] [IsSubStateOf τ₂ σ₂]
-    {f₁ : τ₁ → α × τ₁} {f₂ : τ₂ → α × τ₂} {rd : ρ} {st₁ : σ₁} {st₂ : σ₂}
-    (ha : (f₁ (getFrom st₁)).1 = (f₂ (getFrom st₂)).1)
-    (hs : setIn (f₂ (getFrom st₂)).2 st₂ = enc (setIn (f₁ (getFrom st₁)).2 st₁)) :
-    SimRes enc
-      ((MonadFlatMapGo.go (m := Veil.VeilExecM m₁ ρ σ₁) (n := Veil.VeilMultiExecM κ₁ Int ρ σ₁)
-        (MonadState.modifyGet f₁)) rd st₁)
-      ((MonadFlatMapGo.go (m := Veil.VeilExecM m₂ ρ σ₂) (n := Veil.VeilMultiExecM κ₂ Int ρ σ₂)
-        (MonadState.modifyGet f₂)) rd st₂) := by
-  rintro a s' ⟨_, hmem⟩
-  change (_, DivM.res (Except.ok a, s')) ∈
-    [([], DivM.res (Except.ok (f₁ (getFrom st₁)).1, setIn (f₁ (getFrom st₁)).2 st₁))] at hmem
-  simp only [List.mem_singleton, Prod.mk.injEq, DivM.res.injEq, Except.ok.injEq] at hmem
-  rcases hmem with ⟨_, rfl, rfl⟩
-  rw [ha, ← hs]
-  exact ⟨[], List.mem_cons_self⟩
-
-theorem simRes_modifyGet_refl {κ₁ κ₂ ρ σ₁ σ₂ α : Type} {m₁ m₂ : Veil.Mode}
-    {enc : σ₁ → σ₂}
-    {f₁ : σ₁ → α × σ₁} {f₂ : σ₂ → α × σ₂} {rd : ρ} {st₁ : σ₁} {st₂ : σ₂}
-    {a₁ a₂ : α} {s₁' : σ₁} {s₂' : σ₂}
-    (hf₁ : f₁ st₁ = (a₁, s₁')) (hf₂ : f₂ st₂ = (a₂, s₂'))
-    (ha : a₁ = a₂) (hs : s₂' = enc s₁') :
-    SimRes enc
-      ((MonadFlatMapGo.go (m := Veil.VeilExecM m₁ ρ σ₁) (n := Veil.VeilMultiExecM κ₁ Int ρ σ₁)
-        (MonadState.modifyGet f₁)) rd st₁)
-      ((MonadFlatMapGo.go (m := Veil.VeilExecM m₂ ρ σ₂) (n := Veil.VeilMultiExecM κ₂ Int ρ σ₂)
-        (MonadState.modifyGet f₂)) rd st₂) := by
-  rintro a s' ⟨_, hmem⟩
-  change (_, DivM.res (Except.ok a, s')) ∈
-    [([], DivM.res (Except.ok (f₁ st₁).1, (f₁ st₁).2))] at hmem
-  rw [hf₁] at hmem
-  simp only [List.mem_singleton, Prod.mk.injEq, DivM.res.injEq, Except.ok.injEq] at hmem
-  rcases hmem with ⟨_, rfl, rfl⟩
-  refine ⟨[], ?_⟩
-  change ([], DivM.res (Except.ok a, enc s')) ∈
-    [([], DivM.res (Except.ok (f₂ st₂).1, (f₂ st₂).2))]
-  rw [hf₂, ha, ← hs]
-  exact List.mem_cons_self
-
-theorem simRes_read {κ₁ κ₂ ρ ρ₀ σ₁ σ₂ : Type} {m₁ m₂ : Veil.Mode}
-    {enc : σ₁ → σ₂} [IsSubReaderOf ρ₀ ρ]
-    {rd : ρ} {st₁ : σ₁} {st₂ : σ₂} (hst : st₂ = enc st₁) :
-    SimRes enc
-      ((MonadFlatMapGo.go (m := Veil.VeilExecM m₁ ρ σ₁) (n := Veil.VeilMultiExecM κ₁ Int ρ σ₁)
-        (MonadReader.read (ρ := ρ₀))) rd st₁)
-      ((MonadFlatMapGo.go (m := Veil.VeilExecM m₂ ρ σ₂) (n := Veil.VeilMultiExecM κ₂ Int ρ σ₂)
-        (MonadReader.read (ρ := ρ₀))) rd st₂) := by
-  subst hst
-  rintro a s' ⟨_, hmem⟩
-  change (_, DivM.res (Except.ok a, s')) ∈ [([], DivM.res (Except.ok (readFrom rd), st₁))] at hmem
-  simp only [List.mem_singleton, Prod.mk.injEq, DivM.res.injEq, Except.ok.injEq] at hmem
-  rcases hmem with ⟨_, rfl, rfl⟩
-  exact ⟨[], List.mem_cons_self⟩
-
-theorem simRes_go_get_bind_left {κ₁ κ₂ ρ σ₁ σ₂ τ₁ α : Type} {m₁ : Veil.Mode}
-    {enc : σ₁ → σ₂} [IsSubStateOf τ₁ σ₁]
-    {k : τ₁ → Veil.VeilMultiExecM κ₁ Int ρ σ₁ α} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except Int α × σ₂))}
-    (h : SimRes enc (k (getFrom st₁) rd st₁) rs₂) :
-    SimRes enc (((MonadFlatMapGo.go (m := Veil.VeilExecM m₁ ρ σ₁)
-      (n := Veil.VeilMultiExecM κ₁ Int ρ σ₁) (MonadState.get (σ := τ₁))) >>= k) rd st₁) rs₂ :=
-  h
-
-theorem simRes_go_get_bind_right {κ₁ κ₂ ρ σ₁ σ₂ τ₂ α : Type} {m₂ : Veil.Mode}
-    {enc : σ₁ → σ₂} [IsSubStateOf τ₂ σ₂]
-    {rs₁ : List (List κ₁ × DivM (Except Int α × σ₁))}
-    {k : τ₂ → Veil.VeilMultiExecM κ₂ Int ρ σ₂ α} {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (k (getFrom st₂) rd st₂)) :
-    SimRes enc rs₁ (((MonadFlatMapGo.go (m := Veil.VeilExecM m₂ ρ σ₂)
-      (n := Veil.VeilMultiExecM κ₂ Int ρ σ₂) (MonadState.get (σ := τ₂))) >>= k) rd st₂) :=
-  h
-
-theorem simRes_go_read_bind_left {κ₁ κ₂ ρ ρ₀ σ₁ σ₂ α : Type} {m₁ : Veil.Mode}
-    {enc : σ₁ → σ₂} [IsSubReaderOf ρ₀ ρ]
-    {k : ρ₀ → Veil.VeilMultiExecM κ₁ Int ρ σ₁ α} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except Int α × σ₂))}
-    (h : SimRes enc (k (readFrom rd) rd st₁) rs₂) :
-    SimRes enc (((MonadFlatMapGo.go (m := Veil.VeilExecM m₁ ρ σ₁)
-      (n := Veil.VeilMultiExecM κ₁ Int ρ σ₁) (MonadReader.read (ρ := ρ₀))) >>= k) rd st₁) rs₂ :=
-  h
-
-theorem simRes_go_read_bind_right {κ₁ κ₂ ρ ρ₀ σ₁ σ₂ α : Type} {m₂ : Veil.Mode}
-    {enc : σ₁ → σ₂} [IsSubReaderOf ρ₀ ρ]
-    {rs₁ : List (List κ₁ × DivM (Except Int α × σ₁))}
-    {k : ρ₀ → Veil.VeilMultiExecM κ₂ Int ρ σ₂ α} {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (k (readFrom rd) rd st₂)) :
-    SimRes enc rs₁ (((MonadFlatMapGo.go (m := Veil.VeilExecM m₂ ρ σ₂)
-      (n := Veil.VeilMultiExecM κ₂ Int ρ σ₂) (MonadReader.read (ρ := ρ₀))) >>= k) rd st₂) :=
-  h
-
-theorem simRes_go_modifyGet_bind_left {κ₁ κ₂ ρ σ₁ σ₂ τ₁ α β : Type} {m₁ : Veil.Mode}
-    {enc : σ₁ → σ₂} [IsSubStateOf τ₁ σ₁]
-    {f : τ₁ → α × τ₁} {k : α → Veil.VeilMultiExecM κ₁ Int ρ σ₁ β} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except Int β × σ₂))}
-    (h : SimRes enc (k (f (getFrom st₁)).1 rd (setIn (f (getFrom st₁)).2 st₁)) rs₂) :
-    SimRes enc (((MonadFlatMapGo.go (m := Veil.VeilExecM m₁ ρ σ₁)
-      (n := Veil.VeilMultiExecM κ₁ Int ρ σ₁) (MonadState.modifyGet f)) >>= k) rd st₁) rs₂ :=
-  h
-
-theorem simRes_go_modifyGet_bind_right {κ₁ κ₂ ρ σ₁ σ₂ τ₂ α β : Type} {m₂ : Veil.Mode}
-    {enc : σ₁ → σ₂} [IsSubStateOf τ₂ σ₂]
-    {rs₁ : List (List κ₁ × DivM (Except Int β × σ₁))}
-    {f : τ₂ → α × τ₂} {k : α → Veil.VeilMultiExecM κ₂ Int ρ σ₂ β} {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (k (f (getFrom st₂)).1 rd (setIn (f (getFrom st₂)).2 st₂))) :
-    SimRes enc rs₁ (((MonadFlatMapGo.go (m := Veil.VeilExecM m₂ ρ σ₂)
-      (n := Veil.VeilMultiExecM κ₂ Int ρ σ₂) (MonadState.modifyGet f)) >>= k) rd st₂) :=
-  h
-
-theorem simRes_go_modifyGet_bind_refl_left {κ₁ κ₂ ρ σ₁ σ₂ α β : Type} {m₁ : Veil.Mode}
-    {enc : σ₁ → σ₂}
-    {f : σ₁ → α × σ₁} {k : α → Veil.VeilMultiExecM κ₁ Int ρ σ₁ β} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except Int β × σ₂))} {a : α} {s₁' : σ₁}
-    (hf : f st₁ = (a, s₁')) (h : SimRes enc (k a rd s₁') rs₂) :
-    SimRes enc (((MonadFlatMapGo.go (m := Veil.VeilExecM m₁ ρ σ₁)
-      (n := Veil.VeilMultiExecM κ₁ Int ρ σ₁) (MonadState.modifyGet f)) >>= k) rd st₁) rs₂ := by
-  have : SimRes enc (k (f st₁).1 rd (f st₁).2) rs₂ := by rw [hf]; exact h
-  exact this
-
-theorem simRes_go_modifyGet_bind_refl_right {κ₁ κ₂ ρ σ₁ σ₂ α β : Type} {m₂ : Veil.Mode}
-    {enc : σ₁ → σ₂}
-    {rs₁ : List (List κ₁ × DivM (Except Int β × σ₁))}
-    {f : σ₂ → α × σ₂} {k : α → Veil.VeilMultiExecM κ₂ Int ρ σ₂ β} {rd : ρ} {st₂ : σ₂}
-    {a : α} {s₂' : σ₂}
-    (hf : f st₂ = (a, s₂')) (h : SimRes enc rs₁ (k a rd s₂')) :
-    SimRes enc rs₁ (((MonadFlatMapGo.go (m := Veil.VeilExecM m₂ ρ σ₂)
-      (n := Veil.VeilMultiExecM κ₂ Int ρ σ₂) (MonadState.modifyGet f)) >>= k) rd st₂) := by
-  have : SimRes enc rs₁ (k (f st₂).1 rd (f st₂).2) := by rw [hf]; exact h
-  exact this
-
-theorem simRes_pure_bind_left {κ₁ κ₂ ε ρ σ₁ σ₂ α β : Type} {enc : σ₁ → σ₂}
-    {x : α} {k : α → Veil.VeilMultiExecM κ₁ ε ρ σ₁ β} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except ε β × σ₂))}
-    (h : SimRes enc (k x rd st₁) rs₂) :
-    SimRes enc (((pure x : Veil.VeilMultiExecM κ₁ ε ρ σ₁ α) >>= k) rd st₁) rs₂ :=
-  h
-
-theorem simRes_pure_bind_right {κ₁ κ₂ ε ρ σ₁ σ₂ α β : Type} {enc : σ₁ → σ₂}
-    {rs₁ : List (List κ₁ × DivM (Except ε β × σ₁))}
-    {x : α} {k : α → Veil.VeilMultiExecM κ₂ ε ρ σ₂ β} {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (k x rd st₂)) :
-    SimRes enc rs₁ (((pure x : Veil.VeilMultiExecM κ₂ ε ρ σ₂ α) >>= k) rd st₂) :=
-  h
-
-theorem simRes_empty_bind_left {κ₁ κ₂ ε ρ σ₁ σ₂ α β : Type} {enc : σ₁ → σ₂}
-    {k : α → Veil.VeilMultiExecM κ₁ ε ρ σ₁ β} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except ε β × σ₂))} :
-    SimRes enc (((liftM (Veil.Extract.TsilT.empty : TsilT (PeDivM (List κ₁)) α) :
-      Veil.VeilMultiExecM κ₁ ε ρ σ₁ α) >>= k) rd st₁) rs₂ := by
-  rintro _ _ ⟨_, hmem⟩; cases hmem
-
-theorem simRes_getThen_left {κ₁ κ₂ ε ρ σ₁ σ₂ τ₁ α : Type} {enc : σ₁ → σ₂} [IsSubStateOf τ₁ σ₁]
-    {k : τ₁ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc (k (getFrom st₁) rd st₁) rs₂) :
-    SimRes enc (Veil.Extract.VeilMultiExecM.getThen k rd st₁) rs₂ := h
-
-theorem simRes_getThen_right {κ₁ κ₂ ε ρ σ₁ σ₂ τ₂ α : Type} {enc : σ₁ → σ₂} [IsSubStateOf τ₂ σ₂]
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {k : τ₂ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α} {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (k (getFrom st₂) rd st₂)) :
-    SimRes enc rs₁ (Veil.Extract.VeilMultiExecM.getThen k rd st₂) := h
-
-theorem simRes_readThen_left {κ₁ κ₂ ε ρ ρ₀ σ₁ σ₂ α : Type} {enc : σ₁ → σ₂} [IsSubReaderOf ρ₀ ρ]
-    {k : ρ₀ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc (k (readFrom rd) rd st₁) rs₂) :
-    SimRes enc (Veil.Extract.VeilMultiExecM.readThen k rd st₁) rs₂ := h
-
-theorem simRes_readThen_right {κ₁ κ₂ ε ρ ρ₀ σ₁ σ₂ α : Type} {enc : σ₁ → σ₂} [IsSubReaderOf ρ₀ ρ]
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {k : ρ₀ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α} {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (k (readFrom rd) rd st₂)) :
-    SimRes enc rs₁ (Veil.Extract.VeilMultiExecM.readThen k rd st₂) := h
-
-theorem simRes_modifyGetThen_left {κ₁ κ₂ ε ρ σ₁ σ₂ τ₁ α β : Type} {enc : σ₁ → σ₂} [IsSubStateOf τ₁ σ₁]
-    {f : τ₁ → α × τ₁} {k : α → Veil.VeilMultiExecM κ₁ ε ρ σ₁ β} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except ε β × σ₂))}
-    (h : SimRes enc (match f (getFrom st₁) with | (a, x') => k a rd (setIn x' st₁)) rs₂) :
-    SimRes enc (Veil.Extract.VeilMultiExecM.modifyGetThen f k rd st₁) rs₂ := h
-
-theorem simRes_modifyGetThen_right {κ₁ κ₂ ε ρ σ₁ σ₂ τ₂ α β : Type} {enc : σ₁ → σ₂} [IsSubStateOf τ₂ σ₂]
-    {rs₁ : List (List κ₁ × DivM (Except ε β × σ₁))}
-    {f : τ₂ → α × τ₂} {k : α → Veil.VeilMultiExecM κ₂ ε ρ σ₂ β} {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (match f (getFrom st₂) with | (a, x') => k a rd (setIn x' st₂))) :
-    SimRes enc rs₁ (Veil.Extract.VeilMultiExecM.modifyGetThen f k rd st₂) := h
-
-theorem simRes_getThen_bind_left {κ₁ κ₂ ε ρ σ₁ σ₂ τ₁ γ α : Type} {enc : σ₁ → σ₂} [IsSubStateOf τ₁ σ₁]
-    {k1 : τ₁ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ γ} {k2 : γ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α}
-    {rd : ρ} {st₁ : σ₁} {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc ((k1 (getFrom st₁) >>= k2) rd st₁) rs₂) :
-    SimRes enc ((Veil.Extract.VeilMultiExecM.getThen k1 >>= k2) rd st₁) rs₂ := h
-
-theorem simRes_getThen_bind_right {κ₁ κ₂ ε ρ σ₁ σ₂ τ₂ γ α : Type} {enc : σ₁ → σ₂} [IsSubStateOf τ₂ σ₂]
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {k1 : τ₂ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ γ} {k2 : γ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α}
-    {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ ((k1 (getFrom st₂) >>= k2) rd st₂)) :
-    SimRes enc rs₁ ((Veil.Extract.VeilMultiExecM.getThen k1 >>= k2) rd st₂) := h
-
-theorem simRes_readThen_bind_left {κ₁ κ₂ ε ρ ρ₀ σ₁ σ₂ γ α : Type} {enc : σ₁ → σ₂} [IsSubReaderOf ρ₀ ρ]
-    {k1 : ρ₀ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ γ} {k2 : γ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α}
-    {rd : ρ} {st₁ : σ₁} {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc ((k1 (readFrom rd) >>= k2) rd st₁) rs₂) :
-    SimRes enc ((Veil.Extract.VeilMultiExecM.readThen k1 >>= k2) rd st₁) rs₂ := h
-
-theorem simRes_readThen_bind_right {κ₁ κ₂ ε ρ ρ₀ σ₁ σ₂ γ α : Type} {enc : σ₁ → σ₂} [IsSubReaderOf ρ₀ ρ]
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {k1 : ρ₀ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ γ} {k2 : γ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α}
-    {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ ((k1 (readFrom rd) >>= k2) rd st₂)) :
-    SimRes enc rs₁ ((Veil.Extract.VeilMultiExecM.readThen k1 >>= k2) rd st₂) := h
-
-theorem simRes_modifyGetThen_bind_left {κ₁ κ₂ ε ρ σ₁ σ₂ τ₁ δ γ α : Type} {enc : σ₁ → σ₂} [IsSubStateOf τ₁ σ₁]
-    {f : τ₁ → δ × τ₁} {k1 : δ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ γ} {k2 : γ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α}
-    {rd : ρ} {st₁ : σ₁} {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc (match f (getFrom st₁) with | (a, x') => (k1 a >>= k2) rd (setIn x' st₁)) rs₂) :
-    SimRes enc ((Veil.Extract.VeilMultiExecM.modifyGetThen f k1 >>= k2) rd st₁) rs₂ := h
-
-theorem simRes_modifyGetThen_bind_right {κ₁ κ₂ ε ρ σ₁ σ₂ τ₂ δ γ α : Type} {enc : σ₁ → σ₂} [IsSubStateOf τ₂ σ₂]
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {f : τ₂ → δ × τ₂} {k1 : δ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ γ} {k2 : γ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α}
-    {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (match f (getFrom st₂) with | (a, x') => (k1 a >>= k2) rd (setIn x' st₂))) :
-    SimRes enc rs₁ ((Veil.Extract.VeilMultiExecM.modifyGetThen f k1 >>= k2) rd st₂) := h
-
-theorem simRes_getThen_refl_left {κ₁ κ₂ ε ρ σ₁ σ₂ α : Type} {enc : σ₁ → σ₂}
-    {k : σ₁ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc (k st₁ rd st₁) rs₂) :
-    SimRes enc (Veil.Extract.VeilMultiExecM.getThen k rd st₁) rs₂ := h
-
-theorem simRes_getThen_refl_right {κ₁ κ₂ ε ρ σ₁ σ₂ α : Type} {enc : σ₁ → σ₂}
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {k : σ₂ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α} {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (k st₂ rd st₂)) :
-    SimRes enc rs₁ (Veil.Extract.VeilMultiExecM.getThen k rd st₂) := h
-
-theorem simRes_readThen_refl_left {κ₁ κ₂ ε ρ σ₁ σ₂ α : Type} {enc : σ₁ → σ₂}
-    {k : ρ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc (k rd rd st₁) rs₂) :
-    SimRes enc (Veil.Extract.VeilMultiExecM.readThen k rd st₁) rs₂ := h
-
-theorem simRes_readThen_refl_right {κ₁ κ₂ ε ρ σ₁ σ₂ α : Type} {enc : σ₁ → σ₂}
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {k : ρ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α} {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (k rd rd st₂)) :
-    SimRes enc rs₁ (Veil.Extract.VeilMultiExecM.readThen k rd st₂) := h
-
-theorem simRes_modifyGetThen_refl_left {κ₁ κ₂ ε ρ σ₁ σ₂ α β : Type} {enc : σ₁ → σ₂}
-    {f : σ₁ → α × σ₁} {k : α → Veil.VeilMultiExecM κ₁ ε ρ σ₁ β} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except ε β × σ₂))}
-    (h : SimRes enc (match f st₁ with | (a, x') => k a rd x') rs₂) :
-    SimRes enc (Veil.Extract.VeilMultiExecM.modifyGetThen f k rd st₁) rs₂ := h
-
-theorem simRes_modifyGetThen_refl_right {κ₁ κ₂ ε ρ σ₁ σ₂ α β : Type} {enc : σ₁ → σ₂}
-    {rs₁ : List (List κ₁ × DivM (Except ε β × σ₁))}
-    {f : σ₂ → α × σ₂} {k : α → Veil.VeilMultiExecM κ₂ ε ρ σ₂ β} {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (match f st₂ with | (a, x') => k a rd x')) :
-    SimRes enc rs₁ (Veil.Extract.VeilMultiExecM.modifyGetThen f k rd st₂) := h
-
-theorem simRes_getThen_bind_refl_left {κ₁ κ₂ ε ρ σ₁ σ₂ γ α : Type} {enc : σ₁ → σ₂}
-    {k1 : σ₁ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ γ} {k2 : γ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α}
-    {rd : ρ} {st₁ : σ₁} {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc ((k1 st₁ >>= k2) rd st₁) rs₂) :
-    SimRes enc ((Veil.Extract.VeilMultiExecM.getThen k1 >>= k2) rd st₁) rs₂ := h
-
-theorem simRes_getThen_bind_refl_right {κ₁ κ₂ ε ρ σ₁ σ₂ γ α : Type} {enc : σ₁ → σ₂}
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {k1 : σ₂ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ γ} {k2 : γ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α}
-    {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ ((k1 st₂ >>= k2) rd st₂)) :
-    SimRes enc rs₁ ((Veil.Extract.VeilMultiExecM.getThen k1 >>= k2) rd st₂) := h
-
-theorem simRes_readThen_bind_refl_left {κ₁ κ₂ ε ρ σ₁ σ₂ γ α : Type} {enc : σ₁ → σ₂}
-    {k1 : ρ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ γ} {k2 : γ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α}
-    {rd : ρ} {st₁ : σ₁} {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc ((k1 rd >>= k2) rd st₁) rs₂) :
-    SimRes enc ((Veil.Extract.VeilMultiExecM.readThen k1 >>= k2) rd st₁) rs₂ := h
-
-theorem simRes_readThen_bind_refl_right {κ₁ κ₂ ε ρ σ₁ σ₂ γ α : Type} {enc : σ₁ → σ₂}
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {k1 : ρ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ γ} {k2 : γ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α}
-    {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ ((k1 rd >>= k2) rd st₂)) :
-    SimRes enc rs₁ ((Veil.Extract.VeilMultiExecM.readThen k1 >>= k2) rd st₂) := h
-
-theorem simRes_modifyGetThen_bind_refl_left {κ₁ κ₂ ε ρ σ₁ σ₂ δ γ α : Type} {enc : σ₁ → σ₂}
-    {f : σ₁ → δ × σ₁} {k1 : δ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ γ} {k2 : γ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α}
-    {rd : ρ} {st₁ : σ₁} {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc (match f st₁ with | (a, x') => (k1 a >>= k2) rd x') rs₂) :
-    SimRes enc ((Veil.Extract.VeilMultiExecM.modifyGetThen f k1 >>= k2) rd st₁) rs₂ := h
-
-theorem simRes_modifyGetThen_bind_refl_right {κ₁ κ₂ ε ρ σ₁ σ₂ δ γ α : Type} {enc : σ₁ → σ₂}
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {f : σ₂ → δ × σ₂} {k1 : δ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ γ} {k2 : γ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α}
-    {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (match f st₂ with | (a, x') => (k1 a >>= k2) rd x')) :
-    SimRes enc rs₁ ((Veil.Extract.VeilMultiExecM.modifyGetThen f k1 >>= k2) rd st₂) := h
-
-theorem simRes_log_bind_left {κ₁ κ₂ ε ρ σ₁ σ₂ α : Type} [Veil.LogSwitch] {enc : σ₁ → σ₂}
-    {w : κ₁} {k : PUnit → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc (k PUnit.unit rd st₁) rs₂) :
-    SimRes enc (((MonadPersistentLog.log w : Veil.VeilMultiExecM κ₁ ε ρ σ₁ PUnit) >>= k) rd st₁) rs₂ := by
-  intro a s' hok
-  exact h a s' ((hasOk_log_bind_iff w k rd st₁ a s').mp hok)
-
-theorem simRes_log_bind_right {κ₁ κ₂ ε ρ σ₁ σ₂ α : Type} [Veil.LogSwitch] {enc : σ₁ → σ₂}
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {w : κ₂} {k : PUnit → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α} {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (k PUnit.unit rd st₂)) :
-    SimRes enc rs₁ (((MonadPersistentLog.log w : Veil.VeilMultiExecM κ₂ ε ρ σ₂ PUnit) >>= k) rd st₂) := by
-  intro a s' hok
-  exact (hasOk_log_bind_iff w k rd st₂ a (enc s')).mpr (h a s' hok)
-
-theorem simRes_bind_assoc_left {κ₁ κ₂ ε ρ σ₁ σ₂ α₁ α₂ β : Type} {enc : σ₁ → σ₂}
-    {m : Veil.VeilMultiExecM κ₁ ε ρ σ₁ α₁}
-    {f : α₁ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α₂}
-    {g : α₂ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ β}
-    {rd : ρ} {st₁ : σ₁} {rs₂ : List (List κ₂ × DivM (Except ε β × σ₂))}
-    (h : SimRes enc ((m >>= fun x => f x >>= g) rd st₁) rs₂) :
-    SimRes enc (((m >>= f) >>= g) rd st₁) rs₂ := by
-  rwa [bind_assoc]
-
-theorem simRes_bind_assoc_right {κ₁ κ₂ ε ρ σ₁ σ₂ α₁ α₂ β : Type} {enc : σ₁ → σ₂}
-    {rs₁ : List (List κ₁ × DivM (Except ε β × σ₁))}
-    {m : Veil.VeilMultiExecM κ₂ ε ρ σ₂ α₁}
-    {f : α₁ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α₂}
-    {g : α₂ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ β}
-    {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ ((m >>= fun x => f x >>= g) rd st₂)) :
-    SimRes enc rs₁ (((m >>= f) >>= g) rd st₂) := by
-  rwa [bind_assoc]
 
 theorem simRes_bind {κ₁ κ₂ ε ρ σ₁ σ₂ α β : Type} {enc : σ₁ → σ₂}
     {m₁ : Veil.VeilMultiExecM κ₁ ε ρ σ₁ α} {k₁ : α → Veil.VeilMultiExecM κ₁ ε ρ σ₁ β}
@@ -1117,30 +704,6 @@ theorem simRes_opMap {κ₁ κ₂ ε ρ σ₁ σ₂ τ α : Type} {enc : σ₁ �
   obtain ⟨x, hx, hokX⟩ := (hasOk_opMap_iff xs₁ f₁ rd st₁ a s').mp hok
   exact (hasOk_opMap_iff xs₂ f₂ rd st₂ a (enc s')).mpr ⟨x, hxs x hx, hf x a s' hokX⟩
 
-theorem simRes_opMap_bind_left {κ₁ κ₂ ε ρ σ₁ σ₂ τ γ α : Type} {enc : σ₁ → σ₂}
-    {xs : List τ} {f : τ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ γ}
-    {k : γ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α} {rd : ρ} {st₁ : σ₁}
-    {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc (MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ₁ ε ρ σ₁) xs (fun x => f x >>= k) rd st₁) rs₂) :
-    SimRes enc (((MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ₁ ε ρ σ₁) xs f) >>= k) rd st₁) rs₂ := by
-  have hdist : ((MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ₁ ε ρ σ₁) xs f) >>= k) =
-      MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ₁ ε ρ σ₁) xs (fun x => f x >>= k) := by
-    rw [MonadFlatMap'.opMap_eq, MonadFlatMap'.opMap_eq, ← MonadFlatMap'BindDistributive.bind_distrib, List.map_map]
-    rfl
-  rwa [hdist]
-
-theorem simRes_opMap_bind_right {κ₁ κ₂ ε ρ σ₁ σ₂ τ γ α : Type} {enc : σ₁ → σ₂}
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {xs : List τ} {f : τ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ γ}
-    {k : γ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α} {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ₂ ε ρ σ₂) xs (fun x => f x >>= k) rd st₂)) :
-    SimRes enc rs₁ (((MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ₂ ε ρ σ₂) xs f) >>= k) rd st₂) := by
-  have hdist : ((MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ₂ ε ρ σ₂) xs f) >>= k) =
-      MonadFlatMap'.opMap (m := Veil.VeilMultiExecM κ₂ ε ρ σ₂) xs (fun x => f x >>= k) := by
-    rw [MonadFlatMap'.opMap_eq, MonadFlatMap'.opMap_eq, ← MonadFlatMap'BindDistributive.bind_distrib, List.map_map]
-    rfl
-  rwa [hdist]
-
 theorem simRes_ite {κ₁ κ₂ ε α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
     {c₁ c₂ : Prop} [Decidable c₁] [Decidable c₂]
     {t₁ e₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
@@ -1151,35 +714,6 @@ theorem simRes_ite {κ₁ κ₂ ε α σ₁ σ₂ : Type} {enc : σ₁ → σ₂
   by_cases h : c₁
   · simp [h, ht h]
   · simp [h, he h]
-
-theorem simRes_ite_app {κ₁ κ₂ ε ρ α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
-    {c₁ c₂ : Prop} [Decidable c₁] [Decidable c₂]
-    {t₁ e₁ : Veil.VeilMultiExecM κ₁ ε ρ σ₁ α} {t₂ e₂ : Veil.VeilMultiExecM κ₂ ε ρ σ₂ α}
-    {rd : ρ} {st₁ : σ₁} {st₂ : σ₂}
-    (hc : c₁ = c₂) (ht : c₁ → SimRes enc (t₁ rd st₁) (t₂ rd st₂))
-    (he : ¬ c₁ → SimRes enc (e₁ rd st₁) (e₂ rd st₂)) :
-    SimRes enc ((if c₁ then t₁ else e₁) rd st₁) ((if c₂ then t₂ else e₂) rd st₂) := by
-  subst hc
-  by_cases h : c₁
-  · simp [h, ht h]
-  · simp [h, he h]
-
-theorem simRes_ite_bind_left {κ₁ κ₂ ε ρ γ α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
-    {c : Prop} [Decidable c]
-    {t e : Veil.VeilMultiExecM κ₁ ε ρ σ₁ γ} {k : γ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α}
-    {rd : ρ} {st₁ : σ₁} {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc (if c then (t >>= k) rd st₁ else (e >>= k) rd st₁) rs₂) :
-    SimRes enc (((if c then t else e) >>= k) rd st₁) rs₂ := by
-  by_cases hc : c <;> simp [hc] at h ⊢ <;> exact h
-
-theorem simRes_ite_bind_right {κ₁ κ₂ ε ρ γ α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {c : Prop} [Decidable c]
-    {t e : Veil.VeilMultiExecM κ₂ ε ρ σ₂ γ} {k : γ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α}
-    {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (if c then (t >>= k) rd st₂ else (e >>= k) rd st₂)) :
-    SimRes enc rs₁ (((if c then t else e) >>= k) rd st₂) := by
-  by_cases hc : c <;> simp [hc] at h ⊢ <;> exact h
 
 theorem simRes_dite {κ₁ κ₂ ε α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
     {c₁ c₂ : Prop} [Decidable c₁] [Decidable c₂]
@@ -1195,38 +729,6 @@ theorem simRes_dite {κ₁ κ₂ ε α σ₁ σ₂ : Type} {enc : σ₁ → σ�
   by_cases h : c₁
   · simp [h, ht h]
   · simp [h, he h]
-
-theorem simRes_dite_app {κ₁ κ₂ ε ρ α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
-    {c₁ c₂ : Prop} [Decidable c₁] [Decidable c₂]
-    {t₁ : c₁ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α} {e₁ : ¬ c₁ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α}
-    {t₂ : c₂ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α} {e₂ : ¬ c₂ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α}
-    {rd : ρ} {st₁ : σ₁} {st₂ : σ₂}
-    (hc : c₁ = c₂)
-    (ht : ∀ h₁ : c₁, SimRes enc (t₁ h₁ rd st₁) (t₂ (hc ▸ h₁) rd st₂))
-    (he : ∀ h₁ : ¬ c₁, SimRes enc (e₁ h₁ rd st₁) (e₂ (hc ▸ h₁) rd st₂)) :
-    SimRes enc ((if h : c₁ then t₁ h else e₁ h) rd st₁) ((if h : c₂ then t₂ h else e₂ h) rd st₂) := by
-  subst hc
-  by_cases h : c₁
-  · simp [h, ht h]
-  · simp [h, he h]
-
-theorem simRes_dite_bind_left {κ₁ κ₂ ε ρ γ α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
-    {c : Prop} [Decidable c]
-    {t : c → Veil.VeilMultiExecM κ₁ ε ρ σ₁ γ} {e : ¬ c → Veil.VeilMultiExecM κ₁ ε ρ σ₁ γ}
-    {k : γ → Veil.VeilMultiExecM κ₁ ε ρ σ₁ α}
-    {rd : ρ} {st₁ : σ₁} {rs₂ : List (List κ₂ × DivM (Except ε α × σ₂))}
-    (h : SimRes enc (if hc : c then (t hc >>= k) rd st₁ else (e hc >>= k) rd st₁) rs₂) :
-    SimRes enc (((if hc : c then t hc else e hc) >>= k) rd st₁) rs₂ := by
-  by_cases hc : c <;> simp [hc] at h ⊢ <;> exact h
-
-theorem simRes_dite_bind_right {κ₁ κ₂ ε ρ γ α σ₁ σ₂ : Type} {enc : σ₁ → σ₂}
-    {rs₁ : List (List κ₁ × DivM (Except ε α × σ₁))}
-    {c : Prop} [Decidable c]
-    {t : c → Veil.VeilMultiExecM κ₂ ε ρ σ₂ γ} {e : ¬ c → Veil.VeilMultiExecM κ₂ ε ρ σ₂ γ}
-    {k : γ → Veil.VeilMultiExecM κ₂ ε ρ σ₂ α} {rd : ρ} {st₂ : σ₂}
-    (h : SimRes enc rs₁ (if hc : c then (t hc >>= k) rd st₂ else (e hc >>= k) rd st₂)) :
-    SimRes enc rs₁ (((if hc : c then t hc else e hc) >>= k) rd st₂) := by
-  by_cases hc : c <;> simp [hc] at h ⊢ <;> exact h
 
 /-! ### Top-Level Builders for Per-Model `LawfulPackedKModel` & `PackedKRefinement` -/
 

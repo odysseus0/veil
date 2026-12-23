@@ -414,252 +414,306 @@ private def extractExecMode (goApp : Expr) : MetaM Expr := do
     return mTy.getAppArgs[0]!
   return mkConst ``Veil.Mode.external
 
+/-- Recursively reduce the `.val` projection of a `ConstrainedExtractResult` (matching `BridgeCore.reduceExtractVal?`). -/
+private partial def reduceConcExtractVal? (modNs : Name) (s : Expr) : MetaM (Option Expr) := do
+  let s := s.consumeMData.headBeta.consumeMData
+  if s.isAppOf ``MultiExtractor.ConstrainedExtractResult.mk then
+    let args := s.getAppArgs
+    if args.size >= 2 then return some args[args.size - 2]!
+  if let .letE n ty v b nondep := s then
+    if b == .bvar 0 then return ← reduceConcExtractVal? modNs v
+    return some (.letE n ty v (.proj ``MultiExtractor.ConstrainedExtractResult 0 b) nondep)
+  if let some c := s.getAppFn.constName? then
+    let str := c.toString
+    if str.startsWith "MultiExtractor.ConstrainedExtractResult." ||
+       str.startsWith "Veil.Extract.ConstrainedExtractResult." ||
+       modNs.isPrefixOf c then
+      if let some u ← unfoldDefinition? s then
+        return ← reduceConcExtractVal? modNs u.headBeta
+  return none
+
+/-- Unfold an internal Veil procedure `(M.Proc.extracted ...).val` or `M.<act>.ext.extracted ...`. -/
+private def unfoldConcExtracted? (modNs : Name) (m : Expr) : MetaM (Option Expr) := do
+  let m := m.consumeMData.headBeta.consumeMData
+  if let .proj ``MultiExtractor.ConstrainedExtractResult 0 inner := m then
+    return ← reduceConcExtractVal? modNs inner
+  let fn := m.getAppFn
+  let args := m.getAppArgs
+  if fn.isConstOf ``MultiExtractor.ConstrainedExtractResult.val then
+    if let some pInfo := (← getEnv).getProjectionFnInfo? ``MultiExtractor.ConstrainedExtractResult.val then
+      if pInfo.numParams < args.size then
+        if let some v ← reduceConcExtractVal? modNs args[pInfo.numParams]! then
+          return some (v.beta args[pInfo.numParams + 1:].toArray)
+  if let some c := fn.constName? then
+    if modNs.isPrefixOf c && c.toString.endsWith ".extracted" then
+      if let some u ← unfoldDefinition? m then
+        return some u.headBeta
+  return none
+
+/-- One `HasOkEq`-preserving normalization step on a `VeilMultiExecM` result list `m rd st`. -/
+private structure NormStep where
+  nextRs   : Expr
+  hasOkEq? : Option Expr
+  newSt?   : Option Expr := none
+
+/-- Normalize a single state/reader combinator `m` applied to `rd st`, returning
+    `(m', st', h : HasOkEq (m rd st) (m' rd st'), newSt?)`.
+    Passing explicit `ht : getFrom st = t` reduces `getFrom` OUTSIDE `f` / `k` so `Meta.isDefEq`
+    never unfolds `StateAccess.setField` or `encodePacked` on large models (`German`, `SCP4Wide`).
+    Shared across top-level apps and `Bind.bind` operands (via `hasOkEq_bind_left`). -/
+private def mkGetFromEq (τ σTy sub st : Expr) : MetaM (Expr × Expr) := do
+  if sub.isAppOf ``instIsSubStateOfRefl then
+    let t := stripReflSubState st
+    let h ← if t == st then pure (mkApp2 (mkConst ``getFrom_refl) σTy st) else mkEqRefl t
+    return (t, h)
+  else
+    let t := mkApp4 (mkConst ``IsSubStateOf.getFrom) τ σTy sub st
+    return (t, ← mkEqRefl t)
+
+private def mkReadFromEq (ρ0 ρTy subR rd : Expr) : MetaM (Expr × Expr) := do
+  if subR.isAppOf ``instIsSubReaderOfRefl then
+    let r := stripReflSubReader rd
+    let h ← if r == rd then pure (mkApp2 (mkConst ``readFrom_refl) ρTy rd) else mkEqRefl r
+    return (r, h)
+  else
+    let r := mkApp4 (mkConst ``IsSubReaderOf.readFrom) ρ0 ρTy subR rd
+    return (r, ← mkEqRefl r)
+
+private def mkSetInEq (τ σTy sub x' st : Expr) : MetaM (Expr × Expr) := do
+  if sub.isAppOf ``instIsSubStateOfRefl then
+    return (x', mkApp3 (mkConst ``setIn_refl) σTy x' st)
+  else
+    let st' := mkApp5 (mkConst ``IsSubStateOf.setIn) τ σTy sub x' st
+    return (st', ← mkEqRefl st')
+
+private def normalizeInnerApp? (m rd st κ ε ρTy σTy : Expr) :
+    MetaM (Option (Expr × Expr × Expr × Option Expr)) := do
+  let fn := m.getAppFn
+  let args := m.getAppArgs
+  if fn.isConstOf ``Veil.Extract.VeilMultiExecM.getThen && args.size == 8 then
+    let τ := args[4]!; let α := args[5]!; let sub := args[6]!; let kFn := args[7]!
+    let (t, ht) ← mkGetFromEq τ σTy sub st
+    let h := mkAppN (mkConst ``hasOkEq_getThen) #[κ, ε, ρTy, σTy, τ, α, sub, kFn, rd, st, t, ht]
+    return some (kFn.beta #[t], st, h, none)
+  if fn.isConstOf ``Veil.Extract.VeilMultiExecM.readThen && args.size == 8 then
+    let ρ0 := args[4]!; let α := args[5]!; let subR := args[6]!; let kFn := args[7]!
+    let (r, hr) ← mkReadFromEq ρ0 ρTy subR rd
+    let h := mkAppN (mkConst ``hasOkEq_readThen) #[κ, ε, ρTy, ρ0, σTy, α, subR, kFn, rd, st, r, hr]
+    return some (kFn.beta #[r], st, h, none)
+  if fn.isConstOf ``Veil.Extract.VeilMultiExecM.modifyGetThen && args.size == 10 then
+    let τ := args[4]!; let α := args[5]!; let β := args[6]!; let sub := args[7]!
+    let fFn := args[8]!; let kFn := args[9]!
+    let (t, ht) ← mkGetFromEq τ σTy sub st
+    let pair := (fFn.beta #[t]).consumeMData
+    let aVal := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[2]! else Expr.proj ``Prod 0 pair
+    let x' := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[3]! else Expr.proj ``Prod 1 pair
+    let (st', hset) ← mkSetInEq τ σTy sub x' st
+    let hf ← mkEqRefl pair
+    let h := mkAppN (mkConst ``hasOkEq_modifyGetThen)
+      #[κ, ε, ρTy, σTy, τ, α, β, sub, fFn, kFn, rd, st, t, aVal, x', st', ht, hf, hset]
+    return some (kFn.beta #[aVal], st', h, some st')
+  if fn.isConstOf ``MonadFlatMapGo.go && args.size == 5 then
+    let mode ← extractExecMode m
+    let inner := args[4]!.consumeMData
+    let mTy := args[1]!
+    if inner.isAppOf ``MonadState.get then
+      let τ := inner.getAppArgs[0]!
+      let sub ← synthInstance (mkApp2 (mkConst ``IsSubStateOf) τ σTy)
+      let (t, ht) ← mkGetFromEq τ σTy sub st
+      let h := mkAppN (mkConst ``hasOkEq_go_get) #[κ, ρTy, σTy, τ, mode, sub, rd, st, t, ht]
+      let pureM ← mkAppOptM ``Pure.pure #[some mTy, none, some τ, some t]
+      return some (pureM, st, h, none)
+    if inner.isAppOf ``MonadReader.read then
+      let ρ0 := inner.getAppArgs[0]!
+      let subR ← synthInstance (mkApp2 (mkConst ``IsSubReaderOf) ρ0 ρTy)
+      let (r, hr) ← mkReadFromEq ρ0 ρTy subR rd
+      let h := mkAppN (mkConst ``hasOkEq_go_read) #[κ, ρTy, ρ0, σTy, mode, subR, rd, st, r, hr]
+      let pureM ← mkAppOptM ``Pure.pure #[some mTy, none, some ρ0, some r]
+      return some (pureM, st, h, none)
+    if inner.isAppOf ``MonadState.modifyGet && inner.getAppNumArgs == 5 then
+      let τ := inner.getAppArgs[0]!; let α := inner.getAppArgs[3]!; let fFn := inner.getAppArgs[4]!
+      let sub ← synthInstance (mkApp2 (mkConst ``IsSubStateOf) τ σTy)
+      let (t, ht) ← mkGetFromEq τ σTy sub st
+      let pair := (fFn.beta #[t]).consumeMData
+      let aVal := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[2]! else Expr.proj ``Prod 0 pair
+      let x' := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[3]! else Expr.proj ``Prod 1 pair
+      let (st', hset) ← mkSetInEq τ σTy sub x' st
+      let hf ← mkEqRefl pair
+      let h := mkAppN (mkConst ``hasOkEq_go_modifyGet)
+        #[κ, ρTy, σTy, τ, α, mode, sub, fFn, rd, st, t, aVal, x', st', ht, hf, hset]
+      let pureM ← mkAppOptM ``Pure.pure #[some mTy, none, some α, some aVal]
+      return some (pureM, st', h, some st')
+  return none
+
+/-- Single-step `HasOkEq` normalizer shared across `proveAllOkSize`, `proveSimRes` LHS, and `proveSimRes` RHS. -/
+private def normalizeMultiExecStep? (modNs? : Option Name) (rs m rd st : Expr) : MetaM (Option NormStep) := do
+  let fn := m.getAppFn; let args := m.getAppArgs
+  if let .fvar fvid := fn then
+    if let some ldecl := (← getLCtx).find? fvid then
+      if let some val := ldecl.value? then
+        return some { nextRs := mkApp2 (val.beta args) rd st, hasOkEq? := none }
+  if let some modNs := modNs? then
+    if let some m' ← unfoldConcExtracted? modNs m then
+      return some { nextRs := mkApp2 m' rd st, hasOkEq? := none }
+  let (κ, ε, α, σTy) ← extractResultParams rs
+  let ρTy ← inferType rd
+  let rsTy ← whnf (← inferType rs)
+  if let some (m', st', h, newSt?) ← normalizeInnerApp? m rd st κ ε ρTy σTy then
+    return some { nextRs := mkApp2 m' rd st', hasOkEq? := some h, newSt? }
+  if fn.isConstOf ``liftM && args.size >= 5 && args[4]!.isAppOf ``Veil.Extract.TsilT.empty then
+    let nilRs := mkApp (mkConst ``List.nil [Level.zero]) rsTy.appArg!
+    let h := mkAppN (mkConst ``hasOkEq_empty) #[κ, ε, ρTy, σTy, α, rd, st]
+    return some { nextRs := nilRs, hasOkEq? := some h }
+  if fn.isConstOf ``ite && args.size == 5 then
+    let nextRs := mkApp5 (mkConst ``ite [Level.one]) rsTy args[1]! args[2]! (mkApp2 args[3]! rd st) (mkApp2 args[4]! rd st)
+    let h := mkAppN (mkConst ``hasOkEq_ite_app) #[κ, ε, ρTy, σTy, α, args[1]!, args[2]!, args[3]!, args[4]!, rd, st]
+    return some { nextRs, hasOkEq? := some h }
+  if fn.isConstOf ``dite && args.size == 5 then
+    let tB ← withLocalDeclD `_hc args[1]! fun hc => mkLambdaFVars #[hc] (mkApp2 (args[3]!.beta #[hc]) rd st)
+    let eB ← withLocalDeclD `_hnc (mkApp (mkConst ``Not) args[1]!) fun hnc => mkLambdaFVars #[hnc] (mkApp2 (args[4]!.beta #[hnc]) rd st)
+    let nextRs := mkApp5 (mkConst ``dite [Level.one]) rsTy args[1]! args[2]! tB eB
+    let h := mkAppN (mkConst ``hasOkEq_dite_app) #[κ, ε, ρTy, σTy, α, args[1]!, args[2]!, args[3]!, args[4]!, rd, st]
+    return some { nextRs, hasOkEq? := some h }
+  if fn.isConstOf ``Bind.bind && args.size == 6 then
+    let m1 := args[4]!.consumeMData.headBeta.consumeMData
+    let kFn := args[5]!; let γ := args[2]!
+    if let some modNs := modNs? then
+      if let some m1' ← unfoldConcExtracted? modNs m1 then
+        return some { nextRs := mkApp2 (mkAppN fn (args.set! 4 m1')) rd st, hasOkEq? := none }
+    let m1Fn := m1.getAppFn; let m1Args := m1.getAppArgs
+    if let .fvar fvid := m1Fn then
+      if let some ldecl := (← getLCtx).find? fvid then
+        if let some val := ldecl.value? then
+          return some { nextRs := mkApp2 (mkAppN fn (args.set! 4 (val.beta m1Args))) rd st, hasOkEq? := none }
+    if let some (m1', st', hInner, newSt?) ← normalizeInnerApp? m1 rd st κ ε ρTy σTy then
+      let nextRs := mkApp2 (mkAppN fn (args.set! 4 m1')) rd st'
+      let h := mkAppN (mkConst ``hasOkEq_bind_left) #[κ, ε, ρTy, σTy, γ, α, m1, m1', kFn, rd, st, st', hInner]
+      return some { nextRs, hasOkEq? := some h, newSt? }
+    if m1Fn.isConstOf ``Pure.pure && m1Args.size == 4 then
+      let h := mkAppN (mkConst ``hasOkEq_pure_bind) #[κ, ε, ρTy, σTy, γ, α, m1Args[3]!, kFn, rd, st]
+      return some { nextRs := mkApp2 (kFn.beta #[m1Args[3]!]) rd st, hasOkEq? := some h }
+    if m1Fn.isConstOf ``liftM && m1Args.size >= 5 && m1Args[4]!.isAppOf ``Veil.Extract.TsilT.empty then
+      let nilRs := mkApp (mkConst ``List.nil [Level.zero]) rsTy.appArg!
+      let h := mkAppN (mkConst ``hasOkEq_empty_bind) #[κ, ε, ρTy, σTy, γ, α, kFn, rd, st]
+      return some { nextRs := nilRs, hasOkEq? := some h }
+    if m1Fn.isConstOf ``MonadPersistentLog.log && m1Args.size == 4 then
+      let sw :=
+        let iArgs := m1Args[2]!.consumeMData.getAppArgs
+        if iArgs.size > 0 then iArgs.back! else mkApp (mkConst ``Veil.LogSwitch.mk) (mkConst ``Bool.false)
+      let h := mkAppN (mkConst ``hasOkEq_log_bind) #[κ, ε, ρTy, σTy, α, sw, m1Args[3]!, kFn, rd, st]
+      return some { nextRs := mkApp2 (kFn.beta #[mkConst ``PUnit.unit [Level.one]]) rd st, hasOkEq? := some h }
+    if m1Fn.isConstOf ``Bind.bind && m1Args.size == 6 then
+      let newK ← withLocalDeclD `_x m1Args[2]! fun x => do
+        mkLambdaFVars #[x] (mkAppN fn #[args[0]!, args[1]!, m1Args[3]!, α, m1Args[5]!.beta #[x], kFn])
+      let assoc := mkAppN fn #[args[0]!, args[1]!, m1Args[2]!, α, m1Args[4]!, newK]
+      let h := mkAppN (mkConst ``hasOkEq_bind_assoc) #[κ, ε, ρTy, σTy, m1Args[2]!, m1Args[3]!, α, m1Args[4]!, m1Args[5]!, kFn, rd, st]
+      return some { nextRs := mkApp2 assoc rd st, hasOkEq? := some h }
+    if m1Fn.isConstOf ``MonadFlatMap'.opMap && m1Args.size == 6 then
+      let τ := m1Args[3]!
+      let newF ← withLocalDeclD `x τ fun x => do
+        mkLambdaFVars #[x] (mkAppN fn #[args[0]!, args[1]!, γ, α, m1Args[5]!.beta #[x], kFn])
+      let pushed := mkAppN m1Fn #[m1Args[0]!, m1Args[1]!, α, τ, m1Args[4]!, newF]
+      let h := mkAppN (mkConst ``hasOkEq_opMap_bind) #[κ, ε, ρTy, σTy, τ, γ, α, m1Args[4]!, m1Args[5]!, kFn, rd, st]
+      return some { nextRs := mkApp2 pushed rd st, hasOkEq? := some h }
+    if m1Fn.isConstOf ``ite && m1Args.size == 5 then
+      let tB := mkApp2 (mkAppN fn #[args[0]!, args[1]!, γ, α, m1Args[3]!, kFn]) rd st
+      let eB := mkApp2 (mkAppN fn #[args[0]!, args[1]!, γ, α, m1Args[4]!, kFn]) rd st
+      let nextRs := mkApp5 (mkConst ``ite [Level.one]) rsTy m1Args[1]! m1Args[2]! tB eB
+      let h := mkAppN (mkConst ``hasOkEq_ite_bind) #[κ, ε, ρTy, σTy, γ, α, m1Args[1]!, m1Args[2]!, m1Args[3]!, m1Args[4]!, kFn, rd, st]
+      return some { nextRs, hasOkEq? := some h }
+    if m1Fn.isConstOf ``dite && m1Args.size == 5 then
+      let tB ← withLocalDeclD `_hc m1Args[1]! fun hc =>
+        mkLambdaFVars #[hc] (mkApp2 (mkAppN fn #[args[0]!, args[1]!, γ, α, m1Args[3]!.beta #[hc], kFn]) rd st)
+      let eB ← withLocalDeclD `_hnc (mkApp (mkConst ``Not) m1Args[1]!) fun hnc =>
+        mkLambdaFVars #[hnc] (mkApp2 (mkAppN fn #[args[0]!, args[1]!, γ, α, m1Args[4]!.beta #[hnc], kFn]) rd st)
+      let nextRs := mkApp5 (mkConst ``dite [Level.one]) rsTy m1Args[1]! m1Args[2]! tB eB
+      let h := mkAppN (mkConst ``hasOkEq_dite_bind) #[κ, ε, ρTy, σTy, γ, α, m1Args[1]!, m1Args[2]!, m1Args[3]!, m1Args[4]!, kFn, rd, st]
+      return some { nextRs, hasOkEq? := some h }
+  return none
+
+private def withSizeLet (ctx : SizeCtx) (n : Name) (ty val : Expr)
+    (k : SizeCtx → Expr → MetaM Expr) : MetaM Expr := do
+  if (← whnf ty).isConstOf ``PackedK then
+    let hVal ← provePackedSize ctx val
+    withLetDecl n ty val (nondep := false) fun fvar => do
+      mkLetFVars #[fvar] (← k { ctx with szMap := ctx.szMap.push (fvar, hVal) } fvar)
+  else
+    withLetDecl n ty val (nondep := false) fun fvar => do
+      mkLetFVars #[fvar] (← k ctx fvar)
+
 /-- Prove `AllOkSize K rs` for a pre-`unfoldPackedSA` `VeilMultiExecM` term `rs`. -/
 private partial def proveAllOkSize (ctx : SizeCtx) (rs : Expr) : MetaM Expr := do
   let rs := rs.consumeMData.headBeta.consumeMData
   if let .letE n ty val body _ := rs then
-    let tyW ← whnf ty
-    if tyW.isConstOf ``PackedK then
-      let hVal ← provePackedSize ctx val
-      withLetDecl n ty val (nondep := false) fun fvar => do
-        let hBody ← proveAllOkSize { ctx with szMap := ctx.szMap.push (fvar, hVal) } (body.instantiate1 fvar)
-        mkLetFVars #[fvar] hBody
-    else
-      withLetDecl n ty val (nondep := false) fun fvar => do
-        let hBody ← proveAllOkSize ctx (body.instantiate1 fvar)
-        mkLetFVars #[fvar] hBody
-  else if rs.isAppOfArity ``List.nil 1 then
+    return ← withSizeLet ctx n ty val fun ctx' f => proveAllOkSize ctx' (body.instantiate1 f)
+  if rs.isAppOfArity ``List.nil 1 then
     let (κ, ε, α, _) ← extractResultParams rs
     return mkAppN (mkConst ``allOkSize_nil) #[κ, ε, α, ctx.kExpr]
-  else if rs.isAppOfArity ``ite 5 then
+  if rs.isAppOfArity ``ite 5 then
     let (κ, ε, α, _) ← extractResultParams rs
     let args := rs.getAppArgs
     let ht ← withLocalDeclD `_hc args[1]! fun hc => do mkLambdaFVars #[hc] (← proveAllOkSize ctx args[3]!)
     let he ← withLocalDeclD `_hnc (mkApp (mkConst ``Not) args[1]!) fun hnc => do mkLambdaFVars #[hnc] (← proveAllOkSize ctx args[4]!)
     return mkAppN (mkConst ``allOkSize_ite) #[κ, ε, α, ctx.kExpr, args[1]!, args[2]!, args[3]!, args[4]!, ht, he]
-  else if rs.isAppOfArity ``dite 5 then
+  if rs.isAppOfArity ``dite 5 then
     let (κ, ε, α, _) ← extractResultParams rs
     let args := rs.getAppArgs
     let ht ← withLocalDeclD `_hc args[1]! fun hc => do mkLambdaFVars #[hc] (← proveAllOkSize ctx (args[3]!.beta #[hc]))
     let he ← withLocalDeclD `_hnc (mkApp (mkConst ``Not) args[1]!) fun hnc => do mkLambdaFVars #[hnc] (← proveAllOkSize ctx (args[4]!.beta #[hnc]))
     return mkAppN (mkConst ``allOkSize_dite) #[κ, ε, α, ctx.kExpr, args[1]!, args[2]!, args[3]!, args[4]!, ht, he]
-  else if let some (m, rd, st) ← splitMultiExecApp? rs then
+  if let some (m, rd, st) ← splitMultiExecApp? rs then
     let m := m.consumeMData.headBeta.consumeMData
     if let .letE n ty val body _ := m then
-      let tyW ← whnf ty
-      if tyW.isConstOf ``PackedK then
-        let hVal ← provePackedSize ctx val
-        withLetDecl n ty val (nondep := false) fun fvar => do
-          let hBody ← proveAllOkSize { ctx with szMap := ctx.szMap.push (fvar, hVal) } (mkApp2 (body.instantiate1 fvar) rd st)
-          mkLetFVars #[fvar] hBody
-      else
-        withLetDecl n ty val (nondep := false) fun fvar => do
-          let hBody ← proveAllOkSize ctx (mkApp2 (body.instantiate1 fvar) rd st)
-          mkLetFVars #[fvar] hBody
-    else
-      let fn := m.getAppFn
-      let args := m.getAppArgs
-      let (κ, ε, α, _) ← extractResultParams rs
-      let ρTy ← inferType rd
-      -- Local `let` join point `jp x1 ...`
-      if let .fvar fvid := fn then
-        if let some ldecl := (← getLCtx).find? fvid then
-          if let some val := ldecl.value? then
-            return ← proveAllOkSize ctx (mkApp2 (val.beta args) rd st)
-      if fn.isConstOf ``Veil.Extract.VeilMultiExecM.getThen && args.size == 8 then
-        let kFn := args[7]!
-        let stVal := stripReflSubState st
-        let hk ← proveAllOkSize ctx (mkApp2 (kFn.beta #[stVal]) rd st)
-        if args[6]!.isAppOf ``instIsSubStateOfRefl then
-          return mkAppN (mkConst ``allOkSize_getThen_refl) #[κ, ε, ρTy, α, ctx.kExpr, kFn, rd, st, hk]
-        return mkAppN (mkConst ``allOkSize_getThen) #[κ, ε, ρTy, args[4]!, α, ctx.kExpr, args[6]!, kFn, rd, st, hk]
-      if fn.isConstOf ``Veil.Extract.VeilMultiExecM.readThen && args.size == 8 then
-        let kFn := args[7]!
-        let rdVal := stripReflSubReader rd
-        let hk ← proveAllOkSize ctx (mkApp2 (kFn.beta #[rdVal]) rd st)
-        if args[6]!.isAppOf ``instIsSubReaderOfRefl then
-          return mkAppN (mkConst ``allOkSize_readThen_refl) #[κ, ε, ρTy, α, ctx.kExpr, kFn, rd, st, hk]
-        return mkAppN (mkConst ``allOkSize_readThen) #[κ, ε, ρTy, args[4]!, α, ctx.kExpr, args[6]!, kFn, rd, st, hk]
-      if fn.isConstOf ``Veil.Extract.VeilMultiExecM.modifyGetThen && args.size == 10 then
-        let fFn := args[8]!; let kFn := args[9]!
-        let stVal := stripReflSubState st
-        let pair := (fFn.beta #[stVal]).consumeMData
-        let aVal := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[2]! else Expr.proj ``Prod 0 pair
-        let newSt := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[3]! else Expr.proj ``Prod 1 pair
-        let hNew ← provePackedSize ctx newSt
-        let hk ← proveAllOkSize { ctx with szMap := ctx.szMap.push (newSt, hNew) } (mkApp2 (kFn.beta #[aVal]) rd newSt)
-        if args[7]!.isAppOf ``instIsSubStateOfRefl then
-          return mkAppN (mkConst ``allOkSize_modifyGetThen_refl) #[κ, ε, ρTy, args[5]!, α, ctx.kExpr, fFn, kFn, rd, st, hk]
-        return mkAppN (mkConst ``allOkSize_modifyGetThen) #[κ, ε, ρTy, args[4]!, args[5]!, α, ctx.kExpr, args[7]!, fFn, kFn, rd, st, hk]
-      if fn.isConstOf ``Pure.pure && args.size == 4 then
-        let hsz ← provePackedSize ctx st
-        return mkAppN (mkConst ``allOkSize_pure) #[κ, ε, ρTy, α, ctx.kExpr, args[3]!, rd, st, hsz]
-      if fn.isConstOf ``liftM && args.size >= 5 && args[4]!.isAppOf ``Veil.Extract.TsilT.empty then
-        return mkAppN (mkConst ``allOkSize_empty) #[κ, ε, ρTy, α, ctx.kExpr, rd, st]
-      if fn.isConstOf ``MonadFlatMapGo.go && args.size == 5 then
-        let mode ← extractExecMode m
-        let inner := args[4]!.consumeMData
-        if inner.isAppOf ``MonadState.modifyGet && inner.getAppNumArgs == 5 then
-          let fFn := inner.getAppArgs[4]!
-          let pair := (fFn.beta #[stripReflSubState st]).consumeMData
-          let aVal := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[2]! else Expr.proj ``Prod 0 pair
-          let newSt := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[3]! else Expr.proj ``Prod 1 pair
-          let hsz ← provePackedSize ctx newSt
-          let τ := inner.getAppArgs[0]!
-          if τ.isConstOf ``PackedK && pair.isAppOfArity ``Prod.mk 4 then
-            let hf ← mkEqRefl pair
-            return mkAppN (mkConst ``allOkSize_modifyGet_refl)
-              #[κ, ρTy, α, mode, ctx.kExpr, fFn, rd, st, aVal, newSt, hf, hsz]
-          let sub ← synthInstance (mkApp2 (mkConst ``IsSubStateOf) τ (mkConst ``PackedK))
-          return mkAppN (mkConst ``allOkSize_modifyGet)
-            #[κ, ρTy, α, mode, ctx.kExpr, τ, sub, fFn, rd, st, hsz]
-        if inner.isAppOf ``MonadState.get then
-          let hsz ← provePackedSize ctx st
-          let τ := inner.getAppArgs[0]!
-          let sub ← synthInstance (mkApp2 (mkConst ``IsSubStateOf) τ (mkConst ``PackedK))
-          return mkAppN (mkConst ``allOkSize_get) #[κ, ρTy, mode, ctx.kExpr, τ, sub, rd, st, hsz]
-        if inner.isAppOf ``MonadReader.read then
-          let hsz ← provePackedSize ctx st
-          let ρ0 := inner.getAppArgs[0]!
-          let subR ← synthInstance (mkApp2 (mkConst ``IsSubReaderOf) ρ0 ρTy)
-          return mkAppN (mkConst ``allOkSize_read) #[κ, ρTy, mode, ctx.kExpr, ρ0, subR, rd, st, hsz]
-      if fn.isConstOf ``MonadFlatMap'.opMap && args.size == 6 then
-        let τ := args[3]!
-        let xs := args[4]!; let fFn := args[5]!
-        let hf ← withLocalDeclD `x τ fun x => do
-          mkLambdaFVars #[x] (← proveAllOkSize ctx (mkApp2 (fFn.beta #[x]) rd st))
-        return mkAppN (mkConst ``allOkSize_opMap) #[κ, ε, ρTy, τ, α, ctx.kExpr, xs, fFn, rd, st, hf]
-      if fn.isConstOf ``ite && args.size == 5 then
-        let ht ← withLocalDeclD `_hc args[1]! fun hc => do mkLambdaFVars #[hc] (← proveAllOkSize ctx (mkApp2 args[3]! rd st))
-        let he ← withLocalDeclD `_hnc (mkApp (mkConst ``Not) args[1]!) fun hnc => do mkLambdaFVars #[hnc] (← proveAllOkSize ctx (mkApp2 args[4]! rd st))
-        return mkAppN (mkConst ``allOkSize_ite_app) #[κ, ε, ρTy, α, ctx.kExpr, args[1]!, args[2]!, args[3]!, args[4]!, rd, st, ht, he]
-      if fn.isConstOf ``dite && args.size == 5 then
-        let ht ← withLocalDeclD `_hc args[1]! fun hc => do mkLambdaFVars #[hc] (← proveAllOkSize ctx (mkApp2 (args[3]!.beta #[hc]) rd st))
-        let he ← withLocalDeclD `_hnc (mkApp (mkConst ``Not) args[1]!) fun hnc => do mkLambdaFVars #[hnc] (← proveAllOkSize ctx (mkApp2 (args[4]!.beta #[hnc]) rd st))
-        return mkAppN (mkConst ``allOkSize_dite_app) #[κ, ε, ρTy, α, ctx.kExpr, args[1]!, args[2]!, args[3]!, args[4]!, rd, st, ht, he]
-      if fn.isConstOf ``Bind.bind && args.size == 6 then
-        let m1 := args[4]!.consumeMData.headBeta.consumeMData
-        let kFn := args[5]!
-        let γ := args[2]!
-        let m1Fn := m1.getAppFn
-        let m1Args := m1.getAppArgs
-        if m1Fn.isConstOf ``Veil.Extract.VeilMultiExecM.getThen && m1Args.size == 8 then
-          let b' := mkAppN fn (args.set! 4 (m1Args[7]!.beta #[stripReflSubState st]))
-          let hk ← proveAllOkSize ctx (mkApp2 b' rd st)
-          if m1Args[6]!.isAppOf ``instIsSubStateOfRefl then
-            return mkAppN (mkConst ``allOkSize_getThen_bind_refl) #[κ, ε, ρTy, γ, α, ctx.kExpr, m1Args[7]!, kFn, rd, st, hk]
-          return mkAppN (mkConst ``allOkSize_getThen_bind) #[κ, ε, ρTy, m1Args[4]!, γ, α, ctx.kExpr, m1Args[6]!, m1Args[7]!, kFn, rd, st, hk]
-        if m1Fn.isConstOf ``Veil.Extract.VeilMultiExecM.readThen && m1Args.size == 8 then
-          let b' := mkAppN fn (args.set! 4 (m1Args[7]!.beta #[stripReflSubReader rd]))
-          let hk ← proveAllOkSize ctx (mkApp2 b' rd st)
-          if m1Args[6]!.isAppOf ``instIsSubReaderOfRefl then
-            return mkAppN (mkConst ``allOkSize_readThen_bind_refl) #[κ, ε, ρTy, γ, α, ctx.kExpr, m1Args[7]!, kFn, rd, st, hk]
-          return mkAppN (mkConst ``allOkSize_readThen_bind) #[κ, ε, ρTy, m1Args[4]!, γ, α, ctx.kExpr, m1Args[6]!, m1Args[7]!, kFn, rd, st, hk]
-        if m1Fn.isConstOf ``Veil.Extract.VeilMultiExecM.modifyGetThen && m1Args.size == 10 then
-          let pair := (m1Args[8]!.beta #[stripReflSubState st]).consumeMData
-          let aVal := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[2]! else Expr.proj ``Prod 0 pair
-          let newSt := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[3]! else Expr.proj ``Prod 1 pair
-          let hNew ← provePackedSize ctx newSt
-          let b' := mkAppN fn (args.set! 4 (m1Args[9]!.beta #[aVal]))
-          let hk ← proveAllOkSize { ctx with szMap := ctx.szMap.push (newSt, hNew) } (mkApp2 b' rd newSt)
-          if m1Args[7]!.isAppOf ``instIsSubStateOfRefl then
-            return mkAppN (mkConst ``allOkSize_modifyGetThen_bind_refl) #[κ, ε, ρTy, m1Args[5]!, γ, α, ctx.kExpr, m1Args[8]!, m1Args[9]!, kFn, rd, st, hk]
-          return mkAppN (mkConst ``allOkSize_modifyGetThen_bind) #[κ, ε, ρTy, m1Args[4]!, m1Args[5]!, γ, α, ctx.kExpr, m1Args[7]!, m1Args[8]!, m1Args[9]!, kFn, rd, st, hk]
-        if m1Fn.isConstOf ``MonadPersistentLog.log && m1Args.size == 4 then
-          let sw :=
-            let iArgs := m1Args[2]!.consumeMData.getAppArgs
-            if iArgs.size > 0 then iArgs.back! else mkApp (mkConst ``Veil.LogSwitch.mk) (mkConst ``Bool.false)
-          let hk ← proveAllOkSize ctx (mkApp2 (kFn.beta #[mkConst ``PUnit.unit [Level.one]]) rd st)
-          return mkAppN (mkConst ``allOkSize_log_bind) #[κ, ε, ρTy, α, sw, ctx.kExpr, m1Args[3]!, kFn, rd, st, hk]
-        if m1Fn.isConstOf ``Bind.bind && m1Args.size == 6 then
-          let newK ← withLocalDeclD `_x m1Args[2]! fun x => do
-            mkLambdaFVars #[x] (mkAppN fn #[args[0]!, args[1]!, m1Args[3]!, α, m1Args[5]!.beta #[x], kFn])
-          let assoc := mkAppN fn #[args[0]!, args[1]!, m1Args[2]!, α, m1Args[4]!, newK]
-          let h ← proveAllOkSize ctx (mkApp2 assoc rd st)
-          return mkAppN (mkConst ``allOkSize_bind_assoc) #[κ, ε, ρTy, m1Args[2]!, m1Args[3]!, α, ctx.kExpr, m1Args[4]!, m1Args[5]!, kFn, rd, st, h]
-        if m1Fn.isConstOf ``MonadFlatMap'.opMap && m1Args.size == 6 then
-          let τ := m1Args[3]!
-          let hf ← withLocalDeclD `x τ fun x => do
-            let body := mkAppN fn #[args[0]!, args[1]!, γ, α, m1Args[5]!.beta #[x], kFn]
-            mkLambdaFVars #[x] (← proveAllOkSize ctx (mkApp2 body rd st))
-          return mkAppN (mkConst ``allOkSize_opMap_bind) #[κ, ε, ρTy, τ, γ, α, ctx.kExpr, m1Args[4]!, m1Args[5]!, kFn, rd, st, hf]
-        if m1Fn.isConstOf ``ite && m1Args.size == 5 then
-          let ht ← withLocalDeclD `_hc m1Args[1]! fun hc => do
-            let body := mkAppN fn #[args[0]!, args[1]!, γ, α, m1Args[3]!, kFn]
-            mkLambdaFVars #[hc] (← proveAllOkSize ctx (mkApp2 body rd st))
-          let he ← withLocalDeclD `_hnc (mkApp (mkConst ``Not) m1Args[1]!) fun hnc => do
-            let body := mkAppN fn #[args[0]!, args[1]!, γ, α, m1Args[4]!, kFn]
-            mkLambdaFVars #[hnc] (← proveAllOkSize ctx (mkApp2 body rd st))
-          return mkAppN (mkConst ``allOkSize_ite_bind) #[κ, ε, ρTy, γ, α, ctx.kExpr, m1Args[1]!, m1Args[2]!, m1Args[3]!, m1Args[4]!, kFn, rd, st, ht, he]
-        if m1Fn.isConstOf ``dite && m1Args.size == 5 then
-          let ht ← withLocalDeclD `_hc m1Args[1]! fun hc => do
-            let body := mkAppN fn #[args[0]!, args[1]!, γ, α, m1Args[3]!.beta #[hc], kFn]
-            mkLambdaFVars #[hc] (← proveAllOkSize ctx (mkApp2 body rd st))
-          let he ← withLocalDeclD `_hnc (mkApp (mkConst ``Not) m1Args[1]!) fun hnc => do
-            let body := mkAppN fn #[args[0]!, args[1]!, γ, α, m1Args[4]!.beta #[hnc], kFn]
-            mkLambdaFVars #[hnc] (← proveAllOkSize ctx (mkApp2 body rd st))
-          return mkAppN (mkConst ``allOkSize_dite_bind) #[κ, ε, ρTy, γ, α, ctx.kExpr, m1Args[1]!, m1Args[2]!, m1Args[3]!, m1Args[4]!, kFn, rd, st, ht, he]
-        if m1Fn.isConstOf ``Pure.pure && m1Args.size == 4 then
-          let hk ← proveAllOkSize ctx (mkApp2 (kFn.beta #[m1Args[3]!]) rd st)
-          return mkAppN (mkConst ``allOkSize_pure_bind) #[κ, ε, ρTy, γ, α, ctx.kExpr, m1Args[3]!, kFn, rd, st, hk]
-        if m1Fn.isConstOf ``liftM && m1Args.size >= 5 && m1Args[4]!.isAppOf ``Veil.Extract.TsilT.empty then
-          return mkAppN (mkConst ``allOkSize_empty_bind) #[κ, ε, ρTy, γ, α, ctx.kExpr, kFn, rd, st]
-        if m1Fn.isConstOf ``MonadFlatMapGo.go && m1Args.size == 5 then
-          let mode ← extractExecMode m1
-          let inner := m1Args[4]!.consumeMData
-          if inner.isAppOf ``MonadState.get then
-            let τ := inner.getAppArgs[0]!
-            let sub ← synthInstance (mkApp2 (mkConst ``IsSubStateOf) τ (mkConst ``PackedK))
-            let hk ← proveAllOkSize ctx (mkApp2 (kFn.beta #[stripReflSubState st]) rd st)
-            return mkAppN (mkConst ``allOkSize_go_get_bind) #[κ, ρTy, α, mode, ctx.kExpr, τ, sub, kFn, rd, st, hk]
-          if inner.isAppOf ``MonadReader.read then
-            let ρ0 := inner.getAppArgs[0]!
-            let subR ← synthInstance (mkApp2 (mkConst ``IsSubReaderOf) ρ0 ρTy)
-            let hk ← proveAllOkSize ctx (mkApp2 (kFn.beta #[stripReflSubReader rd]) rd st)
-            return mkAppN (mkConst ``allOkSize_go_read_bind) #[κ, ρTy, α, mode, ctx.kExpr, ρ0, subR, kFn, rd, st, hk]
-          if inner.isAppOf ``MonadState.modifyGet && inner.getAppNumArgs == 5 then
-            let τ := inner.getAppArgs[0]!
-            let fFn := inner.getAppArgs[4]!
-            let pair := (fFn.beta #[stripReflSubState st]).consumeMData
-            let aVal := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[2]! else Expr.proj ``Prod 0 pair
-            let newSt := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[3]! else Expr.proj ``Prod 1 pair
-            let hNew ← provePackedSize ctx newSt
-            let hk ← proveAllOkSize { ctx with szMap := ctx.szMap.push (newSt, hNew) } (mkApp2 (kFn.beta #[aVal]) rd newSt)
-            if τ.isConstOf ``PackedK && pair.isAppOfArity ``Prod.mk 4 then
-              let hf ← mkEqRefl pair
-              return mkAppN (mkConst ``allOkSize_go_modifyGet_bind_refl)
-                #[κ, ρTy, γ, α, mode, ctx.kExpr, fFn, kFn, rd, st, aVal, newSt, hf, hk]
-            let sub ← synthInstance (mkApp2 (mkConst ``IsSubStateOf) τ (mkConst ``PackedK))
-            return mkAppN (mkConst ``allOkSize_go_modifyGet_bind) #[κ, ρTy, γ, α, mode, ctx.kExpr, τ, sub, fFn, kFn, rd, st, hk]
-        -- General `bind`
-        let hm ← proveAllOkSize ctx (mkApp2 m1 rd st)
-        let hk ←
-          withLocalDeclD `a γ fun a =>
-          withLocalDeclD `p₁ (mkConst ``PackedK) fun p1 => do
-            let hp1Ty ← mkEq (mkApp2 (mkConst ``Array.size [Level.zero]) (mkConst ``Nat) (Expr.proj ``PackedK 0 p1)) ctx.kExpr
-            withLocalDeclD `hp₁ hp1Ty fun hp1 => do
-              let body ← proveAllOkSize { ctx with szMap := ctx.szMap.push (p1, hp1) } (mkApp2 (kFn.beta #[a]) rd p1)
-              mkLambdaFVars #[a, p1, hp1] body
-        return mkAppN (mkConst ``allOkSize_bind) #[κ, ε, ρTy, γ, α, ctx.kExpr, m1, kFn, rd, st, hm, hk]
-      if let some (casesName, indInfo, cArgs) ← isCasesOnApp? m then
-        let majorIdx := indInfo.numParams + 1
-        let major := cArgs[majorIdx]!
-        let majorTy ← inferType major
-        let motive ← withLocalDeclD `_scrut majorTy fun x => do
-          let m' := mkAppN fn (cArgs.set! majorIdx x)
-          mkLambdaFVars #[x] (← mkAppOptM ``AllOkSize #[none, none, none, some ctx.kExpr, some (mkApp2 m' rd st)])
-        let mut newMinors : Array Expr := #[]
-        for i in [majorIdx + 1 : cArgs.size] do
-          let minor := cArgs[i]!
-          let arm ← lambdaTelescope minor fun xs armBody => do
-            mkLambdaFVars xs (← proveAllOkSize ctx (mkApp2 armBody rd st))
-          newMinors := newMinors.push arm
-        let lvls := fn.constLevels!
-        let newLvls := match lvls with | _ :: rest => Level.zero :: rest | [] => [Level.zero]
-        return mkAppN (mkConst casesName newLvls) (cArgs[:indInfo.numParams].toArray ++ #[motive, major] ++ newMinors)
-      throwError "proveAllOkSize: unsupported VeilMultiExecM head `{fn}` in `{rs}`"
-  else
-    throwError "proveAllOkSize: unsupported result list `{rs}`"
+      return ← withSizeLet ctx n ty val fun ctx' f => proveAllOkSize ctx' (mkApp2 (body.instantiate1 f) rd st)
+    let fn := m.getAppFn; let args := m.getAppArgs
+    if fn.isConstOf ``Bind.bind && args.size == 6 then
+      if let .letE n ty val body _ := args[4]!.consumeMData.headBeta.consumeMData then
+        return ← withSizeLet ctx n ty val fun ctx' f =>
+          proveAllOkSize ctx' (mkApp2 (mkAppN fn (args.set! 4 (body.instantiate1 f))) rd st)
+    let (κ, ε, α, _) ← extractResultParams rs
+    let ρTy ← inferType rd
+    if let some step ← normalizeMultiExecStep? none rs m rd st then
+      let ctx' ← match step.newSt? with
+        | some newSt => do pure { ctx with szMap := ctx.szMap.push (newSt, ← provePackedSize ctx newSt) }
+        | none => pure ctx
+      let hNext ← proveAllOkSize ctx' step.nextRs
+      return match step.hasOkEq? with
+        | some hEq => mkAppN (mkConst ``allOkSize_of_hasOkEq) #[κ, ε, α, ctx.kExpr, rs, step.nextRs, hEq, hNext]
+        | none => hNext
+    if fn.isConstOf ``Pure.pure && args.size == 4 then
+      let hsz ← provePackedSize ctx st
+      return mkAppN (mkConst ``allOkSize_pure) #[κ, ε, ρTy, α, ctx.kExpr, args[3]!, rd, st, hsz]
+    if fn.isConstOf ``MonadFlatMap'.opMap && args.size == 6 then
+      let τ := args[3]!; let xs := args[4]!; let fFn := args[5]!
+      let hf ← withLocalDeclD `x τ fun x => do mkLambdaFVars #[x] (← proveAllOkSize ctx (mkApp2 (fFn.beta #[x]) rd st))
+      return mkAppN (mkConst ``allOkSize_opMap) #[κ, ε, ρTy, τ, α, ctx.kExpr, xs, fFn, rd, st, hf]
+    if fn.isConstOf ``Bind.bind && args.size == 6 then
+      let m1 := args[4]!.consumeMData.headBeta.consumeMData
+      let kFn := args[5]!; let γ := args[2]!
+      let hm ← proveAllOkSize ctx (mkApp2 m1 rd st)
+      let hk ←
+        withLocalDeclD `a γ fun a =>
+        withLocalDeclD `p₁ (mkConst ``PackedK) fun p1 => do
+          let hp1Ty ← mkEq (mkApp2 (mkConst ``Array.size [Level.zero]) (mkConst ``Nat) (Expr.proj ``PackedK 0 p1)) ctx.kExpr
+          withLocalDeclD `hp₁ hp1Ty fun hp1 => do
+            mkLambdaFVars #[a, p1, hp1] (← proveAllOkSize { ctx with szMap := ctx.szMap.push (p1, hp1) } (mkApp2 (kFn.beta #[a]) rd p1))
+      return mkAppN (mkConst ``allOkSize_bind) #[κ, ε, ρTy, γ, α, ctx.kExpr, m1, kFn, rd, st, hm, hk]
+    if let some (casesName, indInfo, cArgs) ← isCasesOnApp? m then
+      let majorIdx := indInfo.numParams + 1
+      let major := cArgs[majorIdx]!
+      let majorTy ← inferType major
+      let motive ← withLocalDeclD `_scrut majorTy fun x => do
+        let m' := mkAppN fn (cArgs.set! majorIdx x)
+        mkLambdaFVars #[x] (← mkAppOptM ``AllOkSize #[none, none, none, some ctx.kExpr, some (mkApp2 m' rd st)])
+      let mut newMinors : Array Expr := #[]
+      for i in [majorIdx + 1 : cArgs.size] do
+        let arm ← lambdaTelescope cArgs[i]! fun xs armBody => do
+          mkLambdaFVars xs (← proveAllOkSize ctx (mkApp2 armBody rd st))
+        newMinors := newMinors.push arm
+      let newLvls := match fn.constLevels! with | _ :: rest => Level.zero :: rest | [] => [Level.zero]
+      return mkAppN (mkConst casesName newLvls) (cArgs[:indInfo.numParams].toArray ++ #[motive, major] ++ newMinors)
+    throwError "proveAllOkSize: unsupported VeilMultiExecM head `{fn}` in `{rs}`"
+  throwError "proveAllOkSize: unsupported result list `{rs}`"
 
 /-! ### Part 3: Packed→Concrete Expression Rewriting & Subsingleton Congruence -/
 
@@ -1030,41 +1084,16 @@ private def proveStateMatches (ctx : SimCtx) (sC pP : Expr) : MetaM Expr := do
 
 /-! ### Part 4: `proveSimRes` for `VeilMultiExecM` Forward Simulation -/
 
-/-- Recursively reduce the `.val` projection of a `ConstrainedExtractResult` (matching `BridgeCore.reduceExtractVal?`). -/
-private partial def reduceConcExtractVal? (modNs : Name) (s : Expr) : MetaM (Option Expr) := do
-  let s := s.consumeMData.headBeta.consumeMData
-  if s.isAppOf ``MultiExtractor.ConstrainedExtractResult.mk then
-    let args := s.getAppArgs
-    if args.size >= 2 then return some args[args.size - 2]!
-  if let .letE n ty v b nondep := s then
-    if b == .bvar 0 then return ← reduceConcExtractVal? modNs v
-    return some (.letE n ty v (.proj ``MultiExtractor.ConstrainedExtractResult 0 b) nondep)
-  if let some c := s.getAppFn.constName? then
-    let str := c.toString
-    if str.startsWith "MultiExtractor.ConstrainedExtractResult." ||
-       str.startsWith "Veil.Extract.ConstrainedExtractResult." ||
-       modNs.isPrefixOf c then
-      if let some u ← unfoldDefinition? s then
-        return ← reduceConcExtractVal? modNs u.headBeta
-  return none
-
-/-- Unfold an internal Veil procedure `(M.Proc.extracted ...).val` or `M.<act>.ext.extracted ...`. -/
-private def unfoldConcExtracted? (modNs : Name) (m : Expr) : MetaM (Option Expr) := do
-  let m := m.consumeMData.headBeta.consumeMData
-  if let .proj ``MultiExtractor.ConstrainedExtractResult 0 inner := m then
-    return ← reduceConcExtractVal? modNs inner
-  let fn := m.getAppFn
-  let args := m.getAppArgs
-  if fn.isConstOf ``MultiExtractor.ConstrainedExtractResult.val then
-    if let some pInfo := (← getEnv).getProjectionFnInfo? ``MultiExtractor.ConstrainedExtractResult.val then
-      if pInfo.numParams < args.size then
-        if let some v ← reduceConcExtractVal? modNs args[pInfo.numParams]! then
-          return some (v.beta args[pInfo.numParams + 1:].toArray)
-  if let some c := fn.constName? then
-    if modNs.isPrefixOf c && c.toString.endsWith ".extracted" then
-      if let some u ← unfoldDefinition? m then
-        return some u.headBeta
-  return none
+private def withSimPackedLet (ctx : SimCtx) (n : Name) (ty val : Expr)
+    (k : SimCtx → Expr → MetaM Expr) : MetaM Expr := do
+  if (← whnf ty).isConstOf ``PackedK then
+    let (valS, hVal) ← rewritePackedState ctx val
+    withLetDecl n ty val (nondep := false) fun fP => do
+      mkLetFVars #[fP] (← k { ctx with stMap := ctx.stMap.push (fP, valS, hVal) } fP)
+  else
+    let (valC, hVal) ← rewritePackedExpr ctx val
+    withLetDecl n ty val (nondep := false) fun fP => do
+      mkLetFVars #[fP] (← k { ctx with valMap := ctx.valMap.push (fP.fvarId!, valC, hVal) } fP)
 
 /-- Prove `SimRes encodePacked rsC rsP` (LHS concrete, RHS packed pre-`unfoldPackedSA`). -/
 private partial def proveSimRes (ctx : SimCtx) (rsC rsP : Expr) : MetaM Expr := do
@@ -1073,31 +1102,20 @@ private partial def proveSimRes (ctx : SimCtx) (rsC rsP : Expr) : MetaM Expr := 
   let rsC := rsC.consumeMData.headBeta.consumeMData
   let rsP := rsP.consumeMData.headBeta.consumeMData
 
-  -- 1. Peel `let`/`have` on LHS
+  -- 1. Peel `let`/`have` on LHS and RHS
   if let .letE n ty val body _ := rsC then
     return ← withLetDecl n ty val (nondep := false) fun f => do
       mkLetFVars #[f] (← proveSimRes ctx (body.instantiate1 f) rsP)
-  -- 2. Peel `let`/`have` on RHS
   if let .letE n ty val body _ := rsP then
-    let tyW ← whnf ty
-    if tyW.isConstOf ``PackedK then
-      let (valS, hVal) ← rewritePackedState ctx val
-      return ← withLetDecl n ty val (nondep := false) fun fP => do
-        let hBody ← proveSimRes { ctx with stMap := ctx.stMap.push (fP, valS, hVal) } rsC (body.instantiate1 fP)
-        mkLetFVars #[fP] hBody
-    else
-      let (valC, hVal) ← rewritePackedExpr ctx val
-      return ← withLetDecl n ty val (nondep := false) fun fP => do
-        let hBody ← proveSimRes { ctx with valMap := ctx.valMap.push (fP.fvarId!, valC, hVal) } rsC (body.instantiate1 fP)
-        mkLetFVars #[fP] hBody
+    return ← withSimPackedLet ctx n ty val fun ctx' fP => proveSimRes ctx' rsC (body.instantiate1 fP)
 
-  -- 3. Base `List.nil` on LHS
+  -- 2. Base `List.nil` on LHS
   if rsC.isAppOfArity ``List.nil 1 then
     let (κ1, ε, α, σ1) ← extractResultParams rsC
     let (κ2, _, _, σ2) ← extractResultParams rsP
     return mkAppN (mkConst ``simRes_nil_left) #[κ1, κ2, ε, α, σ1, σ2, encFn, rsP]
 
-  -- 4. Bare `ite` / `dite` at result-list level
+  -- 3. Bare `ite` / `dite` at result-list level
   if rsC.isAppOfArity ``ite 5 && rsP.isAppOfArity ``ite 5 then
     let (κ1, ε, α, σ1) ← extractResultParams rsC
     let (κ2, _, _, σ2) ← extractResultParams rsP
@@ -1121,341 +1139,54 @@ private partial def proveSimRes (ctx : SimCtx) (rsC rsP : Expr) : MetaM Expr := 
     return mkAppN (mkConst ``simRes_dite)
       #[κ1, κ2, ε, α, σ1, σ2, encFn, a1[1]!, a2[1]!, a1[2]!, a2[2]!, a1[3]!, a1[4]!, a2[3]!, a2[4]!, hc, ht, he]
 
-  -- 5. Unfold `M.<act>.extracted` at top-level `rsC` (which may take `rd st` explicitly)
+  -- 4. Unfold `M.<act>.extracted` at top-level `rsC`
   if let some rsC' ← unfoldConcExtracted? modNs rsC then
     return ← proveSimRes ctx rsC' rsP
 
   let (κ1, ε, α, σ1) ← extractResultParams rsC
   let (κ2, _, _, σ2) ← extractResultParams rsP
-  let rsCTy ← inferType rsC
-  let rsPTy ← inferType rsP
 
-  -- 6a. Independent LHS normalizations (run even when RHS is already a bare `ite`/`dite`)
+  -- 5a. Independent LHS normalization (shared `normalizeMultiExecStep?`)
   let mC? ← splitMultiExecApp? rsC
   if let some (mC0, rdC, stC) := mC? then
     let mC := mC0.consumeMData.headBeta.consumeMData
-    let ρTy ← inferType rdC
     if let .letE n ty val body _ := mC then
       return ← withLetDecl n ty val (nondep := false) fun f => do
         mkLetFVars #[f] (← proveSimRes ctx (mkApp2 (body.instantiate1 f) rdC stC) rsP)
     let fnC := mC.getAppFn; let argsC := mC.getAppArgs
-    if let .fvar fvid := fnC then
-      if let some ldecl := (← getLCtx).find? fvid then
-        if let some val := ldecl.value? then
-          return ← proveSimRes ctx (mkApp2 (val.beta argsC) rdC stC) rsP
-    if let some mC' ← unfoldConcExtracted? modNs mC then
-      return ← proveSimRes ctx (mkApp2 mC' rdC stC) rsP
-    if fnC.isConstOf ``Veil.Extract.VeilMultiExecM.getThen && argsC.size == 8 then
-      let h ← proveSimRes ctx (mkApp2 (argsC[7]!.beta #[stripReflSubState stC]) rdC stC) rsP
-      if argsC[6]!.isAppOf ``instIsSubStateOfRefl then
-        return mkAppN (mkConst ``simRes_getThen_refl_left)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, α, encFn, argsC[7]!, rdC, stC, rsP, h]
-      return mkAppN (mkConst ``simRes_getThen_left)
-        #[κ1, κ2, ε, ρTy, σ1, σ2, argsC[4]!, α, encFn, argsC[6]!, argsC[7]!, rdC, stC, rsP, h]
-    if fnC.isConstOf ``Veil.Extract.VeilMultiExecM.readThen && argsC.size == 8 then
-      let h ← proveSimRes ctx (mkApp2 (argsC[7]!.beta #[stripReflSubReader rdC]) rdC stC) rsP
-      if argsC[6]!.isAppOf ``instIsSubReaderOfRefl then
-        return mkAppN (mkConst ``simRes_readThen_refl_left)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, α, encFn, argsC[7]!, rdC, stC, rsP, h]
-      return mkAppN (mkConst ``simRes_readThen_left)
-        #[κ1, κ2, ε, ρTy, argsC[4]!, σ1, σ2, α, encFn, argsC[6]!, argsC[7]!, rdC, stC, rsP, h]
-    if fnC.isConstOf ``Veil.Extract.VeilMultiExecM.modifyGetThen && argsC.size == 10 then
-      let pair := (argsC[8]!.beta #[stripReflSubState stC]).consumeMData
-      let aVal := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[2]! else Expr.proj ``Prod 0 pair
-      let newSt := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[3]! else Expr.proj ``Prod 1 pair
-      let h ← proveSimRes ctx (mkApp2 (argsC[9]!.beta #[aVal]) rdC newSt) rsP
-      if argsC[7]!.isAppOf ``instIsSubStateOfRefl then
-        return mkAppN (mkConst ``simRes_modifyGetThen_refl_left)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, argsC[5]!, α, encFn, argsC[8]!, argsC[9]!, rdC, stC, rsP, h]
-      return mkAppN (mkConst ``simRes_modifyGetThen_left)
-        #[κ1, κ2, ε, ρTy, σ1, σ2, argsC[4]!, argsC[5]!, α, encFn, argsC[7]!, argsC[8]!, argsC[9]!, rdC, stC, rsP, h]
-    if fnC.isConstOf ``liftM && argsC.size >= 5 && argsC[4]!.isAppOf ``Veil.Extract.TsilT.empty then
-      return mkAppN (mkConst ``simRes_empty_left) #[κ1, κ2, ε, ρTy, σ1, σ2, α, encFn, rdC, stC, rsP]
     if fnC.isConstOf ``Bind.bind && argsC.size == 6 then
-      let m1 := argsC[4]!.consumeMData.headBeta.consumeMData
-      let kFn := argsC[5]!
-      let γ := argsC[2]!
-      if let .letE n ty val body _ := m1 then
+      if let .letE n ty val body _ := argsC[4]!.consumeMData.headBeta.consumeMData then
         return ← withLetDecl n ty val (nondep := false) fun f => do
-          let b' := mkAppN fnC (argsC.set! 4 (body.instantiate1 f))
-          mkLetFVars #[f] (← proveSimRes ctx (mkApp2 b' rdC stC) rsP)
-      if let some m1' ← unfoldConcExtracted? modNs m1 then
-        let b' := mkAppN fnC (argsC.set! 4 m1')
-        return ← proveSimRes ctx (mkApp2 b' rdC stC) rsP
-      let m1Fn := m1.getAppFn; let m1Args := m1.getAppArgs
-      if let .fvar fvid := m1Fn then
-        if let some ldecl := (← getLCtx).find? fvid then
-          if let some val := ldecl.value? then
-            let b' := mkAppN fnC (argsC.set! 4 (val.beta m1Args))
-            return ← proveSimRes ctx (mkApp2 b' rdC stC) rsP
-      if m1Fn.isConstOf ``Veil.Extract.VeilMultiExecM.getThen && m1Args.size == 8 then
-        let b' := mkAppN fnC (argsC.set! 4 (m1Args[7]!.beta #[stripReflSubState stC]))
-        let h ← proveSimRes ctx (mkApp2 b' rdC stC) rsP
-        if m1Args[6]!.isAppOf ``instIsSubStateOfRefl then
-          return mkAppN (mkConst ``simRes_getThen_bind_refl_left)
-            #[κ1, κ2, ε, ρTy, σ1, σ2, γ, α, encFn, m1Args[7]!, kFn, rdC, stC, rsP, h]
-        return mkAppN (mkConst ``simRes_getThen_bind_left)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, m1Args[4]!, γ, α, encFn, m1Args[6]!, m1Args[7]!, kFn, rdC, stC, rsP, h]
-      if m1Fn.isConstOf ``Veil.Extract.VeilMultiExecM.readThen && m1Args.size == 8 then
-        let b' := mkAppN fnC (argsC.set! 4 (m1Args[7]!.beta #[stripReflSubReader rdC]))
-        let h ← proveSimRes ctx (mkApp2 b' rdC stC) rsP
-        if m1Args[6]!.isAppOf ``instIsSubReaderOfRefl then
-          return mkAppN (mkConst ``simRes_readThen_bind_refl_left)
-            #[κ1, κ2, ε, ρTy, σ1, σ2, γ, α, encFn, m1Args[7]!, kFn, rdC, stC, rsP, h]
-        return mkAppN (mkConst ``simRes_readThen_bind_left)
-          #[κ1, κ2, ε, ρTy, m1Args[4]!, σ1, σ2, γ, α, encFn, m1Args[6]!, m1Args[7]!, kFn, rdC, stC, rsP, h]
-      if m1Fn.isConstOf ``Veil.Extract.VeilMultiExecM.modifyGetThen && m1Args.size == 10 then
-        let pair := (m1Args[8]!.beta #[stripReflSubState stC]).consumeMData
-        let aVal := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[2]! else Expr.proj ``Prod 0 pair
-        let newSt := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[3]! else Expr.proj ``Prod 1 pair
-        let b' := mkAppN fnC (argsC.set! 4 (m1Args[9]!.beta #[aVal]))
-        let h ← proveSimRes ctx (mkApp2 b' rdC newSt) rsP
-        if m1Args[7]!.isAppOf ``instIsSubStateOfRefl then
-          return mkAppN (mkConst ``simRes_modifyGetThen_bind_refl_left)
-            #[κ1, κ2, ε, ρTy, σ1, σ2, m1Args[5]!, γ, α, encFn, m1Args[8]!, m1Args[9]!, kFn, rdC, stC, rsP, h]
-        return mkAppN (mkConst ``simRes_modifyGetThen_bind_left)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, m1Args[4]!, m1Args[5]!, γ, α, encFn, m1Args[7]!, m1Args[8]!, m1Args[9]!, kFn, rdC, stC, rsP, h]
-      if m1Fn.isConstOf ``MonadPersistentLog.log && m1Args.size == 4 then
-        let sw :=
-          let iArgs := m1Args[2]!.consumeMData.getAppArgs
-          if iArgs.size > 0 then iArgs.back! else mkApp (mkConst ``Veil.LogSwitch.mk) (mkConst ``Bool.false)
-        let h ← proveSimRes ctx (mkApp2 (kFn.beta #[mkConst ``PUnit.unit [Level.one]]) rdC stC) rsP
-        return mkAppN (mkConst ``simRes_log_bind_left)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, α, sw, encFn, m1Args[3]!, kFn, rdC, stC, rsP, h]
-      if m1Fn.isConstOf ``Bind.bind && m1Args.size == 6 then
-        let newK ← withLocalDeclD `_x m1Args[2]! fun x => do
-          mkLambdaFVars #[x] (mkAppN fnC #[argsC[0]!, argsC[1]!, m1Args[3]!, α, m1Args[5]!.beta #[x], kFn])
-        let assoc := mkAppN fnC #[argsC[0]!, argsC[1]!, m1Args[2]!, α, m1Args[4]!, newK]
-        let h ← proveSimRes ctx (mkApp2 assoc rdC stC) rsP
-        return mkAppN (mkConst ``simRes_bind_assoc_left)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, m1Args[2]!, m1Args[3]!, α, encFn, m1Args[4]!, m1Args[5]!, kFn, rdC, stC, rsP, h]
-      if m1Fn.isConstOf ``MonadFlatMap'.opMap && m1Args.size == 6 then
-        let τ := m1Args[3]!
-        let newF ← withLocalDeclD `x τ fun x => do
-          mkLambdaFVars #[x] (mkAppN fnC #[argsC[0]!, argsC[1]!, γ, α, m1Args[5]!.beta #[x], kFn])
-        let pushed := mkAppN m1Fn #[m1Args[0]!, m1Args[1]!, α, τ, m1Args[4]!, newF]
-        let h ← proveSimRes ctx (mkApp2 pushed rdC stC) rsP
-        return mkAppN (mkConst ``simRes_opMap_bind_left)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, τ, γ, α, encFn, m1Args[4]!, m1Args[5]!, kFn, rdC, stC, rsP, h]
-      if m1Fn.isConstOf ``ite && m1Args.size == 5 then
-        let tB := mkApp2 (mkAppN fnC #[argsC[0]!, argsC[1]!, γ, α, m1Args[3]!, kFn]) rdC stC
-        let eB := mkApp2 (mkAppN fnC #[argsC[0]!, argsC[1]!, γ, α, m1Args[4]!, kFn]) rdC stC
-        let iteRs := mkAppN (mkConst ``ite [Level.one]) #[rsCTy, m1Args[1]!, m1Args[2]!, tB, eB]
-        let h ← proveSimRes ctx iteRs rsP
-        return mkAppN (mkConst ``simRes_ite_bind_left)
-          #[κ1, κ2, ε, ρTy, γ, α, σ1, σ2, encFn, m1Args[1]!, m1Args[2]!, m1Args[3]!, m1Args[4]!, kFn, rdC, stC, rsP, h]
-      if m1Fn.isConstOf ``dite && m1Args.size == 5 then
-        let tB ← withLocalDeclD `_hc m1Args[1]! fun hc => do
-          mkLambdaFVars #[hc] (mkApp2 (mkAppN fnC #[argsC[0]!, argsC[1]!, γ, α, m1Args[3]!.beta #[hc], kFn]) rdC stC)
-        let eB ← withLocalDeclD `_hnc (mkApp (mkConst ``Not) m1Args[1]!) fun hnc => do
-          mkLambdaFVars #[hnc] (mkApp2 (mkAppN fnC #[argsC[0]!, argsC[1]!, γ, α, m1Args[4]!.beta #[hnc], kFn]) rdC stC)
-        let diteRs := mkAppN (mkConst ``dite [Level.one]) #[rsCTy, m1Args[1]!, m1Args[2]!, tB, eB]
-        let h ← proveSimRes ctx diteRs rsP
-        return mkAppN (mkConst ``simRes_dite_bind_left)
-          #[κ1, κ2, ε, ρTy, γ, α, σ1, σ2, encFn, m1Args[1]!, m1Args[2]!, m1Args[3]!, m1Args[4]!, kFn, rdC, stC, rsP, h]
-      if m1Fn.isConstOf ``Pure.pure && m1Args.size == 4 then
-        let h ← proveSimRes ctx (mkApp2 (kFn.beta #[m1Args[3]!]) rdC stC) rsP
-        return mkAppN (mkConst ``simRes_pure_bind_left)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, γ, α, encFn, m1Args[3]!, kFn, rdC, stC, rsP, h]
-      if m1Fn.isConstOf ``liftM && m1Args.size >= 5 && m1Args[4]!.isAppOf ``Veil.Extract.TsilT.empty then
-        return mkAppN (mkConst ``simRes_empty_bind_left)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, γ, α, encFn, kFn, rdC, stC, rsP]
-      if m1Fn.isConstOf ``MonadFlatMapGo.go && m1Args.size == 5 then
-        let mode1 ← extractExecMode m1
-        let inner := m1Args[4]!.consumeMData
-        if inner.isAppOf ``MonadState.get then
-          let τ1 := inner.getAppArgs[0]!
-          let sub1 ← synthInstance (mkApp2 (mkConst ``IsSubStateOf) τ1 σ1)
-          let h ← proveSimRes ctx (mkApp2 (kFn.beta #[stripReflSubState stC]) rdC stC) rsP
-          return mkAppN (mkConst ``simRes_go_get_bind_left)
-            #[κ1, κ2, ρTy, σ1, σ2, τ1, α, mode1, encFn, sub1, kFn, rdC, stC, rsP, h]
-        if inner.isAppOf ``MonadReader.read then
-          let ρ0 := inner.getAppArgs[0]!
-          let subR ← synthInstance (mkApp2 (mkConst ``IsSubReaderOf) ρ0 ρTy)
-          let h ← proveSimRes ctx (mkApp2 (kFn.beta #[stripReflSubReader rdC]) rdC stC) rsP
-          return mkAppN (mkConst ``simRes_go_read_bind_left)
-            #[κ1, κ2, ρTy, ρ0, σ1, σ2, α, mode1, encFn, subR, kFn, rdC, stC, rsP, h]
-        if inner.isAppOf ``MonadState.modifyGet && inner.getAppNumArgs == 5 then
-          let τ1 := inner.getAppArgs[0]!
-          let fFn := inner.getAppArgs[4]!
-          let pair := (fFn.beta #[stripReflSubState stC]).consumeMData
-          let aVal := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[2]! else Expr.proj ``Prod 0 pair
-          let newSt := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[3]! else Expr.proj ``Prod 1 pair
-          let h ← proveSimRes ctx (mkApp2 (kFn.beta #[aVal]) rdC newSt) rsP
-          if τ1 == σ1 && pair.isAppOfArity ``Prod.mk 4 then
-            let hf ← mkEqRefl pair
-            return mkAppN (mkConst ``simRes_go_modifyGet_bind_refl_left)
-              #[κ1, κ2, ρTy, σ1, σ2, γ, α, mode1, encFn, fFn, kFn, rdC, stC, rsP, aVal, newSt, hf, h]
-          let sub1 ← synthInstance (mkApp2 (mkConst ``IsSubStateOf) τ1 σ1)
-          return mkAppN (mkConst ``simRes_go_modifyGet_bind_left)
-            #[κ1, κ2, ρTy, σ1, σ2, τ1, γ, α, mode1, encFn, sub1, fFn, kFn, rdC, stC, rsP, h]
+          mkLetFVars #[f] (← proveSimRes ctx (mkApp2 (mkAppN fnC (argsC.set! 4 (body.instantiate1 f))) rdC stC) rsP)
+    if let some step ← normalizeMultiExecStep? (some modNs) rsC mC rdC stC then
+      let hNext ← proveSimRes ctx step.nextRs rsP
+      return match step.hasOkEq? with
+        | some hEq => mkAppN (mkConst ``simRes_of_hasOkEq_left) #[κ1, κ2, ε, α, σ1, σ2, encFn, rsC, step.nextRs, rsP, hEq, hNext]
+        | none => hNext
 
-  -- 6b. Independent RHS normalizations (run even when LHS is already a bare `ite`/`dite`)
+  -- 5b. Independent RHS normalization (shared `normalizeMultiExecStep?`)
   let mP? ← splitMultiExecApp? rsP
   if let some (mP0, rdP, stP) := mP? then
     let mP := mP0.consumeMData.headBeta.consumeMData
-    let ρTy ← inferType rdP
     if let .letE n ty val body _ := mP then
-      let tyW ← whnf ty
-      if tyW.isConstOf ``PackedK then
-        let (valS, hVal) ← rewritePackedState ctx val
-        return ← withLetDecl n ty val (nondep := false) fun fP => do
-          let hBody ← proveSimRes { ctx with stMap := ctx.stMap.push (fP, valS, hVal) } rsC (mkApp2 (body.instantiate1 fP) rdP stP)
-          mkLetFVars #[fP] hBody
-      else
-        let (valC, hVal) ← rewritePackedExpr ctx val
-        return ← withLetDecl n ty val (nondep := false) fun fP => do
-          let hBody ← proveSimRes { ctx with valMap := ctx.valMap.push (fP.fvarId!, valC, hVal) } rsC (mkApp2 (body.instantiate1 fP) rdP stP)
-          mkLetFVars #[fP] hBody
+      return ← withSimPackedLet ctx n ty val fun ctx' fP => proveSimRes ctx' rsC (mkApp2 (body.instantiate1 fP) rdP stP)
     let fnP := mP.getAppFn; let argsP := mP.getAppArgs
-    if let .fvar fvid := fnP then
-      if let some ldecl := (← getLCtx).find? fvid then
-        if let some val := ldecl.value? then
-          return ← proveSimRes ctx rsC (mkApp2 (val.beta argsP) rdP stP)
-    if fnP.isConstOf ``Veil.Extract.VeilMultiExecM.getThen && argsP.size == 8 then
-      let h ← proveSimRes ctx rsC (mkApp2 (argsP[7]!.beta #[stripReflSubState stP]) rdP stP)
-      if argsP[6]!.isAppOf ``instIsSubStateOfRefl then
-        return mkAppN (mkConst ``simRes_getThen_refl_right)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, α, encFn, rsC, argsP[7]!, rdP, stP, h]
-      return mkAppN (mkConst ``simRes_getThen_right)
-        #[κ1, κ2, ε, ρTy, σ1, σ2, argsP[4]!, α, encFn, argsP[6]!, rsC, argsP[7]!, rdP, stP, h]
-    if fnP.isConstOf ``Veil.Extract.VeilMultiExecM.readThen && argsP.size == 8 then
-      let h ← proveSimRes ctx rsC (mkApp2 (argsP[7]!.beta #[stripReflSubReader rdP]) rdP stP)
-      if argsP[6]!.isAppOf ``instIsSubReaderOfRefl then
-        return mkAppN (mkConst ``simRes_readThen_refl_right)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, α, encFn, rsC, argsP[7]!, rdP, stP, h]
-      return mkAppN (mkConst ``simRes_readThen_right)
-        #[κ1, κ2, ε, ρTy, argsP[4]!, σ1, σ2, α, encFn, argsP[6]!, rsC, argsP[7]!, rdP, stP, h]
-    if fnP.isConstOf ``Veil.Extract.VeilMultiExecM.modifyGetThen && argsP.size == 10 then
-      let pair := (argsP[8]!.beta #[stripReflSubState stP]).consumeMData
-      let aVal := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[2]! else Expr.proj ``Prod 0 pair
-      let newSt := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[3]! else Expr.proj ``Prod 1 pair
-      let (newS, hNew) ← rewritePackedState ctx newSt
-      let h ← proveSimRes { ctx with stMap := ctx.stMap.push (newSt, newS, hNew) } rsC (mkApp2 (argsP[9]!.beta #[aVal]) rdP newSt)
-      if argsP[7]!.isAppOf ``instIsSubStateOfRefl then
-        return mkAppN (mkConst ``simRes_modifyGetThen_refl_right)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, argsP[5]!, α, encFn, rsC, argsP[8]!, argsP[9]!, rdP, stP, h]
-      return mkAppN (mkConst ``simRes_modifyGetThen_right)
-        #[κ1, κ2, ε, ρTy, σ1, σ2, argsP[4]!, argsP[5]!, α, encFn, argsP[7]!, rsC, argsP[8]!, argsP[9]!, rdP, stP, h]
     if fnP.isConstOf ``Bind.bind && argsP.size == 6 then
-      let m1 := argsP[4]!.consumeMData.headBeta.consumeMData
-      let kFn := argsP[5]!
-      let γ := argsP[2]!
-      if let .letE n ty val body _ := m1 then
-        let tyW ← whnf ty
-        if tyW.isConstOf ``PackedK then
-          let (valS, hVal) ← rewritePackedState ctx val
-          return ← withLetDecl n ty val (nondep := false) fun fP => do
-            let b' := mkAppN fnP (argsP.set! 4 (body.instantiate1 fP))
-            mkLetFVars #[fP] (← proveSimRes { ctx with stMap := ctx.stMap.push (fP, valS, hVal) } rsC (mkApp2 b' rdP stP))
-        else
-          let (valC, hVal) ← rewritePackedExpr ctx val
-          return ← withLetDecl n ty val (nondep := false) fun fP => do
-            let b' := mkAppN fnP (argsP.set! 4 (body.instantiate1 fP))
-            mkLetFVars #[fP] (← proveSimRes { ctx with valMap := ctx.valMap.push (fP.fvarId!, valC, hVal) } rsC (mkApp2 b' rdP stP))
-      let m1Fn := m1.getAppFn; let m1Args := m1.getAppArgs
-      if m1Fn.isConstOf ``Veil.Extract.VeilMultiExecM.getThen && m1Args.size == 8 then
-        let b' := mkAppN fnP (argsP.set! 4 (m1Args[7]!.beta #[stripReflSubState stP]))
-        let h ← proveSimRes ctx rsC (mkApp2 b' rdP stP)
-        if m1Args[6]!.isAppOf ``instIsSubStateOfRefl then
-          return mkAppN (mkConst ``simRes_getThen_bind_refl_right)
-            #[κ1, κ2, ε, ρTy, σ1, σ2, γ, α, encFn, rsC, m1Args[7]!, kFn, rdP, stP, h]
-        return mkAppN (mkConst ``simRes_getThen_bind_right)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, m1Args[4]!, γ, α, encFn, m1Args[6]!, rsC, m1Args[7]!, kFn, rdP, stP, h]
-      if m1Fn.isConstOf ``Veil.Extract.VeilMultiExecM.readThen && m1Args.size == 8 then
-        let b' := mkAppN fnP (argsP.set! 4 (m1Args[7]!.beta #[stripReflSubReader rdP]))
-        let h ← proveSimRes ctx rsC (mkApp2 b' rdP stP)
-        if m1Args[6]!.isAppOf ``instIsSubReaderOfRefl then
-          return mkAppN (mkConst ``simRes_readThen_bind_refl_right)
-            #[κ1, κ2, ε, ρTy, σ1, σ2, γ, α, encFn, rsC, m1Args[7]!, kFn, rdP, stP, h]
-        return mkAppN (mkConst ``simRes_readThen_bind_right)
-          #[κ1, κ2, ε, ρTy, m1Args[4]!, σ1, σ2, γ, α, encFn, m1Args[6]!, rsC, m1Args[7]!, kFn, rdP, stP, h]
-      if m1Fn.isConstOf ``Veil.Extract.VeilMultiExecM.modifyGetThen && m1Args.size == 10 then
-        let pair := (m1Args[8]!.beta #[stripReflSubState stP]).consumeMData
-        let aVal := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[2]! else Expr.proj ``Prod 0 pair
-        let newSt := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[3]! else Expr.proj ``Prod 1 pair
-        let (newS, hNew) ← rewritePackedState ctx newSt
-        let b' := mkAppN fnP (argsP.set! 4 (m1Args[9]!.beta #[aVal]))
-        let h ← proveSimRes { ctx with stMap := ctx.stMap.push (newSt, newS, hNew) } rsC (mkApp2 b' rdP newSt)
-        if m1Args[7]!.isAppOf ``instIsSubStateOfRefl then
-          return mkAppN (mkConst ``simRes_modifyGetThen_bind_refl_right)
-            #[κ1, κ2, ε, ρTy, σ1, σ2, m1Args[5]!, γ, α, encFn, rsC, m1Args[8]!, m1Args[9]!, kFn, rdP, stP, h]
-        return mkAppN (mkConst ``simRes_modifyGetThen_bind_right)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, m1Args[4]!, m1Args[5]!, γ, α, encFn, m1Args[7]!, rsC, m1Args[8]!, m1Args[9]!, kFn, rdP, stP, h]
-      if m1Fn.isConstOf ``MonadPersistentLog.log && m1Args.size == 4 then
-        let sw :=
-          let iArgs := m1Args[2]!.consumeMData.getAppArgs
-          if iArgs.size > 0 then iArgs.back! else mkApp (mkConst ``Veil.LogSwitch.mk) (mkConst ``Bool.false)
-        let h ← proveSimRes ctx rsC (mkApp2 (kFn.beta #[mkConst ``PUnit.unit [Level.one]]) rdP stP)
-        return mkAppN (mkConst ``simRes_log_bind_right)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, α, sw, encFn, rsC, m1Args[3]!, kFn, rdP, stP, h]
-      if m1Fn.isConstOf ``Bind.bind && m1Args.size == 6 then
-        let newK ← withLocalDeclD `_x m1Args[2]! fun x => do
-          mkLambdaFVars #[x] (mkAppN fnP #[argsP[0]!, argsP[1]!, m1Args[3]!, α, m1Args[5]!.beta #[x], kFn])
-        let assoc := mkAppN fnP #[argsP[0]!, argsP[1]!, m1Args[2]!, α, m1Args[4]!, newK]
-        let h ← proveSimRes ctx rsC (mkApp2 assoc rdP stP)
-        return mkAppN (mkConst ``simRes_bind_assoc_right)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, m1Args[2]!, m1Args[3]!, α, encFn, rsC, m1Args[4]!, m1Args[5]!, kFn, rdP, stP, h]
-      if m1Fn.isConstOf ``MonadFlatMap'.opMap && m1Args.size == 6 then
-        let τ := m1Args[3]!
-        let newF ← withLocalDeclD `x τ fun x => do
-          mkLambdaFVars #[x] (mkAppN fnP #[argsP[0]!, argsP[1]!, γ, α, m1Args[5]!.beta #[x], kFn])
-        let pushed := mkAppN m1Fn #[m1Args[0]!, m1Args[1]!, α, τ, m1Args[4]!, newF]
-        let h ← proveSimRes ctx rsC (mkApp2 pushed rdP stP)
-        return mkAppN (mkConst ``simRes_opMap_bind_right)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, τ, γ, α, encFn, rsC, m1Args[4]!, m1Args[5]!, kFn, rdP, stP, h]
-      if m1Fn.isConstOf ``ite && m1Args.size == 5 then
-        let tB := mkApp2 (mkAppN fnP #[argsP[0]!, argsP[1]!, γ, α, m1Args[3]!, kFn]) rdP stP
-        let eB := mkApp2 (mkAppN fnP #[argsP[0]!, argsP[1]!, γ, α, m1Args[4]!, kFn]) rdP stP
-        let iteRs := mkAppN (mkConst ``ite [Level.one]) #[rsPTy, m1Args[1]!, m1Args[2]!, tB, eB]
-        let h ← proveSimRes ctx rsC iteRs
-        return mkAppN (mkConst ``simRes_ite_bind_right)
-          #[κ1, κ2, ε, ρTy, γ, α, σ1, σ2, encFn, rsC, m1Args[1]!, m1Args[2]!, m1Args[3]!, m1Args[4]!, kFn, rdP, stP, h]
-      if m1Fn.isConstOf ``dite && m1Args.size == 5 then
-        let tB ← withLocalDeclD `_hc m1Args[1]! fun hc => do
-          mkLambdaFVars #[hc] (mkApp2 (mkAppN fnP #[argsP[0]!, argsP[1]!, γ, α, m1Args[3]!.beta #[hc], kFn]) rdP stP)
-        let eB ← withLocalDeclD `_hnc (mkApp (mkConst ``Not) m1Args[1]!) fun hnc => do
-          mkLambdaFVars #[hnc] (mkApp2 (mkAppN fnP #[argsP[0]!, argsP[1]!, γ, α, m1Args[4]!.beta #[hnc], kFn]) rdP stP)
-        let diteRs := mkAppN (mkConst ``dite [Level.one]) #[rsPTy, m1Args[1]!, m1Args[2]!, tB, eB]
-        let h ← proveSimRes ctx rsC diteRs
-        return mkAppN (mkConst ``simRes_dite_bind_right)
-          #[κ1, κ2, ε, ρTy, γ, α, σ1, σ2, encFn, rsC, m1Args[1]!, m1Args[2]!, m1Args[3]!, m1Args[4]!, kFn, rdP, stP, h]
-      if m1Fn.isConstOf ``Pure.pure && m1Args.size == 4 then
-        let h ← proveSimRes ctx rsC (mkApp2 (kFn.beta #[m1Args[3]!]) rdP stP)
-        return mkAppN (mkConst ``simRes_pure_bind_right)
-          #[κ1, κ2, ε, ρTy, σ1, σ2, γ, α, encFn, rsC, m1Args[3]!, kFn, rdP, stP, h]
-      if m1Fn.isConstOf ``MonadFlatMapGo.go && m1Args.size == 5 then
-        let mode2 ← extractExecMode m1
-        let inner := m1Args[4]!.consumeMData
-        if inner.isAppOf ``MonadState.get then
-          let τ2 := inner.getAppArgs[0]!
-          let sub2 ← synthInstance (mkApp2 (mkConst ``IsSubStateOf) τ2 σ2)
-          let h ← proveSimRes ctx rsC (mkApp2 (kFn.beta #[stripReflSubState stP]) rdP stP)
-          return mkAppN (mkConst ``simRes_go_get_bind_right)
-            #[κ1, κ2, ρTy, σ1, σ2, τ2, α, mode2, encFn, sub2, rsC, kFn, rdP, stP, h]
-        if inner.isAppOf ``MonadReader.read then
-          let ρ0 := inner.getAppArgs[0]!
-          let subR ← synthInstance (mkApp2 (mkConst ``IsSubReaderOf) ρ0 ρTy)
-          let h ← proveSimRes ctx rsC (mkApp2 (kFn.beta #[stripReflSubReader rdP]) rdP stP)
-          return mkAppN (mkConst ``simRes_go_read_bind_right)
-            #[κ1, κ2, ρTy, ρ0, σ1, σ2, α, mode2, encFn, subR, rsC, kFn, rdP, stP, h]
-        if inner.isAppOf ``MonadState.modifyGet && inner.getAppNumArgs == 5 then
-          let τ2 := inner.getAppArgs[0]!
-          let fFn := inner.getAppArgs[4]!
-          let pair := (fFn.beta #[stripReflSubState stP]).consumeMData
-          let aVal := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[2]! else Expr.proj ``Prod 0 pair
-          let newSt := if pair.isAppOfArity ``Prod.mk 4 then pair.getAppArgs[3]! else Expr.proj ``Prod 1 pair
+      if let .letE n ty val body _ := argsP[4]!.consumeMData.headBeta.consumeMData then
+        return ← withSimPackedLet ctx n ty val fun ctx' fP =>
+          proveSimRes ctx' rsC (mkApp2 (mkAppN fnP (argsP.set! 4 (body.instantiate1 fP))) rdP stP)
+    if let some step ← normalizeMultiExecStep? none rsP mP rdP stP then
+      let ctx' ← match step.newSt? with
+        | some newSt => do
           let (newS, hNew) ← rewritePackedState ctx newSt
-          let h ← proveSimRes { ctx with stMap := ctx.stMap.push (newSt, newS, hNew) } rsC (mkApp2 (kFn.beta #[aVal]) rdP newSt)
-          if τ2 == σ2 && pair.isAppOfArity ``Prod.mk 4 then
-            let hf ← mkEqRefl pair
-            return mkAppN (mkConst ``simRes_go_modifyGet_bind_refl_right)
-              #[κ1, κ2, ρTy, σ1, σ2, γ, α, mode2, encFn, rsC, fFn, kFn, rdP, stP, aVal, newSt, hf, h]
-          let sub2 ← synthInstance (mkApp2 (mkConst ``IsSubStateOf) τ2 σ2)
-          return mkAppN (mkConst ``simRes_go_modifyGet_bind_right)
-            #[κ1, κ2, ρTy, σ1, σ2, τ2, γ, α, mode2, encFn, sub2, rsC, fFn, kFn, rdP, stP, h]
+          pure { ctx with stMap := ctx.stMap.push (newSt, newS, hNew) }
+        | none => pure ctx
+      let hNext ← proveSimRes ctx' rsC step.nextRs
+      return match step.hasOkEq? with
+        | some hEq => mkAppN (mkConst ``simRes_of_hasOkEq_right) #[κ1, κ2, ε, α, σ1, σ2, encFn, rsC, rsP, step.nextRs, hEq, hNext]
+        | none => hNext
 
-  -- 7. Synchronized structural matching on `(mC, mP)`
+  -- 6. Synchronized structural matching on `(mC, mP)`
   let some (mC0, rdC, stC) := mC?
     | throwError "proveSimRes: expected VeilMultiExecM app on LHS, got `{rsC}`"
   let some (mP0, rdP, stP) := mP?
@@ -1465,50 +1196,15 @@ private partial def proveSimRes (ctx : SimCtx) (rsC rsP : Expr) : MetaM Expr := 
   let fnC := mC.getAppFn; let argsC := mC.getAppArgs
   let fnP := mP.getAppFn; let argsP := mP.getAppArgs
   let ρTy ← inferType rdC
-  -- 7a. `pure` vs `pure`
+
+  -- 6a. `pure` vs `pure`
   if fnC.isConstOf ``Pure.pure && fnP.isConstOf ``Pure.pure && argsC.size == 4 && argsP.size == 4 then
     let hx ← proveConcEqPacked ctx argsC[3]! argsP[3]!
     let hst ← proveStateMatches ctx stC stP
     return mkAppN (mkConst ``simRes_pure)
       #[κ1, κ2, ε, ρTy, σ1, σ2, α, encFn, argsC[3]!, argsP[3]!, rdC, stC, stP, hx, hst]
 
-  -- 7b. `MonadFlatMapGo.go` vs `MonadFlatMapGo.go`
-  if fnC.isConstOf ``MonadFlatMapGo.go && fnP.isConstOf ``MonadFlatMapGo.go && argsC.size == 5 && argsP.size == 5 then
-    let mode1 ← extractExecMode mC
-    let mode2 ← extractExecMode mP
-    let inC := argsC[4]!.consumeMData; let inP := argsP[4]!.consumeMData
-    if inC.isAppOf ``MonadState.modifyGet && inP.isAppOf ``MonadState.modifyGet &&
-        inC.getAppNumArgs == 5 && inP.getAppNumArgs == 5 then
-      let fC := inC.getAppArgs[4]!; let fP := inP.getAppArgs[4]!
-      let pC := (fC.beta #[stripReflSubState stC]).consumeMData
-      let pP := (fP.beta #[stripReflSubState stP]).consumeMData
-      let aC := if pC.isAppOfArity ``Prod.mk 4 then pC.getAppArgs[2]! else Expr.proj ``Prod 0 pC
-      let sC' := if pC.isAppOfArity ``Prod.mk 4 then pC.getAppArgs[3]! else Expr.proj ``Prod 1 pC
-      let aP := if pP.isAppOfArity ``Prod.mk 4 then pP.getAppArgs[2]! else Expr.proj ``Prod 0 pP
-      let sP' := if pP.isAppOfArity ``Prod.mk 4 then pP.getAppArgs[3]! else Expr.proj ``Prod 1 pP
-      let ha ← proveConcEqPacked ctx aC aP
-      let hs ← proveStateMatches ctx sC' sP'
-      let τ1 := inC.getAppArgs[0]!
-      let τ2 := inP.getAppArgs[0]!
-      if τ1 == σ1 && τ2 == σ2 && pC.isAppOfArity ``Prod.mk 4 && pP.isAppOfArity ``Prod.mk 4 then
-        let hf1 ← mkEqRefl pC
-        let hf2 ← mkEqRefl pP
-        return mkAppN (mkConst ``simRes_modifyGet_refl)
-          #[κ1, κ2, ρTy, σ1, σ2, α, mode1, mode2,
-            encFn, fC, fP, rdC, stC, stP, aC, aP, sC', sP', hf1, hf2, ha, hs]
-      let sub1 ← synthInstance (mkApp2 (mkConst ``IsSubStateOf) τ1 σ1)
-      let sub2 ← synthInstance (mkApp2 (mkConst ``IsSubStateOf) τ2 σ2)
-      return mkAppN (mkConst ``simRes_modifyGet)
-        #[κ1, κ2, ρTy, σ1, σ2, τ1, τ2, α, mode1, mode2,
-          encFn, sub1, sub2, fC, fP, rdC, stC, stP, ha, hs]
-    if inC.isAppOf ``MonadReader.read && inP.isAppOf ``MonadReader.read then
-      let ρ0 := inC.getAppArgs[0]!
-      let subR ← synthInstance (mkApp2 (mkConst ``IsSubReaderOf) ρ0 ρTy)
-      let hst ← proveStateMatches ctx stC stP
-      return mkAppN (mkConst ``simRes_read)
-        #[κ1, κ2, ρTy, ρ0, σ1, σ2, mode1, mode2, encFn, subR, rdC, stC, stP, hst]
-
-  -- 7c. `MonadFlatMap'.opMap` vs `MonadFlatMap'.opMap`
+  -- 6b. `MonadFlatMap'.opMap` vs `MonadFlatMap'.opMap`
   if fnC.isConstOf ``MonadFlatMap'.opMap && fnP.isConstOf ``MonadFlatMap'.opMap && argsC.size == 6 && argsP.size == 6 then
     let xsC := argsC[4]!; let fC := argsC[5]!
     let xsP := argsP[4]!; let fP := argsP[5]!
@@ -1535,31 +1231,7 @@ private partial def proveSimRes (ctx : SimCtx) (rsC rsP : Expr) : MetaM Expr := 
     return mkAppN (mkConst ``simRes_opMap)
       #[κ1, κ2, ε, ρTy, σ1, σ2, elemTy, α, encFn, xsC, xsP, fC, fP, rdC, stC, stP, hxs, hf]
 
-  -- 7d. `ite` vs `ite` (applied to `rd st`)
-  if fnC.isConstOf ``ite && fnP.isConstOf ``ite && argsC.size == 5 && argsP.size == 5 then
-    let hc ← proveConcEqPacked ctx argsC[1]! argsP[1]!
-    let ht ← withLocalDeclD `_hc argsC[1]! fun h => do
-      mkLambdaFVars #[h] (← proveSimRes ctx (mkApp2 argsC[3]! rdC stC) (mkApp2 argsP[3]! rdP stP))
-    let he ← withLocalDeclD `_hnc (mkApp (mkConst ``Not) argsC[1]!) fun h => do
-      mkLambdaFVars #[h] (← proveSimRes ctx (mkApp2 argsC[4]! rdC stC) (mkApp2 argsP[4]! rdP stP))
-    return mkAppN (mkConst ``simRes_ite_app)
-      #[κ1, κ2, ε, ρTy, α, σ1, σ2, encFn, argsC[1]!, argsP[1]!, argsC[2]!, argsP[2]!,
-        argsC[3]!, argsC[4]!, argsP[3]!, argsP[4]!, rdC, stC, stP, hc, ht, he]
-
-  -- 7e. `dite` vs `dite` (applied to `rd st`)
-  if fnC.isConstOf ``dite && fnP.isConstOf ``dite && argsC.size == 5 && argsP.size == 5 then
-    let hc ← proveConcEqPacked ctx argsC[1]! argsP[1]!
-    let ht ← withLocalDeclD `_hc argsC[1]! fun h => do
-      let h2 ← mkAppM ``Eq.mp #[hc, h]
-      mkLambdaFVars #[h] (← proveSimRes ctx (mkApp2 (argsC[3]!.beta #[h]) rdC stC) (mkApp2 (argsP[3]!.beta #[h2]) rdP stP))
-    let he ← withLocalDeclD `_hnc (mkApp (mkConst ``Not) argsC[1]!) fun h => do
-      let h2 ← mkAppM ``Eq.mp #[← mkCongrArg (mkConst ``Not) hc, h]
-      mkLambdaFVars #[h] (← proveSimRes ctx (mkApp2 (argsC[4]!.beta #[h]) rdC stC) (mkApp2 (argsP[4]!.beta #[h2]) rdP stP))
-    return mkAppN (mkConst ``simRes_dite_app)
-      #[κ1, κ2, ε, ρTy, α, σ1, σ2, encFn, argsC[1]!, argsP[1]!, argsC[2]!, argsP[2]!,
-        argsC[3]!, argsC[4]!, argsP[3]!, argsP[4]!, rdC, stC, stP, hc, ht, he]
-
-  -- 7f. `Ind.casesOn` vs `Ind.casesOn` (same inductive)
+  -- 6c. `Ind.casesOn` vs `Ind.casesOn` (same inductive)
   if let (some (cNameC, indInfo, cArgsC), some (cNameP, _, cArgsP)) :=
       (← isCasesOnApp? mC, ← isCasesOnApp? mP) then
     if cNameC == cNameP then
@@ -1567,7 +1239,7 @@ private partial def proveSimRes (ctx : SimCtx) (rsC rsP : Expr) : MetaM Expr := 
       let majC := cArgsC[majorIdx]!; let majP := cArgsP[majorIdx]!
       let hMaj ← proveConcEqPacked ctx majC majP
       let majTy ← inferType majC
-      let rhsLam ← withLocalDeclD `_scrut majTy fun x => do
+      let rhsLam ← withLocalDeclD `_scrut majTy fun x =>
         mkLambdaFVars #[x] (mkApp2 (mkAppN fnP (cArgsP.set! majorIdx x)) rdP stP)
       let hRhsEq ← mkCongrArg rhsLam (← mkEqSymm hMaj)
       let motive ← withLocalDeclD `_scrut majTy fun x => do
@@ -1585,7 +1257,7 @@ private partial def proveSimRes (ctx : SimCtx) (rsC rsP : Expr) : MetaM Expr := 
       return mkAppN (mkConst ``simRes_of_eq_right)
         #[κ1, κ2, ε, α, σ1, σ2, encFn, rsC, rsP, rhsLam.beta #[majC], hRhsEq, hSim]
 
-  -- 7g. General `Bind.bind` vs `Bind.bind`
+  -- 6d. General `Bind.bind` vs `Bind.bind`
   if fnC.isConstOf ``Bind.bind && fnP.isConstOf ``Bind.bind && argsC.size == 6 && argsP.size == 6 then
     let hm ← proveSimRes ctx (mkApp2 argsC[4]! rdC stC) (mkApp2 argsP[4]! rdP stP)
     let hk ←

@@ -161,12 +161,14 @@ def run : CoreM Unit := do
       ``Veil.ModelChecker.Packed.PackedKRefinement.safety_of_enumerable,
       ``Veil.ModelChecker.Packed.mkLawfulPackedKModel,
       ``Veil.ModelChecker.Packed.mkPackedKRefinement,
-      ``Veil.ModelChecker.Packed.simRes_modifyGet_refl,
+      ``Veil.ModelChecker.Packed.hasOkEq_go_modifyGet,
+      ``Veil.ModelChecker.Packed.hasOkEq_bind_left,
+      ``Veil.ModelChecker.Packed.simRes_of_hasOkEq_left,
+      ``Veil.ModelChecker.Packed.simRes_of_hasOkEq_right,
       ``Veil.ModelChecker.Packed.simRes_opMap,
       ``Veil.ModelChecker.Packed.simRes_bind,
-      ``Veil.ModelChecker.Packed.allOkSize_modifyGet_refl,
-      ``Veil.ModelChecker.Packed.allOkSize_bind,
-      ``Veil.StateAccess.setField_preserves_rel
+      ``Veil.ModelChecker.Packed.allOkSize_of_hasOkEq,
+      ``Veil.ModelChecker.Packed.allOkSize_bind
     ],
     mustBeDirty "CONTROL   VeilTest.TrustAudit.checkFairTraced" [``VeilTest.TrustAudit.checkFairTraced]
   ].foldlM (fun acc m => do return acc.push (← m)) (#[] : Array Bool)

@@ -300,22 +300,6 @@ theorem hashSliceGo_congr (a1 a2 : Array Nat) (b1 b2 k j : USize) (h : UInt64)
 termination_by k.toNat - j.toNat
 decreasing_by exact usize_sub_succ_lt j k hj
 
-theorem hashSlice_congr (a1 a2 : Array Nat) (b1 b2 k : USize)
-    (hk : 0 < k.toNat)
-    (h1 : b1.toNat + k.toNat ≤ a1.size) (h2 : b2.toNat + k.toNat ≤ a2.size)
-    (hb1 : b1.toNat + k.toNat < USize.size) (hb2 : b2.toNat + k.toNat < USize.size)
-    (heq : ∀ (i : Nat) (hi : i < k.toNat), a1[b1.toNat + i]'(by omega) = a2[b2.toNat + i]'(by omega)) :
-    hashSlice a1 b1 k = hashSlice a2 b2 k := by
-  unfold hashSlice
-  have hlt1 : b1.toNat < a1.size := by omega
-  have hlt2 : b2.toNat < a2.size := by omega
-  simp only [hlt1, hlt2, ↓reduceDIte, Array.uget]
-  have hw0 : a1[b1.toNat]'hlt1 = a2[b2.toNat]'hlt2 := by simpa using heq 0 hk
-  rw [hw0]
-  split
-  · rfl
-  · exact hashSliceGo_congr a1 a2 b1 b2 k 1 _ h1 h2 hb1 hb2 (fun i _ hi2 => heq i hi2)
-
 theorem hashSlotOccupied_eq_hashSlice (slots src : Array Nat) (base srcOff k : USize)
     (hk : 0 < k.toNat)
     (h1 : base.toNat + k.toNat ≤ slots.size) (h2 : srcOff.toNat + k.toNat ≤ src.size)

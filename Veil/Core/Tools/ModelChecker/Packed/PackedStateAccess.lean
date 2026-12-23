@@ -433,6 +433,9 @@ class LawfulFinDomain (doms : List Type) [fd : FinDomain doms] where
     (fd.get read).uncurry args = read (indexFrom 0 args)
   set_eq_setFrom_zero : ∀ {V S : Type} (write : Nat → V → S → S) fa v s,
     fd.set write fa v s = fd.setFrom write 0 fa v s
+  setFrom_congr : ∀ {V S : Type} (w1 w2 : Nat → V → S → S) base fa v s,
+    (∀ idx, base * fd.card ≤ idx → idx < (base + 1) * fd.card → ∀ val s', w1 idx val s' = w2 idx val s') →
+    fd.setFrom w1 base fa v s = fd.setFrom w2 base fa v s
   setFrom_preserves : ∀ {V S : Type} (P : S → Prop) (write : Nat → V → S → S) base fa v s,
     (∀ idx, base * fd.card ≤ idx → idx < (base + 1) * fd.card → ∀ val s', P s' → P (write idx val s')) →
     P s → P (fd.setFrom write base fa v s)
@@ -474,6 +477,7 @@ instance : LawfulFinDomain [] where
   getFrom_uncurry _ _ _ := rfl
   get_uncurry _ _ := rfl
   set_eq_setFrom_zero _ _ _ _ := rfl
+  setFrom_congr w1 w2 base _ v s h := h base (by simp [FinDomain.card]) (by simp [FinDomain.card]) v s
   setFrom_preserves _ write base _ v s hwrite hs := hwrite base (by simp [FinDomain.card]) (by simp [FinDomain.card]) v s hs
   setFrom_writer _ _ _ write base _ v hwrite := hwrite base (by simp [FinDomain.card]) (by simp [FinDomain.card]) v
   setFrom_comm_fn _ write g base _ v s _ _ hcomm hs := hcomm base (by simp [FinDomain.card]) (by simp [FinDomain.card]) v s hs
@@ -524,6 +528,21 @@ instance {D : Type} {ds : List Type} [fe : Veil.FinEncodable D]
     simpa [FinDomain.get, Veil.IteratedArrow.uncurry] using h
   set_eq_setFrom_zero write fa v s := by
     rcases fa with ⟨d | d, fa'⟩ <;> simp [FinDomain.set, FinDomain.setFrom]
+  setFrom_congr w1 w2 base fa v s h := by
+    dsimp only [FinDomain.card] at h
+    rcases fa with ⟨d | d, fa'⟩
+    · simp only [FinDomain.setFrom, foldFinIdx]
+      apply foldFinIdx_go_congr fe.card _ _ fe.card 0 s
+      intro i hi s' _
+      exact lrest.setFrom_congr w1 w2 (base * fe.card + i) fa' (v (fe.equiv.invFun ⟨i, hi⟩)) s' fun idx hlo hhi val st => by
+        have hge := mul_add_block_ge (base := base) (c := fe.card) (r := rest.card) (i := i)
+        have hle := mul_add_block_le (base := base) (c := fe.card) (r := rest.card) hi
+        exact h idx (by omega) (by omega) val st
+    · simp only [FinDomain.setFrom]
+      exact lrest.setFrom_congr w1 w2 (base * fe.card + (fe.equiv d).val) fa' (v d) s fun idx hlo hhi val st => by
+        have hge := mul_add_block_ge (base := base) (c := fe.card) (r := rest.card) (i := (fe.equiv d).val)
+        have hle := mul_add_block_le (base := base) (c := fe.card) (r := rest.card) (fe.equiv d).isLt
+        exact h idx (by omega) (by omega) val st
   setFrom_preserves P write base fa v s hwrite hs := by
     dsimp only [FinDomain.card] at hwrite
     rcases fa with ⟨d | d, fa'⟩
@@ -833,6 +852,25 @@ instance {D : Type} {ds : List Type} [fe : Veil.FinEncodable D]
             omega
         rw [hother idx myIdx hidxGe hidxLt hmyGe hmyLt hidxNe val st, hst]
 
+theorem FinDomain.get_congr {doms : List Type} {V : Type}
+    [fd : FinDomain doms] [lfd : LawfulFinDomain doms]
+    {r1 r2 : Nat → V} (h : ∀ idx, idx < fd.card → r1 idx = r2 idx) :
+    fd.get r1 = fd.get r2 := by
+  rw [← Veil.IteratedArrow.curry_uncurry (fd.get r1), ← Veil.IteratedArrow.curry_uncurry (fd.get r2)]
+  refine congrArg Veil.IteratedArrow.curry (funext fun args => ?_)
+  rw [lfd.get_uncurry, lfd.get_uncurry]
+  have hidx := (lfd.indexFrom_bounds 0 args).2
+  exact h _ (by simpa using hidx)
+
+theorem FinDomain.set_congr {doms : List Type} {V S : Type}
+    [fd : FinDomain doms] [lfd : LawfulFinDomain doms]
+    {w1 w2 : Nat → V → S → S} (fa : Veil.FieldUpdatePat doms)
+    (v : Veil.CanonicalField doms V) (s : S)
+    (h : ∀ idx, idx < fd.card → ∀ val st, w1 idx val st = w2 idx val st) :
+    fd.set w1 fa v s = fd.set w2 fa v s := by
+  rw [lfd.set_eq_setFrom_zero, lfd.set_eq_setFrom_zero]
+  exact lfd.setFrom_congr w1 w2 0 fa v s (fun idx _ hhi val st => h idx (by simpa using hhi) val st)
+
 theorem FinDomain.get_set_same {doms : List Type} {V S : Type}
     [fd : FinDomain doms] [lfd : LawfulFinDomain doms]
     (read : S → Nat → V) (write : Nat → V → S → S)
@@ -1047,270 +1085,7 @@ theorem packedGet_eq_of_agreesOutside {doms : List Type} {V : Type}
   · exact Or.inr (Or.inl (by omega))
   · exact Or.inr (Or.inr (by omega))
 
-/-! ### 2. Two-Chunk Wide-Field (`packedGetChunked2` / `packedSetChunked2`) Laws -/
-
-def validChunked2 (lane0 lane1 : USize) (off0 off1 epc : UInt64) (card w : Nat) : Bool :=
-  0 < w && 0 < epc.toNat && epc.toNat <= card && card <= 2 * epc.toNat && card < 2 ^ 32 &&
-  off0.toNat + epc.toNat * w <= 62 && off1.toNat + (card - epc.toNat) * w <= 62 &&
-  chunkDisjoint (lane0.toNat, off0.toNat, epc.toNat * w)
-                (lane1.toNat, off1.toNat, (card - epc.toNat) * w)
-
-private theorem elem_sub_epc_toNat (idx : Nat) (epc : UInt64) (hge : epc.toNat ≤ idx) (hi64 : idx < 2 ^ 64) :
-    (idx.toUInt64 - epc).toNat = idx - epc.toNat := by
-  have hle : epc ≤ idx.toUInt64 := by
-    rw [UInt64.le_iff_toNat_le, toUInt64_toNat_of_lt64 hi64]; exact hge
-  rw [UInt64.toNat_sub_of_le _ _ hle, toUInt64_toNat_of_lt64 hi64]
-
-theorem packedGetChunked2_packedSetChunked2_same {doms : List Type} {V : Type}
-    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
-    (lane0 lane1 : USize) (off0 off1 epc : UInt64)
-    (dec : Veil.IteratedProd (doms.map DecidableEq))
-    (fa : Veil.FieldUpdatePat doms) (v : Veil.CanonicalField doms V) (p : PackedK)
-    (hvalid : validChunked2 lane0 lane1 off0 off1 epc fd.card c.width = true) :
-    packedGetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc
-      (packedSetChunked2 lane0 lane1 off0 off1 epc fa v p) =
-      (packedGetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc p).set dec fa v := by
-  unfold validChunked2 at hvalid
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
-  obtain ⟨⟨⟨⟨⟨⟨⟨hwPos, hepcPos⟩, hepcLe⟩, hcardLe⟩, hcard32⟩, hfit0⟩, hfit1⟩, hdisjC⟩ := hvalid
-  have hdisjP := chunkDisjoint_prop hdisjC
-  unfold packedGetChunked2 packedSetChunked2
-  exact FinDomain.get_set_same (S := PackedK)
-    (fun p' idx =>
-      let i := idx.toUInt64
-      if i < epc then BitCodec.getAt (α := V) (p'.getWord lane0) (off0 + i * c.width.toUInt64)
-      else BitCodec.getAt (α := V) (p'.getWord lane1) (off1 + (i - epc) * c.width.toUInt64))
-    (fun idx val p' =>
-      let i := idx.toUInt64
-      if i < epc then
-        p'.modifyWord lane0 fun w => BitCodec.setAt (α := V) w (off0 + i * c.width.toUInt64) val
-      else
-        p'.modifyWord lane1 fun w => BitCodec.setAt (α := V) w (off1 + (i - epc) * c.width.toUInt64) val)
-    dec fa v p
-    (fun idx hidx val p' => by
-      have hi64 : idx < 2 ^ 64 := by omega
-      have hiNat : idx.toUInt64.toNat = idx := toUInt64_toNat_of_lt64 hi64
-      by_cases hlt : idx.toUInt64 < epc
-      · have hltNat : idx < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hiNat] using hlt
-        have hmul : (idx + 1) * c.width ≤ epc.toNat * c.width := Nat.mul_le_mul_right c.width hltNat
-        have ho := elem_off_toNat_pos off0 idx c.width hwPos (by omega)
-        simp only [hlt, ↓reduceIte, PackedK.getWord_modifyWord_same]
-        exact BitCodec.getAt_setAt_same _ _ val (by rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega)
-      · have hgeNat : epc.toNat ≤ idx := by
-          have : ¬ idx < epc.toNat := fun h => hlt (by simpa [UInt64.lt_iff_toNat_lt, hiNat] using h)
-          omega
-        have hsub : (idx.toUInt64 - epc) = (idx - epc.toNat).toUInt64 := by
-          apply UInt64.toNat_inj.mp
-          rw [elem_sub_epc_toNat idx epc hgeNat hi64, toUInt64_toNat_of_lt64 (by omega)]
-        have hmul : (idx - epc.toNat + 1) * c.width ≤ (fd.card - epc.toNat) * c.width :=
-          Nat.mul_le_mul_right c.width (by omega)
-        have ho := elem_off_toNat_pos off1 (idx - epc.toNat) c.width hwPos (by omega)
-        simp only [hlt, ↓reduceIte, hsub, PackedK.getWord_modifyWord_same]
-        exact BitCodec.getAt_setAt_same _ _ val (by rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega))
-    (fun idx1 idx2 h1 h2 hne val p' => by
-      have hi164 : idx1 < 2 ^ 64 := by omega
-      have hi264 : idx2 < 2 ^ 64 := by omega
-      have hi1Nat : idx1.toUInt64.toNat = idx1 := toUInt64_toNat_of_lt64 hi164
-      have hi2Nat : idx2.toUInt64.toNat = idx2 := toUInt64_toNat_of_lt64 hi264
-      by_cases hlt1 : idx1.toUInt64 < epc <;> by_cases hlt2 : idx2.toUInt64 < epc
-      · have h1lt : idx1 < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hi1Nat] using hlt1
-        have h2lt : idx2 < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hi2Nat] using hlt2
-        have hm1 : (idx1 + 1) * c.width ≤ epc.toNat * c.width := Nat.mul_le_mul_right c.width h1lt
-        have hm2 : (idx2 + 1) * c.width ≤ epc.toNat * c.width := Nat.mul_le_mul_right c.width h2lt
-        have ho1 := elem_off_toNat_pos off0 idx1 c.width hwPos (by omega)
-        have ho2 := elem_off_toNat_pos off0 idx2 c.width hwPos (by omega)
-        simp only [hlt1, hlt2, ↓reduceIte, PackedK.getWord_modifyWord_same]
-        apply BitCodec.getAt_setAt_other _ _ _ val
-          (by rw [ho1]; rw [Nat.add_mul, Nat.one_mul] at hm1; omega)
-          (by rw [ho2]; rw [Nat.add_mul, Nat.one_mul] at hm2; omega)
-        rw [ho1, ho2]
-        rcases Nat.lt_or_gt_of_ne hne with hlt | hgt
-        · left; have := Nat.mul_le_mul_right c.width (show idx1 + 1 ≤ idx2 by omega); rw [Nat.add_mul, Nat.one_mul] at this; omega
-        · right; have := Nat.mul_le_mul_right c.width (show idx2 + 1 ≤ idx1 by omega); rw [Nat.add_mul, Nat.one_mul] at this; omega
-      · have h1lt : idx1 < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hi1Nat] using hlt1
-        have h2ge : epc.toNat ≤ idx2 := by
-          have : ¬ idx2 < epc.toNat := fun h => hlt2 (by simpa [UInt64.lt_iff_toNat_lt, hi2Nat] using h); omega
-        have hsub2 : (idx2.toUInt64 - epc) = (idx2 - epc.toNat).toUInt64 := by
-          apply UInt64.toNat_inj.mp
-          rw [elem_sub_epc_toNat idx2 epc h2ge hi264, toUInt64_toNat_of_lt64 (by omega)]
-        simp only [hlt1, hlt2, ↓reduceIte, hsub2]
-        by_cases hl : lane0 = lane1
-        · subst hl
-          rw [PackedK.getWord_modifyWord_same]
-          have hm1 : (idx1 + 1) * c.width ≤ epc.toNat * c.width := Nat.mul_le_mul_right c.width h1lt
-          have hm2 : (idx2 - epc.toNat + 1) * c.width ≤ (fd.card - epc.toNat) * c.width :=
-            Nat.mul_le_mul_right c.width (by omega)
-          have ho1 := elem_off_toNat_pos off0 idx1 c.width hwPos (by omega)
-          have ho2 := elem_off_toNat_pos off1 (idx2 - epc.toNat) c.width hwPos (by omega)
-          apply BitCodec.getAt_setAt_other _ _ _ val
-            (by rw [ho1]; rw [Nat.add_mul, Nat.one_mul] at hm1; omega)
-            (by rw [ho2]; rw [Nat.add_mul, Nat.one_mul] at hm2; omega)
-          rw [ho1, ho2]; rw [Nat.add_mul, Nat.one_mul] at hm1 hm2
-          dsimp only at hdisjP
-          have hne0 : lane0.toNat ≠ lane0.toNat → False := fun h => h rfl
-          rcases hdisjP with hneL | hlo | hhi
-          · exact absurd hneL hne0
-          · left; omega
-          · right; omega
-        · rw [PackedK.getWord_modifyWord_other p' lane0 lane1 _ hl]
-      · have h1ge : epc.toNat ≤ idx1 := by
-          have : ¬ idx1 < epc.toNat := fun h => hlt1 (by simpa [UInt64.lt_iff_toNat_lt, hi1Nat] using h); omega
-        have h2lt : idx2 < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hi2Nat] using hlt2
-        have hsub1 : (idx1.toUInt64 - epc) = (idx1 - epc.toNat).toUInt64 := by
-          apply UInt64.toNat_inj.mp
-          rw [elem_sub_epc_toNat idx1 epc h1ge hi164, toUInt64_toNat_of_lt64 (by omega)]
-        simp only [hlt1, hlt2, ↓reduceIte, hsub1]
-        by_cases hl : lane1 = lane0
-        · subst hl
-          rw [PackedK.getWord_modifyWord_same]
-          have hm1 : (idx1 - epc.toNat + 1) * c.width ≤ (fd.card - epc.toNat) * c.width :=
-            Nat.mul_le_mul_right c.width (by omega)
-          have hm2 : (idx2 + 1) * c.width ≤ epc.toNat * c.width := Nat.mul_le_mul_right c.width h2lt
-          have ho1 := elem_off_toNat_pos off1 (idx1 - epc.toNat) c.width hwPos (by omega)
-          have ho2 := elem_off_toNat_pos off0 idx2 c.width hwPos (by omega)
-          apply BitCodec.getAt_setAt_other _ _ _ val
-            (by rw [ho1]; rw [Nat.add_mul, Nat.one_mul] at hm1; omega)
-            (by rw [ho2]; rw [Nat.add_mul, Nat.one_mul] at hm2; omega)
-          rw [ho1, ho2]; rw [Nat.add_mul, Nat.one_mul] at hm1 hm2
-          dsimp only at hdisjP
-          have hne0 : lane1.toNat ≠ lane1.toNat → False := fun h => h rfl
-          rcases hdisjP with hneL | hlo | hhi
-          · exact absurd hneL hne0
-          · right; omega
-          · left; omega
-        · rw [PackedK.getWord_modifyWord_other p' lane1 lane0 _ hl]
-      · have h1ge : epc.toNat ≤ idx1 := by
-          have : ¬ idx1 < epc.toNat := fun h => hlt1 (by simpa [UInt64.lt_iff_toNat_lt, hi1Nat] using h); omega
-        have h2ge : epc.toNat ≤ idx2 := by
-          have : ¬ idx2 < epc.toNat := fun h => hlt2 (by simpa [UInt64.lt_iff_toNat_lt, hi2Nat] using h); omega
-        have hsub1 : (idx1.toUInt64 - epc) = (idx1 - epc.toNat).toUInt64 := by
-          apply UInt64.toNat_inj.mp
-          rw [elem_sub_epc_toNat idx1 epc h1ge hi164, toUInt64_toNat_of_lt64 (by omega)]
-        have hsub2 : (idx2.toUInt64 - epc) = (idx2 - epc.toNat).toUInt64 := by
-          apply UInt64.toNat_inj.mp
-          rw [elem_sub_epc_toNat idx2 epc h2ge hi264, toUInt64_toNat_of_lt64 (by omega)]
-        have hm1 : (idx1 - epc.toNat + 1) * c.width ≤ (fd.card - epc.toNat) * c.width :=
-          Nat.mul_le_mul_right c.width (by omega)
-        have hm2 : (idx2 - epc.toNat + 1) * c.width ≤ (fd.card - epc.toNat) * c.width :=
-          Nat.mul_le_mul_right c.width (by omega)
-        have ho1 := elem_off_toNat_pos off1 (idx1 - epc.toNat) c.width hwPos (by omega)
-        have ho2 := elem_off_toNat_pos off1 (idx2 - epc.toNat) c.width hwPos (by omega)
-        simp only [hlt1, hlt2, ↓reduceIte, hsub1, hsub2, PackedK.getWord_modifyWord_same]
-        apply BitCodec.getAt_setAt_other _ _ _ val
-          (by rw [ho1]; rw [Nat.add_mul, Nat.one_mul] at hm1; omega)
-          (by rw [ho2]; rw [Nat.add_mul, Nat.one_mul] at hm2; omega)
-        rw [ho1, ho2]
-        rcases Nat.lt_or_gt_of_ne hne with hlt | hgt
-        · left; have := Nat.mul_le_mul_right c.width (show idx1 - epc.toNat + 1 ≤ idx2 - epc.toNat by omega)
-          rw [Nat.add_mul, Nat.one_mul] at this; omega
-        · right; have := Nat.mul_le_mul_right c.width (show idx2 - epc.toNat + 1 ≤ idx1 - epc.toNat by omega)
-          rw [Nat.add_mul, Nat.one_mul] at this; omega)
-
-theorem packedSetChunked2_agreesOutside {doms : List Type} {V : Type}
-    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
-    (lane0 lane1 : USize) (off0 off1 epc : UInt64)
-    (fa : Veil.FieldUpdatePat doms) (v : Veil.CanonicalField doms V) (p : PackedK)
-    (hvalid : validChunked2 lane0 lane1 off0 off1 epc fd.card c.width = true) :
-    AgreesOutside
-      [(lane0.toNat, off0.toNat, epc.toNat * c.width),
-       (lane1.toNat, off1.toNat, (fd.card - epc.toNat) * c.width)]
-      p (packedSetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc fa v p) := by
-  unfold validChunked2 at hvalid
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
-  obtain ⟨⟨⟨⟨⟨⟨⟨hwPos, hepcPos⟩, hepcLe⟩, hcardLe⟩, hcard32⟩, hfit0⟩, hfit1⟩, _⟩ := hvalid
-  unfold packedSetChunked2
-  rw [lfd.set_eq_setFrom_zero]
-  let cs := [(lane0.toNat, off0.toNat, epc.toNat * c.width),
-             (lane1.toNat, off1.toNat, (fd.card - epc.toNat) * c.width)]
-  apply lfd.setFrom_preserves (fun p' => AgreesOutside cs p p') _ 0 fa v p _ (AgreesOutside.refl cs p)
-  intro idx _ hhi val p' hp'
-  have hidx : idx < fd.card := by simpa using hhi
-  have hi64 : idx < 2 ^ 64 := by omega
-  have hiNat : idx.toUInt64.toNat = idx := toUInt64_toNat_of_lt64 hi64
-  apply AgreesOutside.trans hp'
-  by_cases hlt : idx.toUInt64 < epc
-  · have hltNat : idx < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hiNat] using hlt
-    have hmul : (idx + 1) * c.width ≤ epc.toNat * c.width := Nat.mul_le_mul_right c.width hltNat
-    have ho := elem_off_toNat_pos off0 idx c.width hwPos (by omega)
-    simp only [hlt, ↓reduceIte]
-    apply AgreesOutside.modifyWord_setAt p' lane0 _ val (by rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega)
-    refine ⟨(lane0.toNat, off0.toNat, epc.toNat * c.width), List.mem_cons_self, rfl, ?_, ?_⟩
-    · simp only; rw [ho]; omega
-    · simp only; rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega
-  · have hgeNat : epc.toNat ≤ idx := by
-      have : ¬ idx < epc.toNat := fun h => hlt (by simpa [UInt64.lt_iff_toNat_lt, hiNat] using h); omega
-    have hsub : (idx.toUInt64 - epc) = (idx - epc.toNat).toUInt64 := by
-      apply UInt64.toNat_inj.mp
-      rw [elem_sub_epc_toNat idx epc hgeNat hi64, toUInt64_toNat_of_lt64 (by omega)]
-    have hmul : (idx - epc.toNat + 1) * c.width ≤ (fd.card - epc.toNat) * c.width :=
-      Nat.mul_le_mul_right c.width (by omega)
-    have ho := elem_off_toNat_pos off1 (idx - epc.toNat) c.width hwPos (by omega)
-    simp only [hlt, ↓reduceIte, hsub]
-    apply AgreesOutside.modifyWord_setAt p' lane1 _ val (by rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega)
-    refine ⟨(lane1.toNat, off1.toNat, (fd.card - epc.toNat) * c.width),
-      List.mem_cons_of_mem _ List.mem_cons_self, rfl, ?_, ?_⟩
-    · simp only; rw [ho]; omega
-    · simp only; rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega
-
-theorem packedGetChunked2_eq_of_agreesOutside {doms : List Type} {V : Type}
-    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
-    {cs : List (Nat × Nat × Nat)} {p p' : PackedK}
-    (lane0 lane1 : USize) (off0 off1 epc : UInt64)
-    (hagg : AgreesOutside cs p p')
-    (hvalid : validChunked2 lane0 lane1 off0 off1 epc fd.card c.width = true)
-    (hdisj : chunksDisjoint cs
-      [(lane0.toNat, off0.toNat, epc.toNat * c.width),
-       (lane1.toNat, off1.toNat, (fd.card - epc.toNat) * c.width)] = true) :
-    packedGetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc p' =
-      packedGetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc p := by
-  unfold validChunked2 at hvalid
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
-  obtain ⟨⟨⟨⟨⟨⟨⟨hwPos, hepcPos⟩, hepcLe⟩, hcardLe⟩, hcard32⟩, hfit0⟩, hfit1⟩, _⟩ := hvalid
-  unfold packedGetChunked2
-  conv => lhs; rw [← Veil.IteratedArrow.curry_uncurry (fd.get _)]
-  conv => rhs; rw [← Veil.IteratedArrow.curry_uncurry (fd.get _)]
-  refine congrArg Veil.IteratedArrow.curry (funext fun args => ?_)
-  rw [lfd.get_uncurry, lfd.get_uncurry]
-  have hidx := (lfd.indexFrom_bounds 0 args).2
-  simp only [Nat.zero_add, Nat.one_mul] at hidx
-  generalize hidxEq : lfd.indexFrom 0 args = idx at hidx ⊢
-  clear hidxEq
-  have hi64 : idx < 2 ^ 64 := by omega
-  have hiNat : idx.toUInt64.toNat = idx := toUInt64_toNat_of_lt64 hi64
-  by_cases hlt : idx.toUInt64 < epc
-  · have hltNat : idx < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hiNat] using hlt
-    have hmul : (idx + 1) * c.width ≤ epc.toNat * c.width := Nat.mul_le_mul_right c.width hltNat
-    have ho := elem_off_toNat_pos off0 idx c.width hwPos (by omega)
-    simp only [hlt, ↓reduceIte]
-    apply AgreesOutside.getAt_eq hagg lane0 _ (by rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega)
-    intro ch hch
-    have hd := chunksDisjoint_prop hdisj ch hch _ List.mem_cons_self
-    dsimp only at hd
-    rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul
-    rcases hd with h1 | h2 | h3
-    · exact Or.inl h1
-    · exact Or.inr (Or.inl (by omega))
-    · exact Or.inr (Or.inr (by omega))
-  · have hgeNat : epc.toNat ≤ idx := by
-      have : ¬ idx < epc.toNat := fun h => hlt (by simpa [UInt64.lt_iff_toNat_lt, hiNat] using h); omega
-    have hsub : (idx.toUInt64 - epc) = (idx - epc.toNat).toUInt64 := by
-      apply UInt64.toNat_inj.mp
-      rw [elem_sub_epc_toNat idx epc hgeNat hi64, toUInt64_toNat_of_lt64 (by omega)]
-    have hmul : (idx - epc.toNat + 1) * c.width ≤ (fd.card - epc.toNat) * c.width :=
-      Nat.mul_le_mul_right c.width (by omega)
-    have ho := elem_off_toNat_pos off1 (idx - epc.toNat) c.width hwPos (by omega)
-    simp only [hlt, ↓reduceIte, hsub]
-    apply AgreesOutside.getAt_eq hagg lane1 _ (by rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega)
-    intro ch hch
-    have hd := chunksDisjoint_prop hdisj ch hch _ (List.mem_cons_of_mem _ List.mem_cons_self)
-    dsimp only at hd
-    rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul
-    rcases hd with h1 | h2 | h3
-    · exact Or.inl h1
-    · exact Or.inr (Or.inl (by omega))
-    · exact Or.inr (Or.inr (by omega))
-
-/-! ### 3. General N-Chunk (`packedGetChunked` / `packedSetChunked`) Laws -/
+/-! ### 2. General N-Chunk (`packedGetChunked` / `packedSetChunked`) Laws -/
 
 def chunkEntries (chunks : Array Nat) (epc card w : Nat) : List (Nat × Nat × Nat) :=
   (List.range chunks.size).map fun ci =>
@@ -1367,145 +1142,32 @@ private theorem rem_lt_min_epc {idx epc card : Nat} (hepcPos : 0 < epc) (hidx : 
   simp only [Nat.lt_min]
   exact ⟨hlt1, by omega⟩
 
-theorem packedGetChunked_packedSetChunked_same {doms : List Type} {V : Type}
-    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
-    (chunks : Array Nat) (epc : UInt64)
-    (dec : Veil.IteratedProd (doms.map DecidableEq))
-    (fa : Veil.FieldUpdatePat doms) (v : Veil.CanonicalField doms V) (p : PackedK)
-    (hvalid : validChunked chunks epc fd.card c.width = true) :
-    packedGetChunked (doms := doms) (V := V) chunks epc (packedSetChunked chunks epc fa v p) =
-      (packedGetChunked (doms := doms) (V := V) chunks epc p).set dec fa v := by
-  unfold validChunked at hvalid
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
-  obtain ⟨⟨⟨⟨⟨hwPos, hepcPos⟩, hcardLe⟩, hcard32⟩, hch32⟩, hall⟩ := hvalid
-  have hciProp : ∀ ci, ci < chunks.size →
-      let loc := chunks[ci]!
-      loc < 2 ^ 32 ∧ (loc >>> 6) < 2 ^ 32 ∧
-      (loc &&& 63) + Nat.min epc.toNat (fd.card - ci * epc.toNat) * c.width ≤ 62 ∧
-      ∀ cj, cj < chunks.size → ci ≠ cj →
-        chunkDisjoint (loc >>> 6, loc &&& 63, Nat.min epc.toNat (fd.card - ci * epc.toNat) * c.width)
-          (chunks[cj]! >>> 6, chunks[cj]! &&& 63, Nat.min epc.toNat (fd.card - cj * epc.toNat) * c.width) = true := by
-    intro ci hci
-    have h1 := List.all_eq_true.mp hall ci (List.mem_range.mpr hci)
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at h1
-    refine ⟨h1.1.1.1, h1.1.1.2, h1.1.2, fun cj hcj hne => ?_⟩
-    have h2 := List.all_eq_true.mp h1.2 cj (List.mem_range.mpr hcj)
-    simp only [Bool.or_eq_true, beq_iff_eq] at h2
-    exact h2.resolve_left hne
-  unfold packedGetChunked packedSetChunked
-  exact FinDomain.get_set_same (S := PackedK)
-    (fun p' idx =>
-      let i := idx.toUInt64
-      let ci := (i / epc).toUSize
-      if h : ci.toNat < chunks.size then
-        let loc := (chunks.uget ci h).toUInt64
-        BitCodec.getAt (α := V) (p'.getWord (loc >>> 6).toUSize) ((loc &&& 63) + (i % epc) * c.width.toUInt64)
-      else c.decode 0)
-    (fun idx val p' =>
-      let i := idx.toUInt64
-      let ci := (i / epc).toUSize
-      if h : ci.toNat < chunks.size then
-        let loc := (chunks.uget ci h).toUInt64
-        let off := (loc &&& 63) + (i % epc) * c.width.toUInt64
-        p'.modifyWord (loc >>> 6).toUSize fun w => BitCodec.setAt (α := V) w off val
-      else p')
-    dec fa v p
-    (fun idx hidx val p' => by
-      have ⟨hdiv, hmod⟩ := chunk_div_mod (epc := epc) (by omega : idx < 2 ^ 32)
-      have hciNat : idx / epc.toNat < chunks.size := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
-      have hciLt : ((idx.toUInt64 / epc).toUSize).toNat < chunks.size := by rwa [hdiv]
-      have hci := hciProp (idx / epc.toNat) hciNat
-      have hlocEq : chunks.uget (idx.toUInt64 / epc).toUSize hciLt = chunks[idx / epc.toNat]! := by
-        simp only [Array.uget, hdiv, getElem!_pos chunks (idx / epc.toNat) hciNat]
-      have hremLt := rem_lt_min_epc hepcPos hidx
-      have hmul : (idx % epc.toNat + 1) * c.width ≤ Nat.min epc.toNat (fd.card - (idx / epc.toNat) * epc.toNat) * c.width :=
-        Nat.mul_le_mul_right c.width hremLt
-      have hmodU : (idx.toUInt64 % epc) = (idx % epc.toNat).toUInt64 := by
-        have hlt64 : idx % epc.toNat < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.mod_le _ _) (by omega)
-        apply UInt64.toNat_inj.mp; rw [hmod, toUInt64_toNat_of_lt64 hlt64]
-      simp only [hciLt, ↓reduceDIte, hlocEq, hmodU, PackedK.getWord_modifyWord_same]
-      have ho := elem_off_toNat_pos (chunks[idx / epc.toNat]!.toUInt64 &&& 63) (idx % epc.toNat) c.width hwPos
-        (by rw [loc_unpack_off hci.1]; omega)
-      exact BitCodec.getAt_setAt_same _ _ val
-        (by rw [ho, loc_unpack_off hci.1]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega))
-    (fun idx1 idx2 h1 h2 hne val p' => by
-      have ⟨hdiv1, hmod1⟩ := chunk_div_mod (epc := epc) (by omega : idx1 < 2 ^ 32)
-      have ⟨hdiv2, hmod2⟩ := chunk_div_mod (epc := epc) (by omega : idx2 < 2 ^ 32)
-      have hci1Nat : idx1 / epc.toNat < chunks.size := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
-      have hci2Nat : idx2 / epc.toNat < chunks.size := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
-      have hci1Lt : ((idx1.toUInt64 / epc).toUSize).toNat < chunks.size := by rwa [hdiv1]
-      have hci2Lt : ((idx2.toUInt64 / epc).toUSize).toNat < chunks.size := by rwa [hdiv2]
-      have hci1 := hciProp (idx1 / epc.toNat) hci1Nat
-      have hci2 := hciProp (idx2 / epc.toNat) hci2Nat
-      have hloc1 : chunks.uget (idx1.toUInt64 / epc).toUSize hci1Lt = chunks[idx1 / epc.toNat]! := by
-        simp only [Array.uget, hdiv1, getElem!_pos chunks (idx1 / epc.toNat) hci1Nat]
-      have hloc2 : chunks.uget (idx2.toUInt64 / epc).toUSize hci2Lt = chunks[idx2 / epc.toNat]! := by
-        simp only [Array.uget, hdiv2, getElem!_pos chunks (idx2 / epc.toNat) hci2Nat]
-      have hrem1 := rem_lt_min_epc hepcPos h1
-      have hrem2 := rem_lt_min_epc hepcPos h2
-      have hm1 : (idx1 % epc.toNat + 1) * c.width ≤ Nat.min epc.toNat (fd.card - (idx1 / epc.toNat) * epc.toNat) * c.width :=
-        Nat.mul_le_mul_right c.width hrem1
-      have hm2 : (idx2 % epc.toNat + 1) * c.width ≤ Nat.min epc.toNat (fd.card - (idx2 / epc.toNat) * epc.toNat) * c.width :=
-        Nat.mul_le_mul_right c.width hrem2
-      have hmodU1 : (idx1.toUInt64 % epc) = (idx1 % epc.toNat).toUInt64 := by
-        have hlt64 : idx1 % epc.toNat < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.mod_le _ _) (by omega)
-        apply UInt64.toNat_inj.mp; rw [hmod1, toUInt64_toNat_of_lt64 hlt64]
-      have hmodU2 : (idx2.toUInt64 % epc) = (idx2 % epc.toNat).toUInt64 := by
-        have hlt64 : idx2 % epc.toNat < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.mod_le _ _) (by omega)
-        apply UInt64.toNat_inj.mp; rw [hmod2, toUInt64_toNat_of_lt64 hlt64]
-      simp only [hci1Lt, hci2Lt, ↓reduceDIte, hloc1, hloc2, hmodU1, hmodU2]
-      have ho1 := elem_off_toNat_pos (chunks[idx1 / epc.toNat]!.toUInt64 &&& 63) (idx1 % epc.toNat) c.width hwPos
-        (by rw [loc_unpack_off hci1.1]; omega)
-      have ho2 := elem_off_toNat_pos (chunks[idx2 / epc.toNat]!.toUInt64 &&& 63) (idx2 % epc.toNat) c.width hwPos
-        (by rw [loc_unpack_off hci2.1]; omega)
-      by_cases hsameC : idx1 / epc.toNat = idx2 / epc.toNat
-      · have hneRem : idx1 % epc.toNat ≠ idx2 % epc.toNat := by
-          intro hr
-          have hd1 := Nat.div_add_mod idx1 epc.toNat
-          have hd2 := Nat.div_add_mod idx2 epc.toNat
-          rw [hsameC, hr] at hd1; omega
-        simp only [hsameC, PackedK.getWord_modifyWord_same]
-        apply BitCodec.getAt_setAt_other _ _ _ val
-          (by rw [← hsameC, ho1, loc_unpack_off hci1.1]; rw [Nat.add_mul, Nat.one_mul] at hm1; omega)
-          (by rw [ho2, loc_unpack_off hci2.1]; rw [Nat.add_mul, Nat.one_mul] at hm2; omega)
-        rw [← hsameC, ho1, hsameC, ho2, loc_unpack_off hci2.1]
-        rcases Nat.lt_or_gt_of_ne hneRem with hlt | hgt
-        · left; have := Nat.mul_le_mul_right c.width (show idx1 % epc.toNat + 1 ≤ idx2 % epc.toNat by omega); rw [Nat.add_mul, Nat.one_mul] at this; omega
-        · right; have := Nat.mul_le_mul_right c.width (show idx2 % epc.toNat + 1 ≤ idx1 % epc.toNat by omega); rw [Nat.add_mul, Nat.one_mul] at this; omega
-      · by_cases hl : (chunks[idx1 / epc.toNat]!.toUInt64 >>> 6).toUSize = (chunks[idx2 / epc.toNat]!.toUInt64 >>> 6).toUSize
-        · rw [hl, PackedK.getWord_modifyWord_same]
-          have hlaneEq : chunks[idx1 / epc.toNat]! >>> 6 = chunks[idx2 / epc.toNat]! >>> 6 := by
-            have := congrArg USize.toNat hl
-            rwa [loc_unpack_lane hci1.1, loc_unpack_lane hci2.1] at this
-          have hdisj := chunkDisjoint_prop (hci1.2.2.2 (idx2 / epc.toNat) hci2Nat hsameC)
-          dsimp only at hdisj
-          apply BitCodec.getAt_setAt_other _ _ _ val
-            (by rw [ho1, loc_unpack_off hci1.1]; rw [Nat.add_mul, Nat.one_mul] at hm1; omega)
-            (by rw [ho2, loc_unpack_off hci2.1]; rw [Nat.add_mul, Nat.one_mul] at hm2; omega)
-          rw [ho1, ho2, loc_unpack_off hci1.1, loc_unpack_off hci2.1]
-          rw [Nat.add_mul, Nat.one_mul] at hm1 hm2
-          rcases hdisj with hneL | hlo | hhi
-          · exact absurd hlaneEq hneL
-          · left; omega
-          · right; omega
-        · rw [PackedK.getWord_modifyWord_other p' _ _ _ hl])
+private structure ChunkIdx (chunks : Array Nat) (epc : UInt64) (card w idx : Nat) : Prop where
+  hciNat : idx / epc.toNat < chunks.size
+  hciLt  : ((idx.toUInt64 / epc).toUSize).toNat < chunks.size
+  hlocEq : chunks.uget (idx.toUInt64 / epc).toUSize hciLt = chunks[idx / epc.toNat]!
+  hloc32 : chunks[idx / epc.toNat]! < 2 ^ 32
+  hlane  : ((chunks[idx / epc.toNat]!.toUInt64 >>> 6).toUSize).toNat = chunks[idx / epc.toNat]! >>> 6
+  hoff   : (chunks[idx / epc.toNat]!.toUInt64 &&& 63).toNat = chunks[idx / epc.toNat]! &&& 63
+  hmodU  : (idx.toUInt64 % epc) = (idx % epc.toNat).toUInt64
+  hfitC  : (chunks[idx / epc.toNat]! &&& 63) + Nat.min epc.toNat (card - (idx / epc.toNat) * epc.toNat) * w ≤ 62
+  hmul   : (idx % epc.toNat + 1) * w ≤ Nat.min epc.toNat (card - (idx / epc.toNat) * epc.toNat) * w
+  ho     : ((chunks[idx / epc.toNat]!.toUInt64 &&& 63) + (idx % epc.toNat).toUInt64 * w.toUInt64).toNat =
+           (chunks[idx / epc.toNat]! &&& 63) + (idx % epc.toNat) * w
+  hfitEl : ((chunks[idx / epc.toNat]!.toUInt64 &&& 63) + (idx % epc.toNat).toUInt64 * w.toUInt64).toNat + w ≤ 62
+  hdisj  : ∀ cj, cj < chunks.size → idx / epc.toNat ≠ cj →
+             chunkDisjoint
+               (chunks[idx / epc.toNat]! >>> 6, chunks[idx / epc.toNat]! &&& 63,
+                 Nat.min epc.toNat (card - (idx / epc.toNat) * epc.toNat) * w)
+               (chunks[cj]! >>> 6, chunks[cj]! &&& 63,
+                 Nat.min epc.toNat (card - cj * epc.toNat) * w) = true
 
-theorem packedSetChunked_agreesOutside {doms : List Type} {V : Type}
-    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
-    (chunks : Array Nat) (epc : UInt64)
-    (fa : Veil.FieldUpdatePat doms) (v : Veil.CanonicalField doms V) (p : PackedK)
-    (hvalid : validChunked chunks epc fd.card c.width = true) :
-    AgreesOutside (chunkEntries chunks epc.toNat fd.card c.width)
-      p (packedSetChunked (doms := doms) (V := V) chunks epc fa v p) := by
+private theorem unpackChunkIdx {chunks : Array Nat} {epc : UInt64} {card w idx : Nat}
+    (hvalid : validChunked chunks epc card w = true) (hidx : idx < card) :
+    ChunkIdx chunks epc card w idx := by
   unfold validChunked at hvalid
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
-  obtain ⟨⟨⟨⟨⟨hwPos, hepcPos⟩, hcardLe⟩, hcard32⟩, hch32⟩, hall⟩ := hvalid
-  unfold packedSetChunked
-  rw [lfd.set_eq_setFrom_zero]
-  let cs := chunkEntries chunks epc.toNat fd.card c.width
-  apply lfd.setFrom_preserves (fun p' => AgreesOutside cs p p') _ 0 fa v p _ (AgreesOutside.refl cs p)
-  intro idx _ hhi val p' hp'
-  have hidx : idx < fd.card := by simpa using hhi
+  obtain ⟨⟨⟨⟨⟨hwPos, hepcPos⟩, hcardLe⟩, hcard32⟩, _⟩, hall⟩ := hvalid
   have ⟨hdiv, hmod⟩ := chunk_div_mod (epc := epc) (by omega : idx < 2 ^ 32)
   have hciNat : idx / epc.toNat < chunks.size := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
   have hciLt : ((idx.toUInt64 / epc).toUSize).toNat < chunks.size := by rwa [hdiv]
@@ -1514,23 +1176,118 @@ theorem packedSetChunked_agreesOutside {doms : List Type} {V : Type}
   have hlocEq : chunks.uget (idx.toUInt64 / epc).toUSize hciLt = chunks[idx / epc.toNat]! := by
     simp only [Array.uget, hdiv, getElem!_pos chunks (idx / epc.toNat) hciNat]
   have hremLt := rem_lt_min_epc hepcPos hidx
-  have hmul : (idx % epc.toNat + 1) * c.width ≤ Nat.min epc.toNat (fd.card - (idx / epc.toNat) * epc.toNat) * c.width :=
-    Nat.mul_le_mul_right c.width hremLt
+  have hmul : (idx % epc.toNat + 1) * w ≤ Nat.min epc.toNat (card - (idx / epc.toNat) * epc.toNat) * w :=
+    Nat.mul_le_mul_right w hremLt
   have hmodU : (idx.toUInt64 % epc) = (idx % epc.toNat).toUInt64 := by
     have hlt64 : idx % epc.toNat < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.mod_le _ _) (by omega)
     apply UInt64.toNat_inj.mp; rw [hmod, toUInt64_toNat_of_lt64 hlt64]
-  have ho := elem_off_toNat_pos (chunks[idx / epc.toNat]!.toUInt64 &&& 63) (idx % epc.toNat) c.width hwPos
-    (by rw [loc_unpack_off h1.1.1.1]; omega)
+  have hoff := loc_unpack_off h1.1.1.1
+  have ho := elem_off_toNat_pos (chunks[idx / epc.toNat]!.toUInt64 &&& 63) (idx % epc.toNat) w hwPos
+    (by rw [hoff]; omega)
+  have ho' : ((chunks[idx / epc.toNat]!.toUInt64 &&& 63) + (idx % epc.toNat).toUInt64 * w.toUInt64).toNat =
+      (chunks[idx / epc.toNat]! &&& 63) + (idx % epc.toNat) * w := by rwa [hoff] at ho
+  exact {
+    hciNat, hciLt, hlocEq, hloc32 := h1.1.1.1,
+    hlane := loc_unpack_lane h1.1.1.1, hoff, hmodU, hfitC := h1.1.2, hmul, ho := ho',
+    hfitEl := by rw [ho']; rw [Nat.add_mul, Nat.one_mul] at hmul; omega,
+    hdisj := fun cj hcj hne => by
+      have h2 := List.all_eq_true.mp h1.2 cj (List.mem_range.mpr hcj)
+      simp only [Bool.or_eq_true, beq_iff_eq] at h2
+      exact h2.resolve_left hne
+  }
+
+private theorem chunkIdx_disjoint_bits {chunks : Array Nat} {epc : UInt64} {card w idx1 idx2 : Nat}
+    (u1 : ChunkIdx chunks epc card w idx1) (u2 : ChunkIdx chunks epc card w idx2)
+    (hne : idx1 ≠ idx2)
+    (hl : (chunks[idx1 / epc.toNat]!.toUInt64 >>> 6).toUSize =
+          (chunks[idx2 / epc.toNat]!.toUInt64 >>> 6).toUSize) :
+    ((chunks[idx1 / epc.toNat]!.toUInt64 &&& 63) + (idx1 % epc.toNat).toUInt64 * w.toUInt64).toNat + w ≤
+    ((chunks[idx2 / epc.toNat]!.toUInt64 &&& 63) + (idx2 % epc.toNat).toUInt64 * w.toUInt64).toNat ∨
+    ((chunks[idx2 / epc.toNat]!.toUInt64 &&& 63) + (idx2 % epc.toNat).toUInt64 * w.toUInt64).toNat + w ≤
+    ((chunks[idx1 / epc.toNat]!.toUInt64 &&& 63) + (idx1 % epc.toNat).toUInt64 * w.toUInt64).toNat := by
+  rw [u1.ho, u2.ho]
+  by_cases hsameC : idx1 / epc.toNat = idx2 / epc.toNat
+  · have hneRem : idx1 % epc.toNat ≠ idx2 % epc.toNat := by
+      intro hr
+      have hd1 := Nat.div_add_mod idx1 epc.toNat
+      have hd2 := Nat.div_add_mod idx2 epc.toNat
+      rw [hsameC, hr] at hd1; omega
+    rw [hsameC]
+    rcases Nat.lt_or_gt_of_ne hneRem with hlt | hgt
+    · left; have := Nat.mul_le_mul_right w (show idx1 % epc.toNat + 1 ≤ idx2 % epc.toNat by omega)
+      rw [Nat.add_mul, Nat.one_mul] at this; omega
+    · right; have := Nat.mul_le_mul_right w (show idx2 % epc.toNat + 1 ≤ idx1 % epc.toNat by omega)
+      rw [Nat.add_mul, Nat.one_mul] at this; omega
+  · have hlaneEq : chunks[idx1 / epc.toNat]! >>> 6 = chunks[idx2 / epc.toNat]! >>> 6 := by
+      have := congrArg USize.toNat hl; rwa [u1.hlane, u2.hlane] at this
+    have hdisj := chunkDisjoint_prop (u1.hdisj (idx2 / epc.toNat) u2.hciNat hsameC)
+    dsimp only at hdisj
+    have hm1 := u1.hmul; have hm2 := u2.hmul
+    rw [Nat.add_mul, Nat.one_mul] at hm1 hm2
+    rcases hdisj with hneL | hlo | hhi
+    · exact absurd hlaneEq hneL
+    · left; omega
+    · right; omega
+
+theorem packedGetChunked_packedSetChunked_same {doms : List Type} {V : Type}
+    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
+    (chunks : Array Nat) (epc : UInt64)
+    (dec : Veil.IteratedProd (doms.map DecidableEq))
+    (fa : Veil.FieldUpdatePat doms) (v : Veil.CanonicalField doms V) (p : PackedK)
+    (hvalid : validChunked chunks epc fd.card c.width = true) :
+    packedGetChunked (doms := doms) (V := V) chunks epc (packedSetChunked chunks epc fa v p) =
+      (packedGetChunked (doms := doms) (V := V) chunks epc p).set dec fa v := by
+  unfold packedGetChunked packedSetChunked
+  exact FinDomain.get_set_same (S := PackedK)
+    (fun p' idx =>
+      let i := idx.toUInt64; let ci := (i / epc).toUSize
+      if h : ci.toNat < chunks.size then
+        let loc := (chunks.uget ci h).toUInt64
+        BitCodec.getAt (α := V) (p'.getWord (loc >>> 6).toUSize) ((loc &&& 63) + (i % epc) * c.width.toUInt64)
+      else c.decode 0)
+    (fun idx val p' =>
+      let i := idx.toUInt64; let ci := (i / epc).toUSize
+      if h : ci.toNat < chunks.size then
+        let loc := (chunks.uget ci h).toUInt64
+        let off := (loc &&& 63) + (i % epc) * c.width.toUInt64
+        p'.modifyWord (loc >>> 6).toUSize fun w => BitCodec.setAt (α := V) w off val
+      else p')
+    dec fa v p
+    (fun idx hidx val p' => by
+      have u := unpackChunkIdx hvalid hidx
+      simp only [u.hciLt, ↓reduceDIte, u.hlocEq, u.hmodU, PackedK.getWord_modifyWord_same]
+      exact BitCodec.getAt_setAt_same _ _ val u.hfitEl)
+    (fun idx1 idx2 h1 h2 hne val p' => by
+      have u1 := unpackChunkIdx hvalid h1
+      have u2 := unpackChunkIdx hvalid h2
+      simp only [u1.hciLt, u2.hciLt, ↓reduceDIte, u1.hlocEq, u2.hlocEq, u1.hmodU, u2.hmodU]
+      by_cases hl : (chunks[idx1 / epc.toNat]!.toUInt64 >>> 6).toUSize =
+                    (chunks[idx2 / epc.toNat]!.toUInt64 >>> 6).toUSize
+      · rw [hl, PackedK.getWord_modifyWord_same]
+        exact BitCodec.getAt_setAt_other _ _ _ val u1.hfitEl u2.hfitEl (chunkIdx_disjoint_bits u1 u2 hne hl)
+      · rw [PackedK.getWord_modifyWord_other p' _ _ _ hl])
+
+theorem packedSetChunked_agreesOutside {doms : List Type} {V : Type}
+    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
+    (chunks : Array Nat) (epc : UInt64)
+    (fa : Veil.FieldUpdatePat doms) (v : Veil.CanonicalField doms V) (p : PackedK)
+    (hvalid : validChunked chunks epc fd.card c.width = true) :
+    AgreesOutside (chunkEntries chunks epc.toNat fd.card c.width)
+      p (packedSetChunked (doms := doms) (V := V) chunks epc fa v p) := by
+  unfold packedSetChunked
+  rw [lfd.set_eq_setFrom_zero]
+  let cs := chunkEntries chunks epc.toNat fd.card c.width
+  apply lfd.setFrom_preserves (fun p' => AgreesOutside cs p p') _ 0 fa v p _ (AgreesOutside.refl cs p)
+  intro idx _ hhi val p' hp'
+  have u := unpackChunkIdx hvalid (by simpa using hhi)
   apply AgreesOutside.trans hp'
-  simp only [hciLt, ↓reduceDIte, hlocEq, hmodU]
-  apply AgreesOutside.modifyWord_setAt p' _ _ val
-    (by rw [ho, loc_unpack_off h1.1.1.1]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega)
+  simp only [u.hciLt, ↓reduceDIte, u.hlocEq, u.hmodU]
+  apply AgreesOutside.modifyWord_setAt p' _ _ val u.hfitEl
+  have hmul := u.hmul; rw [Nat.add_mul, Nat.one_mul] at hmul
   refine ⟨(chunks[idx / epc.toNat]! >>> 6, chunks[idx / epc.toNat]! &&& 63,
       Nat.min epc.toNat (fd.card - (idx / epc.toNat) * epc.toNat) * c.width),
-    List.mem_map.mpr ⟨idx / epc.toNat, List.mem_range.mpr hciNat, rfl⟩, ?_, ?_, ?_⟩
-  · exact (loc_unpack_lane h1.1.1.1).symm
-  · simp only; rw [ho, loc_unpack_off h1.1.1.1]; omega
-  · simp only; rw [ho, loc_unpack_off h1.1.1.1]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega
+    List.mem_map.mpr ⟨idx / epc.toNat, List.mem_range.mpr u.hciNat, rfl⟩,
+    u.hlane.symm, by simp only; rw [u.ho]; omega, by simp only; rw [u.ho]; omega⟩
 
 theorem packedGetChunked_eq_of_agreesOutside {doms : List Type} {V : Type}
     [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
@@ -1541,49 +1298,225 @@ theorem packedGetChunked_eq_of_agreesOutside {doms : List Type} {V : Type}
     (hdisj : chunksDisjoint cs (chunkEntries chunks epc.toNat fd.card c.width) = true) :
     packedGetChunked (doms := doms) (V := V) chunks epc p' =
       packedGetChunked (doms := doms) (V := V) chunks epc p := by
-  unfold validChunked at hvalid
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
-  obtain ⟨⟨⟨⟨⟨hwPos, hepcPos⟩, hcardLe⟩, hcard32⟩, hch32⟩, hall⟩ := hvalid
   unfold packedGetChunked
-  conv => lhs; rw [← Veil.IteratedArrow.curry_uncurry (fd.get _)]
-  conv => rhs; rw [← Veil.IteratedArrow.curry_uncurry (fd.get _)]
-  refine congrArg Veil.IteratedArrow.curry (funext fun args => ?_)
-  rw [lfd.get_uncurry, lfd.get_uncurry]
-  have hidx := (lfd.indexFrom_bounds 0 args).2
-  simp only [Nat.zero_add, Nat.one_mul] at hidx
-  generalize hidxEq : lfd.indexFrom 0 args = idx at hidx ⊢
-  clear hidxEq
-  have ⟨hdiv, hmod⟩ := chunk_div_mod (epc := epc) (by omega : idx < 2 ^ 32)
-  have hciNat : idx / epc.toNat < chunks.size := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
-  have hciLt : ((idx.toUInt64 / epc).toUSize).toNat < chunks.size := by rwa [hdiv]
-  have h1 := List.all_eq_true.mp hall (idx / epc.toNat) (List.mem_range.mpr hciNat)
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at h1
-  have hlocEq : chunks.uget (idx.toUInt64 / epc).toUSize hciLt = chunks[idx / epc.toNat]! := by
-    simp only [Array.uget, hdiv, getElem!_pos chunks (idx / epc.toNat) hciNat]
-  have hremLt := rem_lt_min_epc hepcPos hidx
-  have hmul : (idx % epc.toNat + 1) * c.width ≤ Nat.min epc.toNat (fd.card - (idx / epc.toNat) * epc.toNat) * c.width :=
-    Nat.mul_le_mul_right c.width hremLt
-  have hmodU : (idx.toUInt64 % epc) = (idx % epc.toNat).toUInt64 := by
-    have hlt64 : idx % epc.toNat < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.mod_le _ _) (by omega)
-    apply UInt64.toNat_inj.mp; rw [hmod, toUInt64_toNat_of_lt64 hlt64]
-  have ho := elem_off_toNat_pos (chunks[idx / epc.toNat]!.toUInt64 &&& 63) (idx % epc.toNat) c.width hwPos
-    (by rw [loc_unpack_off h1.1.1.1]; omega)
-  simp only [hciLt, ↓reduceDIte, hlocEq, hmodU]
-  apply AgreesOutside.getAt_eq hagg _ _
-    (by rw [ho, loc_unpack_off h1.1.1.1]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega)
+  apply FinDomain.get_congr
+  intro idx hidx
+  have u := unpackChunkIdx hvalid hidx
+  simp only [u.hciLt, ↓reduceDIte, u.hlocEq, u.hmodU]
+  apply AgreesOutside.getAt_eq hagg _ _ u.hfitEl
   intro ch hch
   have hmem : (chunks[idx / epc.toNat]! >>> 6, chunks[idx / epc.toNat]! &&& 63,
       Nat.min epc.toNat (fd.card - (idx / epc.toNat) * epc.toNat) * c.width) ∈
       chunkEntries chunks epc.toNat fd.card c.width :=
-    List.mem_map.mpr ⟨idx / epc.toNat, List.mem_range.mpr hciNat, rfl⟩
+    List.mem_map.mpr ⟨idx / epc.toNat, List.mem_range.mpr u.hciNat, rfl⟩
   have hd := chunksDisjoint_prop hdisj ch hch _ hmem
   dsimp only at hd
-  rw [loc_unpack_lane h1.1.1.1, ho, loc_unpack_off h1.1.1.1]
-  rw [Nat.add_mul, Nat.one_mul] at hmul
+  have hmul := u.hmul; rw [Nat.add_mul, Nat.one_mul] at hmul
+  rw [u.hlane, u.ho]
   rcases hd with hneL | hlo | hhi
   · exact Or.inl hneL
   · exact Or.inr (Or.inl (by omega))
   · exact Or.inr (Or.inr (by omega))
+
+/-! ### 3. Two-Chunk Wide-Field (`packedGetChunked2` / `packedSetChunked2`) Equivalence & Laws -/
+
+def chunks2 (lane0 lane1 : USize) (off0 off1 : UInt64) : Array Nat :=
+  #[(lane0.toNat <<< 6) ||| off0.toNat, (lane1.toNat <<< 6) ||| off1.toNat]
+
+def validChunked2 (lane0 lane1 : USize) (off0 off1 epc : UInt64) (card w : Nat) : Bool :=
+  lane0.toNat < 2 ^ 26 && lane1.toNat < 2 ^ 26 &&
+  0 < w && 0 < epc.toNat && epc.toNat <= card && card <= 2 * epc.toNat && card < 2 ^ 32 &&
+  off0.toNat + epc.toNat * w <= 62 && off1.toNat + (card - epc.toNat) * w <= 62 &&
+  chunkDisjoint (lane0.toNat, off0.toNat, epc.toNat * w)
+                (lane1.toNat, off1.toNat, (card - epc.toNat) * w)
+
+private theorem chunkDisjoint_symm {a b : Nat × Nat × Nat} (h : chunkDisjoint a b = true) :
+    chunkDisjoint b a = true := by
+  unfold chunkDisjoint at h ⊢
+  simp only [Bool.or_eq_true, bne_iff_ne, decide_eq_true_eq] at h ⊢
+  rcases h with (h1 | h2) | h3
+  · exact Or.inl (Or.inl (Ne.symm h1))
+  · exact Or.inr h2
+  · exact Or.inl (Or.inr h3)
+
+private theorem packLoc_unpack {l o : Nat} (hl : l < 2 ^ 26) (ho : o < 64) :
+    ((l <<< 6) ||| o) < 2 ^ 32 ∧ (((l <<< 6) ||| o) >>> 6) = l ∧ (((l <<< 6) ||| o) &&& 63) = o := by
+  refine ⟨Nat.or_lt_two_pow (by rw [Nat.shiftLeft_eq]; omega) (by omega), ?_, ?_⟩
+  · apply Nat.eq_of_testBit_eq; intro i
+    have hoi : o.testBit (6 + i) = false := Nat.testBit_lt_two_pow (by
+      calc o < 2 ^ 6 := ho
+        _ ≤ 2 ^ (6 + i) := Nat.pow_le_pow_right (by decide) (by omega))
+    simp [Nat.testBit_shiftRight, Nat.testBit_or, Nat.testBit_shiftLeft, hoi]
+  · apply Nat.eq_of_testBit_eq; intro i
+    by_cases hi : i < 6
+    · have h63 : (63 : Nat).testBit i = true := by
+        have h : ∀ j < 6, (63 : Nat).testBit j = true := by decide
+        exact h i hi
+      simp [Nat.testBit_and, Nat.testBit_or, Nat.testBit_shiftLeft, show ¬ (6 ≤ i) by omega, h63]
+    · have h63 : (63 : Nat).testBit i = false := Nat.testBit_lt_two_pow (by
+        calc (63 : Nat) < 2 ^ 6 := by decide
+          _ ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega))
+      have hoi : o.testBit i = false := Nat.testBit_lt_two_pow (by
+        calc o < 2 ^ 6 := ho
+          _ ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega))
+      simp [Nat.testBit_and, h63, hoi]
+
+private theorem validChunked2_imp_validChunked {lane0 lane1 : USize} {off0 off1 epc : UInt64}
+    {card w : Nat} (hvalid : validChunked2 lane0 lane1 off0 off1 epc card w = true) :
+    validChunked (chunks2 lane0 lane1 off0 off1) epc card w = true := by
+  unfold validChunked2 at hvalid
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hl0, hl1⟩, hwPos⟩, hepcPos⟩, hepcLe⟩, hcardLe⟩, hcard32⟩, hfit0⟩, hfit1⟩, hdisj⟩ := hvalid
+  have ⟨hp0Lt, hp0L, hp0O⟩ := packLoc_unpack hl0 (by omega : off0.toNat < 64)
+  have ⟨hp1Lt, hp1L, hp1O⟩ := packLoc_unpack hl1 (by omega : off1.toNat < 64)
+  have hmin0 : Nat.min epc.toNat card = epc.toNat := Nat.min_eq_left hepcLe
+  have hmin1 : Nat.min epc.toNat (card - epc.toNat) = card - epc.toNat := Nat.min_eq_right (by omega)
+  unfold validChunked chunks2
+  simp [List.range_succ, hp0Lt, hp0L, hp0O, hp1Lt, hp1L, hp1O, hmin0, hmin1,
+        hwPos, hepcPos, hcardLe, hcard32, hfit0, hfit1, hdisj, chunkDisjoint_symm hdisj]
+  omega
+
+private theorem chunkEntries_chunks2 {lane0 lane1 : USize} {off0 off1 epc : UInt64}
+    {card w : Nat} (hvalid : validChunked2 lane0 lane1 off0 off1 epc card w = true) :
+    chunkEntries (chunks2 lane0 lane1 off0 off1) epc.toNat card w =
+      [(lane0.toNat, off0.toNat, epc.toNat * w),
+       (lane1.toNat, off1.toNat, (card - epc.toNat) * w)] := by
+  unfold validChunked2 at hvalid
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hl0, hl1⟩, _⟩, _⟩, hepcLe⟩, hcardLe⟩, _⟩, hfit0⟩, hfit1⟩, _⟩ := hvalid
+  have ⟨_, hp0L, hp0O⟩ := packLoc_unpack hl0 (by omega : off0.toNat < 64)
+  have ⟨_, hp1L, hp1O⟩ := packLoc_unpack hl1 (by omega : off1.toNat < 64)
+  unfold chunkEntries chunks2
+  simp [List.range_succ, hp0L, hp0O, hp1L, hp1O, Nat.min_eq_left hepcLe,
+        Nat.min_eq_right (show card - epc.toNat ≤ epc.toNat by omega)]
+
+private theorem chunk2_step_eq {lane0 lane1 : USize} {off0 off1 epc : UInt64} {card w idx : Nat}
+    (hvalid : validChunked2 lane0 lane1 off0 off1 epc card w = true) (hidx : idx < card) :
+    let chunks := chunks2 lane0 lane1 off0 off1
+    let i := idx.toUInt64
+    let ci := (i / epc).toUSize
+    ∃ h : ci.toNat < chunks.size,
+      let loc := (chunks.uget ci h).toUInt64
+      if i < epc then (loc >>> 6).toUSize = lane0 ∧ (loc &&& 63) = off0 ∧ (i % epc) = i
+      else (loc >>> 6).toUSize = lane1 ∧ (loc &&& 63) = off1 ∧ (i % epc) = i - epc := by
+  have hvalidN := validChunked2_imp_validChunked hvalid
+  unfold validChunked2 at hvalid
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hl0, hl1⟩, _⟩, hepcPos⟩, _⟩, hcardLe⟩, hcard32⟩, hfit0⟩, hfit1⟩, _⟩ := hvalid
+  have ⟨hp0Lt, hp0L, hp0O⟩ := packLoc_unpack hl0 (by omega : off0.toNat < 64)
+  have ⟨hp1Lt, hp1L, hp1O⟩ := packLoc_unpack hl1 (by omega : off1.toNat < 64)
+  have ⟨hdiv, hmod⟩ := chunk_div_mod (epc := epc) (by omega : idx < 2 ^ 32)
+  have hiNat : idx.toUInt64.toNat = idx := toUInt64_toNat_of_lt64 (by omega)
+  have hciNat : idx / epc.toNat < 2 := Nat.div_lt_of_lt_mul (by omega)
+  refine ⟨by simpa [chunks2, hdiv] using hciNat, ?_⟩
+  by_cases hlt : idx.toUInt64 < epc
+  · have hltNat : idx < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hiNat] using hlt
+    have hd0 : idx / epc.toNat = 0 := Nat.div_eq_of_lt hltNat
+    have hloc : (chunks2 lane0 lane1 off0 off1).uget (idx.toUInt64 / epc).toUSize
+        (by simpa [chunks2, hdiv] using hciNat) = (lane0.toNat <<< 6) ||| off0.toNat := by
+      simp [Array.uget, hdiv, hd0, chunks2]
+    simp only [hlt, ↓reduceIte, hloc]
+    refine ⟨USize.toNat_inj.mp (by rw [loc_unpack_lane hp0Lt, hp0L]),
+            UInt64.toNat_inj.mp (by rw [loc_unpack_off hp0Lt, hp0O]),
+            UInt64.toNat_inj.mp (by rw [hmod, hiNat, Nat.mod_eq_of_lt hltNat])⟩
+  · have hgeNat : epc.toNat ≤ idx := by
+      have : ¬ idx < epc.toNat := fun h => hlt (by simpa [UInt64.lt_iff_toNat_lt, hiNat] using h); omega
+    have hd1 : idx / epc.toNat = 1 := by
+      have hq : idx / epc.toNat ≥ 1 := Nat.div_pos hgeNat hepcPos
+      omega
+    have hloc : (chunks2 lane0 lane1 off0 off1).uget (idx.toUInt64 / epc).toUSize
+        (by simpa [chunks2, hdiv] using hciNat) = (lane1.toNat <<< 6) ||| off1.toNat := by
+      simp [Array.uget, hdiv, hd1, chunks2]
+    have hle : epc ≤ idx.toUInt64 := by rw [UInt64.le_iff_toNat_le, hiNat]; exact hgeNat
+    have hmodEq : idx % epc.toNat = idx - epc.toNat := by
+      have := Nat.div_add_mod idx epc.toNat; rw [hd1] at this; omega
+    simp only [hlt, ↓reduceIte, hloc]
+    refine ⟨USize.toNat_inj.mp (by rw [loc_unpack_lane hp1Lt, hp1L]),
+            UInt64.toNat_inj.mp (by rw [loc_unpack_off hp1Lt, hp1O]),
+            UInt64.toNat_inj.mp (by rw [hmod, UInt64.toNat_sub_of_le _ _ hle, hiNat, hmodEq])⟩
+
+theorem packedGetChunked2_eq_packedGetChunked {doms : List Type} {V : Type}
+    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
+    (lane0 lane1 : USize) (off0 off1 epc : UInt64) (p : PackedK)
+    (hvalid : validChunked2 lane0 lane1 off0 off1 epc fd.card c.width = true) :
+    packedGetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc p =
+      packedGetChunked (doms := doms) (V := V) (chunks2 lane0 lane1 off0 off1) epc p := by
+  unfold packedGetChunked2 packedGetChunked
+  apply FinDomain.get_congr
+  intro idx hidx
+  obtain ⟨hci, hstep⟩ := chunk2_step_eq hvalid hidx
+  dsimp only
+  simp only [hci, ↓reduceDIte]
+  by_cases hlt : idx.toUInt64 < epc
+  · simp only [hlt, ↓reduceIte] at hstep ⊢
+    obtain ⟨hl, ho, hm⟩ := hstep
+    rw [hl, ho, hm]
+  · simp only [hlt, ↓reduceIte] at hstep ⊢
+    obtain ⟨hl, ho, hm⟩ := hstep
+    rw [hl, ho, hm]
+
+theorem packedSetChunked2_eq_packedSetChunked {doms : List Type} {V : Type}
+    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
+    (lane0 lane1 : USize) (off0 off1 epc : UInt64)
+    (fa : Veil.FieldUpdatePat doms) (v : Veil.CanonicalField doms V) (p : PackedK)
+    (hvalid : validChunked2 lane0 lane1 off0 off1 epc fd.card c.width = true) :
+    packedSetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc fa v p =
+      packedSetChunked (doms := doms) (V := V) (chunks2 lane0 lane1 off0 off1) epc fa v p := by
+  unfold packedSetChunked2 packedSetChunked
+  apply FinDomain.set_congr
+  intro idx hidx val p'
+  obtain ⟨hci, hstep⟩ := chunk2_step_eq hvalid hidx
+  dsimp only
+  simp only [hci, ↓reduceDIte]
+  by_cases hlt : idx.toUInt64 < epc
+  · simp only [hlt, ↓reduceIte] at hstep ⊢
+    obtain ⟨hl, ho, hm⟩ := hstep
+    rw [hl, ho, hm]
+  · simp only [hlt, ↓reduceIte] at hstep ⊢
+    obtain ⟨hl, ho, hm⟩ := hstep
+    rw [hl, ho, hm]
+
+theorem packedGetChunked2_packedSetChunked2_same {doms : List Type} {V : Type}
+    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
+    (lane0 lane1 : USize) (off0 off1 epc : UInt64)
+    (dec : Veil.IteratedProd (doms.map DecidableEq))
+    (fa : Veil.FieldUpdatePat doms) (v : Veil.CanonicalField doms V) (p : PackedK)
+    (hvalid : validChunked2 lane0 lane1 off0 off1 epc fd.card c.width = true) :
+    packedGetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc
+      (packedSetChunked2 lane0 lane1 off0 off1 epc fa v p) =
+      (packedGetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc p).set dec fa v := by
+  rw [packedGetChunked2_eq_packedGetChunked _ _ _ _ _ _ hvalid,
+      packedSetChunked2_eq_packedSetChunked _ _ _ _ _ _ _ _ hvalid,
+      packedGetChunked2_eq_packedGetChunked _ _ _ _ _ _ hvalid]
+  exact packedGetChunked_packedSetChunked_same _ epc dec fa v p (validChunked2_imp_validChunked hvalid)
+
+theorem packedSetChunked2_agreesOutside {doms : List Type} {V : Type}
+    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
+    (lane0 lane1 : USize) (off0 off1 epc : UInt64)
+    (fa : Veil.FieldUpdatePat doms) (v : Veil.CanonicalField doms V) (p : PackedK)
+    (hvalid : validChunked2 lane0 lane1 off0 off1 epc fd.card c.width = true) :
+    AgreesOutside
+      [(lane0.toNat, off0.toNat, epc.toNat * c.width),
+       (lane1.toNat, off1.toNat, (fd.card - epc.toNat) * c.width)]
+      p (packedSetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc fa v p) := by
+  rw [packedSetChunked2_eq_packedSetChunked _ _ _ _ _ _ _ _ hvalid, ← chunkEntries_chunks2 hvalid]
+  exact packedSetChunked_agreesOutside _ epc fa v p (validChunked2_imp_validChunked hvalid)
+
+theorem packedGetChunked2_eq_of_agreesOutside {doms : List Type} {V : Type}
+    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
+    {cs : List (Nat × Nat × Nat)} {p p' : PackedK}
+    (lane0 lane1 : USize) (off0 off1 epc : UInt64)
+    (hagg : AgreesOutside cs p p')
+    (hvalid : validChunked2 lane0 lane1 off0 off1 epc fd.card c.width = true)
+    (hdisj : chunksDisjoint cs
+      [(lane0.toNat, off0.toNat, epc.toNat * c.width),
+       (lane1.toNat, off1.toNat, (fd.card - epc.toNat) * c.width)] = true) :
+    packedGetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc p' =
+      packedGetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc p := by
+  rw [packedGetChunked2_eq_packedGetChunked _ _ _ _ _ _ hvalid,
+      packedGetChunked2_eq_packedGetChunked _ _ _ _ _ _ hvalid]
+  rw [← chunkEntries_chunks2 hvalid] at hdisj
+  exact packedGetChunked_eq_of_agreesOutside _ epc hagg (validChunked2_imp_validChunked hvalid) hdisj
 
 /-! ## Words-Size Preservation, `IsChunkWriter` Commutativity & `allNonePat` Absorption -/
 
@@ -1834,6 +1767,131 @@ theorem packedSet_allNone_absorb {doms : List Type} {V : Type}
       exact BitCodec.setAt_setAt_same w' _ v1 v2 (by rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hm; omega))
     trivial
 
+def chunksInBounds (chunks : Array Nat) (K : Nat) : Bool :=
+  (List.range chunks.size).all fun ci => (chunks[ci]! >>> 6) < K
+
+theorem packedSetChunked_words_size {doms : List Type} {V : Type}
+    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
+    (K : Nat) (chunks : Array Nat) (epc : UInt64)
+    (fa : Veil.FieldUpdatePat doms) (v : Veil.CanonicalField doms V) (p : PackedK)
+    (hvalid : validChunked chunks epc fd.card c.width = true)
+    (hinb : chunksInBounds chunks K = true) (hsz : p.words.size = K) :
+    (packedSetChunked (doms := doms) (V := V) chunks epc fa v p).words.size = K := by
+  unfold packedSetChunked
+  rw [lfd.set_eq_setFrom_zero]
+  apply lfd.setFrom_preserves (fun p' => p'.words.size = K) _ 0 fa v p _ hsz
+  intro idx _ hhi val p' hp'
+  have u := unpackChunkIdx hvalid (by simpa using hhi)
+  have h2 := List.all_eq_true.mp hinb (idx / epc.toNat) (List.mem_range.mpr u.hciNat)
+  simp only [decide_eq_true_eq] at h2
+  dsimp only
+  simp only [u.hciLt, ↓reduceDIte, u.hlocEq]
+  rw [PackedK.modifyWord_size_of_lt _ _ _ (by rw [hp', u.hlane]; exact h2), hp']
+
+theorem packedSetChunked_isChunkWriter {doms : List Type} {V : Type}
+    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
+    (K : Nat) (chunks : Array Nat) (epc : UInt64)
+    (fa : Veil.FieldUpdatePat doms) (v : Veil.CanonicalField doms V)
+    (hK : K < 2 ^ 32)
+    (hvalid : validChunked chunks epc fd.card c.width = true)
+    (hinb : chunksInBounds chunks K = true) :
+    IsChunkWriter (chunkEntries chunks epc.toNat fd.card c.width) K
+      (packedSetChunked (doms := doms) (V := V) chunks epc fa v) := by
+  let cs := chunkEntries chunks epc.toNat fd.card c.width
+  have hfn : packedSetChunked (doms := doms) (V := V) chunks epc fa v =
+      fd.setFrom (fun idx val p' =>
+        let i := idx.toUInt64; let ci := (i / epc).toUSize
+        if h : ci.toNat < chunks.size then
+          let loc := (chunks.uget ci h).toUInt64
+          let off := (loc &&& 63) + (i % epc) * c.width.toUInt64
+          p'.modifyWord (loc >>> 6).toUSize fun w => BitCodec.setAt (α := V) w off val
+        else p') 0 fa v := by
+    funext p; unfold packedSetChunked; rw [lfd.set_eq_setFrom_zero]
+  rw [hfn]
+  apply lfd.setFrom_writer (IsChunkWriter cs K) (IsChunkWriter.id cs K) (fun _ _ => IsChunkWriter.comp)
+  intro idx _ hhi val
+  have u := unpackChunkIdx hvalid (by simpa using hhi)
+  have h2 := List.all_eq_true.mp hinb (idx / epc.toNat) (List.mem_range.mpr u.hciNat)
+  simp only [decide_eq_true_eq] at h2
+  have heq : (fun p' : PackedK =>
+      let i := idx.toUInt64; let ci := (i / epc).toUSize
+      if h : ci.toNat < chunks.size then
+        let loc := (chunks.uget ci h).toUInt64
+        let off := (loc &&& 63) + (i % epc) * c.width.toUInt64
+        p'.modifyWord (loc >>> 6).toUSize fun w => BitCodec.setAt (α := V) w off val
+      else p') =
+      fun p' => p'.modifyWord (chunks[idx / epc.toNat]!.toUInt64 >>> 6).toUSize fun w =>
+        BitCodec.setAt (α := V) w ((chunks[idx / epc.toNat]!.toUInt64 &&& 63) + (idx % epc.toNat).toUInt64 * c.width.toUInt64) val := by
+    funext p'; simp only [u.hciLt, ↓reduceDIte, u.hlocEq, u.hmodU]
+  rw [heq]
+  have hmul := u.hmul; rw [Nat.add_mul, Nat.one_mul] at hmul
+  refine IsChunkWriter.ofWordWriter hK (chunks[idx / epc.toNat]!.toUInt64 >>> 6).toUSize
+    (chunks[idx / epc.toNat]! &&& 63)
+    ((chunks[idx / epc.toNat]! &&& 63) + Nat.min epc.toNat (fd.card - (idx / epc.toNat) * epc.toNat) * c.width) _
+    (by rw [u.hlane]; exact h2)
+    ⟨(chunks[idx / epc.toNat]! >>> 6, chunks[idx / epc.toNat]! &&& 63,
+      Nat.min epc.toNat (fd.card - (idx / epc.toNat) * epc.toNat) * c.width),
+      List.mem_map.mpr ⟨idx / epc.toNat, List.mem_range.mpr u.hciNat, rfl⟩,
+      u.hlane.symm, Nat.le_refl _, Nat.le_refl _⟩
+    (IsWordWriter.setAt _ val u.hfitEl (by rw [u.ho]; omega) (by rw [u.ho]; omega))
+
+theorem packedSetChunked_allNone_absorb {doms : List Type} {V : Type}
+    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
+    (K : Nat) (chunks : Array Nat) (epc : UInt64)
+    (dec : Veil.IteratedProd (doms.map DecidableEq))
+    (fa : Veil.FieldUpdatePat doms) (v v0 : Veil.CanonicalField doms V) (p : PackedK)
+    (hvalid : validChunked chunks epc fd.card c.width = true)
+    (hinb : chunksInBounds chunks K = true) (hsz : p.words.size = K) :
+    packedSetChunked (doms := doms) (V := V) chunks epc fa v
+      (packedSetChunked (doms := doms) (V := V) chunks epc (allNonePat doms) v0 p) =
+    packedSetChunked (doms := doms) (V := V) chunks epc (allNonePat doms) (v0.set dec fa v) p := by
+  unfold packedSetChunked
+  apply FinDomain.set_allNone_absorb (fun st : PackedK => st.words.size = K) _ dec fa v v0 p
+  · intro idx hidx val st hst
+    have u := unpackChunkIdx hvalid hidx
+    have h2 := List.all_eq_true.mp hinb (idx / epc.toNat) (List.mem_range.mpr u.hciNat)
+    simp only [decide_eq_true_eq] at h2
+    dsimp only; simp only [u.hciLt, ↓reduceDIte, u.hlocEq]
+    rw [PackedK.modifyWord_size_of_lt _ _ _ (by rw [hst, u.hlane]; exact h2), hst]
+  · intro idx1 idx2 h1 h2 hne v1 v2 st hst
+    have u1 := unpackChunkIdx hvalid h1
+    have u2 := unpackChunkIdx hvalid h2
+    have hb1 := List.all_eq_true.mp hinb (idx1 / epc.toNat) (List.mem_range.mpr u1.hciNat)
+    have hb2 := List.all_eq_true.mp hinb (idx2 / epc.toNat) (List.mem_range.mpr u2.hciNat)
+    simp only [decide_eq_true_eq] at hb1 hb2
+    have hl1 : ((chunks[idx1 / epc.toNat]!.toUInt64 >>> 6).toUSize).toNat < st.words.size := by rw [hst, u1.hlane]; exact hb1
+    have hl2 : ((chunks[idx2 / epc.toNat]!.toUInt64 >>> 6).toUSize).toNat < st.words.size := by rw [hst, u2.hlane]; exact hb2
+    dsimp only; simp only [u1.hciLt, u2.hciLt, ↓reduceDIte, u1.hlocEq, u2.hlocEq, u1.hmodU, u2.hmodU]
+    by_cases hl : (chunks[idx1 / epc.toNat]!.toUInt64 >>> 6).toUSize =
+                  (chunks[idx2 / epc.toNat]!.toUInt64 >>> 6).toUSize
+    · rw [hl, PackedK.modifyWord_modifyWord_same st _ _ _ hl2, PackedK.modifyWord_modifyWord_same st _ _ _ hl2]
+      congr 1; funext w
+      exact BitCodec.setAt_setAt_comm w _ _ v2 v1 u2.hfitEl u1.hfitEl
+        (Or.symm (chunkIdx_disjoint_bits u1 u2 hne hl))
+    · exact PackedK.modifyWord_modifyWord_comm st _ _ _ _ hl2 hl1 (Ne.symm hl)
+  · intro idx hidx v1 v2 st hst
+    have u := unpackChunkIdx hvalid hidx
+    have hb := List.all_eq_true.mp hinb (idx / epc.toNat) (List.mem_range.mpr u.hciNat)
+    simp only [decide_eq_true_eq] at hb
+    have hl : ((chunks[idx / epc.toNat]!.toUInt64 >>> 6).toUSize).toNat < st.words.size := by rw [hst, u.hlane]; exact hb
+    dsimp only; simp only [u.hciLt, ↓reduceDIte, u.hlocEq, u.hmodU]
+    rw [PackedK.modifyWord_modifyWord_same st _ _ _ hl]
+    congr 1; funext w
+    exact BitCodec.setAt_setAt_same w _ v1 v2 u.hfitEl
+  · exact hsz
+
+private theorem chunksInBounds_chunks2 {lane0 lane1 : USize} {off0 off1 epc : UInt64}
+    {card w K : Nat} (hvalid : validChunked2 lane0 lane1 off0 off1 epc card w = true)
+    (hl0 : lane0.toNat < K) (hl1 : lane1.toNat < K) :
+    chunksInBounds (chunks2 lane0 lane1 off0 off1) K = true := by
+  unfold validChunked2 at hvalid
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hb0, hb1⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hfit0⟩, hfit1⟩, _⟩ := hvalid
+  have ⟨_, hp0L, _⟩ := packLoc_unpack hb0 (by omega : off0.toNat < 64)
+  have ⟨_, hp1L, _⟩ := packLoc_unpack hb1 (by omega : off1.toNat < 64)
+  unfold chunksInBounds chunks2
+  simp [List.range_succ, hp0L, hp1L, hl0, hl1]
+
 theorem packedSetChunked2_words_size {doms : List Type} {V : Type}
     [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
     (K : Nat) (lane0 lane1 : USize) (off0 off1 epc : UInt64)
@@ -1859,56 +1917,12 @@ theorem packedSetChunked2_isChunkWriter {doms : List Type} {V : Type}
       [(lane0.toNat, off0.toNat, epc.toNat * c.width),
        (lane1.toNat, off1.toNat, (fd.card - epc.toNat) * c.width)] K
       (packedSetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc fa v) := by
-  unfold validChunked2 at hvalid
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
-  obtain ⟨⟨⟨⟨⟨⟨⟨hwPos, hepcPos⟩, hepcLe⟩, hcardLe⟩, hcard32⟩, hfit0⟩, hfit1⟩, _⟩ := hvalid
-  let cs := [(lane0.toNat, off0.toNat, epc.toNat * c.width),
-             (lane1.toNat, off1.toNat, (fd.card - epc.toNat) * c.width)]
   have hfn : packedSetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc fa v =
-      fd.setFrom (fun idx val p' =>
-        let i := idx.toUInt64
-        if i < epc then p'.modifyWord lane0 fun w => BitCodec.setAt (α := V) w (off0 + i * c.width.toUInt64) val
-        else p'.modifyWord lane1 fun w => BitCodec.setAt (α := V) w (off1 + (i - epc) * c.width.toUInt64) val)
-      0 fa v := by
-    funext p; unfold packedSetChunked2; rw [lfd.set_eq_setFrom_zero]
-  rw [hfn]
-  apply lfd.setFrom_writer (IsChunkWriter cs K) (IsChunkWriter.id cs K) (fun _ _ => IsChunkWriter.comp)
-  intro idx _ hhi val
-  have hidx : idx < fd.card := by simpa using hhi
-  have hi64 : idx < 2 ^ 64 := by omega
-  have hiNat : idx.toUInt64.toNat = idx := toUInt64_toNat_of_lt64 hi64
-  by_cases hlt : idx.toUInt64 < epc
-  · have hltNat : idx < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hiNat] using hlt
-    have hmul : (idx + 1) * c.width ≤ epc.toNat * c.width := Nat.mul_le_mul_right c.width hltNat
-    have ho := elem_off_toNat_pos off0 idx c.width hwPos (by omega)
-    have heq : (fun p' : PackedK =>
-        if idx.toUInt64 < epc then p'.modifyWord lane0 fun w => BitCodec.setAt (α := V) w (off0 + idx.toUInt64 * c.width.toUInt64) val
-        else p'.modifyWord lane1 fun w => BitCodec.setAt (α := V) w (off1 + (idx.toUInt64 - epc) * c.width.toUInt64) val) =
-        fun p' => p'.modifyWord lane0 fun w => BitCodec.setAt (α := V) w (off0 + idx.toUInt64 * c.width.toUInt64) val := by
-      funext p'; simp [hlt]
-    rw [heq]
-    refine IsChunkWriter.ofWordWriter hK lane0 off0.toNat (off0.toNat + epc.toNat * c.width) _ hl0
-      ⟨(lane0.toNat, off0.toNat, epc.toNat * c.width), List.mem_cons_self, rfl, Nat.le_refl _, Nat.le_refl _⟩
-      (IsWordWriter.setAt _ val (by rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega)
-        (by rw [ho]; omega) (by rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega))
-  · have hgeNat : epc.toNat ≤ idx := by
-      have : ¬ idx < epc.toNat := fun h => hlt (by simpa [UInt64.lt_iff_toNat_lt, hiNat] using h); omega
-    have hsub : (idx.toUInt64 - epc) = (idx - epc.toNat).toUInt64 := by
-      apply UInt64.toNat_inj.mp; rw [elem_sub_epc_toNat idx epc hgeNat hi64, toUInt64_toNat_of_lt64 (by omega)]
-    have hmul : (idx - epc.toNat + 1) * c.width ≤ (fd.card - epc.toNat) * c.width :=
-      Nat.mul_le_mul_right c.width (by omega)
-    have ho := elem_off_toNat_pos off1 (idx - epc.toNat) c.width hwPos (by omega)
-    have heq : (fun p' : PackedK =>
-        if idx.toUInt64 < epc then p'.modifyWord lane0 fun w => BitCodec.setAt (α := V) w (off0 + idx.toUInt64 * c.width.toUInt64) val
-        else p'.modifyWord lane1 fun w => BitCodec.setAt (α := V) w (off1 + (idx.toUInt64 - epc) * c.width.toUInt64) val) =
-        fun p' => p'.modifyWord lane1 fun w => BitCodec.setAt (α := V) w (off1 + (idx - epc.toNat).toUInt64 * c.width.toUInt64) val := by
-      funext p'; simp [hlt, hsub]
-    rw [heq]
-    refine IsChunkWriter.ofWordWriter hK lane1 off1.toNat (off1.toNat + (fd.card - epc.toNat) * c.width) _ hl1
-      ⟨(lane1.toNat, off1.toNat, (fd.card - epc.toNat) * c.width),
-        List.mem_cons_of_mem _ List.mem_cons_self, rfl, Nat.le_refl _, Nat.le_refl _⟩
-      (IsWordWriter.setAt _ val (by rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega)
-        (by rw [ho]; omega) (by rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega))
+      packedSetChunked (doms := doms) (V := V) (chunks2 lane0 lane1 off0 off1) epc fa v :=
+    funext fun p => packedSetChunked2_eq_packedSetChunked _ _ _ _ _ _ _ p hvalid
+  rw [hfn, ← chunkEntries_chunks2 hvalid]
+  exact packedSetChunked_isChunkWriter K _ epc fa v hK
+    (validChunked2_imp_validChunked hvalid) (chunksInBounds_chunks2 hvalid hl0 hl1)
 
 theorem packedSetChunked2_allNone_absorb {doms : List Type} {V : Type}
     [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
@@ -1920,363 +1934,10 @@ theorem packedSetChunked2_allNone_absorb {doms : List Type} {V : Type}
     packedSetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc fa v
       (packedSetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc (allNonePat doms) v0 p) =
     packedSetChunked2 (doms := doms) (V := V) lane0 lane1 off0 off1 epc (allNonePat doms) (v0.set dec fa v) p := by
-  unfold validChunked2 at hvalid
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
-  obtain ⟨⟨⟨⟨⟨⟨⟨hwPos, hepcPos⟩, hepcLe⟩, hcardLe⟩, hcard32⟩, hfit0⟩, hfit1⟩, hdisjC⟩ := hvalid
-  have hdisjP := chunkDisjoint_prop hdisjC
-  unfold packedSetChunked2
-  apply FinDomain.set_allNone_absorb (fun st : PackedK => st.words.size = K) _ dec fa v v0 p
-  · intro idx _ val st hst; dsimp only
-    split <;> rw [PackedK.modifyWord_size_of_lt _ _ _ (hst.symm ▸ ‹_›), hst]
-  · intro idx1 idx2 h1 h2 hne v1 v2 st hst
-    have hi164 : idx1 < 2 ^ 64 := by omega
-    have hi264 : idx2 < 2 ^ 64 := by omega
-    have hi1Nat : idx1.toUInt64.toNat = idx1 := toUInt64_toNat_of_lt64 hi164
-    have hi2Nat : idx2.toUInt64.toNat = idx2 := toUInt64_toNat_of_lt64 hi264
-    dsimp only
-    by_cases hlt1 : idx1.toUInt64 < epc <;> by_cases hlt2 : idx2.toUInt64 < epc
-    · simp only [hlt1, hlt2, ↓reduceIte]
-      have h1lt : idx1 < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hi1Nat] using hlt1
-      have h2lt : idx2 < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hi2Nat] using hlt2
-      have hm1 : (idx1 + 1) * c.width ≤ epc.toNat * c.width := Nat.mul_le_mul_right c.width h1lt
-      have hm2 : (idx2 + 1) * c.width ≤ epc.toNat * c.width := Nat.mul_le_mul_right c.width h2lt
-      have ho1 := elem_off_toNat_pos off0 idx1 c.width hwPos (by omega)
-      have ho2 := elem_off_toNat_pos off0 idx2 c.width hwPos (by omega)
-      rw [PackedK.modifyWord_modifyWord_same st lane0 _ _ (hst.symm ▸ hl0),
-          PackedK.modifyWord_modifyWord_same st lane0 _ _ (hst.symm ▸ hl0)]
-      congr 1; funext w
-      apply BitCodec.setAt_setAt_comm w _ _ v2 v1
-        (by rw [ho2]; rw [Nat.add_mul, Nat.one_mul] at hm2; omega)
-        (by rw [ho1]; rw [Nat.add_mul, Nat.one_mul] at hm1; omega)
-      rw [ho1, ho2]
-      rcases Nat.lt_or_gt_of_ne hne with hlt | hgt
-      · right; have := Nat.mul_le_mul_right c.width (show idx1 + 1 ≤ idx2 by omega); rw [Nat.add_mul, Nat.one_mul] at this; omega
-      · left; have := Nat.mul_le_mul_right c.width (show idx2 + 1 ≤ idx1 by omega); rw [Nat.add_mul, Nat.one_mul] at this; omega
-    · simp only [hlt1, hlt2, ↓reduceIte]
-      have h1lt : idx1 < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hi1Nat] using hlt1
-      have h2ge : epc.toNat ≤ idx2 := by
-        have : ¬ idx2 < epc.toNat := fun h => hlt2 (by simpa [UInt64.lt_iff_toNat_lt, hi2Nat] using h); omega
-      have hsub2 : (idx2.toUInt64 - epc) = (idx2 - epc.toNat).toUInt64 := by
-        apply UInt64.toNat_inj.mp; rw [elem_sub_epc_toNat idx2 epc h2ge hi264, toUInt64_toNat_of_lt64 (by omega)]
-      by_cases hl : lane0 = lane1
-      · subst hl
-        rw [PackedK.modifyWord_modifyWord_same st lane0 _ _ (hst.symm ▸ hl0),
-            PackedK.modifyWord_modifyWord_same st lane0 _ _ (hst.symm ▸ hl0), hsub2]
-        congr 1; funext w
-        have hm1 : (idx1 + 1) * c.width ≤ epc.toNat * c.width := Nat.mul_le_mul_right c.width h1lt
-        have hm2 : (idx2 - epc.toNat + 1) * c.width ≤ (fd.card - epc.toNat) * c.width := Nat.mul_le_mul_right c.width (by omega)
-        have ho1 := elem_off_toNat_pos off0 idx1 c.width hwPos (by omega)
-        have ho2 := elem_off_toNat_pos off1 (idx2 - epc.toNat) c.width hwPos (by omega)
-        apply BitCodec.setAt_setAt_comm w _ _ v2 v1
-          (by rw [ho2]; rw [Nat.add_mul, Nat.one_mul] at hm2; omega)
-          (by rw [ho1]; rw [Nat.add_mul, Nat.one_mul] at hm1; omega)
-        rw [ho1, ho2]; rw [Nat.add_mul, Nat.one_mul] at hm1 hm2; dsimp only at hdisjP
-        rcases hdisjP with hneL | hlo | hhi
-        · exact absurd rfl hneL
-        · right; omega
-        · left; omega
-      · exact PackedK.modifyWord_modifyWord_comm st lane1 lane0 _ _ (hst.symm ▸ hl1) (hst.symm ▸ hl0) (Ne.symm hl)
-    · simp only [hlt1, hlt2, ↓reduceIte]
-      have h1ge : epc.toNat ≤ idx1 := by
-        have : ¬ idx1 < epc.toNat := fun h => hlt1 (by simpa [UInt64.lt_iff_toNat_lt, hi1Nat] using h); omega
-      have h2lt : idx2 < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hi2Nat] using hlt2
-      have hsub1 : (idx1.toUInt64 - epc) = (idx1 - epc.toNat).toUInt64 := by
-        apply UInt64.toNat_inj.mp; rw [elem_sub_epc_toNat idx1 epc h1ge hi164, toUInt64_toNat_of_lt64 (by omega)]
-      by_cases hl : lane0 = lane1
-      · subst hl
-        rw [PackedK.modifyWord_modifyWord_same st lane0 _ _ (hst.symm ▸ hl0),
-            PackedK.modifyWord_modifyWord_same st lane0 _ _ (hst.symm ▸ hl0), hsub1]
-        congr 1; funext w
-        have hm1 : (idx1 - epc.toNat + 1) * c.width ≤ (fd.card - epc.toNat) * c.width := Nat.mul_le_mul_right c.width (by omega)
-        have hm2 : (idx2 + 1) * c.width ≤ epc.toNat * c.width := Nat.mul_le_mul_right c.width h2lt
-        have ho1 := elem_off_toNat_pos off1 (idx1 - epc.toNat) c.width hwPos (by omega)
-        have ho2 := elem_off_toNat_pos off0 idx2 c.width hwPos (by omega)
-        apply BitCodec.setAt_setAt_comm w _ _ v2 v1
-          (by rw [ho2]; rw [Nat.add_mul, Nat.one_mul] at hm2; omega)
-          (by rw [ho1]; rw [Nat.add_mul, Nat.one_mul] at hm1; omega)
-        rw [ho1, ho2]; rw [Nat.add_mul, Nat.one_mul] at hm1 hm2; dsimp only at hdisjP
-        rcases hdisjP with hneL | hlo | hhi
-        · exact absurd rfl hneL
-        · left; omega
-        · right; omega
-      · exact PackedK.modifyWord_modifyWord_comm st lane0 lane1 _ _ (hst.symm ▸ hl0) (hst.symm ▸ hl1) hl
-    · simp only [hlt1, hlt2, ↓reduceIte]
-      have h1ge : epc.toNat ≤ idx1 := by
-        have : ¬ idx1 < epc.toNat := fun h => hlt1 (by simpa [UInt64.lt_iff_toNat_lt, hi1Nat] using h); omega
-      have h2ge : epc.toNat ≤ idx2 := by
-        have : ¬ idx2 < epc.toNat := fun h => hlt2 (by simpa [UInt64.lt_iff_toNat_lt, hi2Nat] using h); omega
-      have hsub1 : (idx1.toUInt64 - epc) = (idx1 - epc.toNat).toUInt64 := by
-        apply UInt64.toNat_inj.mp; rw [elem_sub_epc_toNat idx1 epc h1ge hi164, toUInt64_toNat_of_lt64 (by omega)]
-      have hsub2 : (idx2.toUInt64 - epc) = (idx2 - epc.toNat).toUInt64 := by
-        apply UInt64.toNat_inj.mp; rw [elem_sub_epc_toNat idx2 epc h2ge hi264, toUInt64_toNat_of_lt64 (by omega)]
-      rw [PackedK.modifyWord_modifyWord_same st lane1 _ _ (hst.symm ▸ hl1),
-          PackedK.modifyWord_modifyWord_same st lane1 _ _ (hst.symm ▸ hl1), hsub1, hsub2]
-      congr 1; funext w
-      have hm1 : (idx1 - epc.toNat + 1) * c.width ≤ (fd.card - epc.toNat) * c.width := Nat.mul_le_mul_right c.width (by omega)
-      have hm2 : (idx2 - epc.toNat + 1) * c.width ≤ (fd.card - epc.toNat) * c.width := Nat.mul_le_mul_right c.width (by omega)
-      have ho1 := elem_off_toNat_pos off1 (idx1 - epc.toNat) c.width hwPos (by omega)
-      have ho2 := elem_off_toNat_pos off1 (idx2 - epc.toNat) c.width hwPos (by omega)
-      apply BitCodec.setAt_setAt_comm w _ _ v2 v1
-        (by rw [ho2]; rw [Nat.add_mul, Nat.one_mul] at hm2; omega)
-        (by rw [ho1]; rw [Nat.add_mul, Nat.one_mul] at hm1; omega)
-      rw [ho1, ho2]
-      rcases Nat.lt_or_gt_of_ne hne with hlt | hgt
-      · right; have := Nat.mul_le_mul_right c.width (show idx1 - epc.toNat + 1 ≤ idx2 - epc.toNat by omega); rw [Nat.add_mul, Nat.one_mul] at this; omega
-      · left; have := Nat.mul_le_mul_right c.width (show idx2 - epc.toNat + 1 ≤ idx1 - epc.toNat by omega); rw [Nat.add_mul, Nat.one_mul] at this; omega
-  · intro idx hidx v1 v2 st hst
-    have hi64 : idx < 2 ^ 64 := by omega
-    have hiNat : idx.toUInt64.toNat = idx := toUInt64_toNat_of_lt64 hi64
-    dsimp only
-    by_cases hlt : idx.toUInt64 < epc
-    · simp only [hlt, ↓reduceIte]
-      have hltNat : idx < epc.toNat := by simpa [UInt64.lt_iff_toNat_lt, hiNat] using hlt
-      have hm : (idx + 1) * c.width ≤ epc.toNat * c.width := Nat.mul_le_mul_right c.width hltNat
-      have ho := elem_off_toNat_pos off0 idx c.width hwPos (by omega)
-      rw [PackedK.modifyWord_modifyWord_same st lane0 _ _ (hst.symm ▸ hl0)]
-      congr 1; funext w
-      exact BitCodec.setAt_setAt_same w _ v1 v2 (by rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hm; omega)
-    · simp only [hlt, ↓reduceIte]
-      have hgeNat : epc.toNat ≤ idx := by
-        have : ¬ idx < epc.toNat := fun h => hlt (by simpa [UInt64.lt_iff_toNat_lt, hiNat] using h); omega
-      have hsub : (idx.toUInt64 - epc) = (idx - epc.toNat).toUInt64 := by
-        apply UInt64.toNat_inj.mp; rw [elem_sub_epc_toNat idx epc hgeNat hi64, toUInt64_toNat_of_lt64 (by omega)]
-      have hm : (idx - epc.toNat + 1) * c.width ≤ (fd.card - epc.toNat) * c.width := Nat.mul_le_mul_right c.width (by omega)
-      have ho := elem_off_toNat_pos off1 (idx - epc.toNat) c.width hwPos (by omega)
-      rw [PackedK.modifyWord_modifyWord_same st lane1 _ _ (hst.symm ▸ hl1), hsub]
-      congr 1; funext w
-      exact BitCodec.setAt_setAt_same w _ v1 v2 (by rw [ho]; rw [Nat.add_mul, Nat.one_mul] at hm; omega)
-  · exact hsz
-
-def chunksInBounds (chunks : Array Nat) (K : Nat) : Bool :=
-  (List.range chunks.size).all fun ci => (chunks[ci]! >>> 6) < K
-
-theorem packedSetChunked_words_size {doms : List Type} {V : Type}
-    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
-    (K : Nat) (chunks : Array Nat) (epc : UInt64)
-    (fa : Veil.FieldUpdatePat doms) (v : Veil.CanonicalField doms V) (p : PackedK)
-    (hvalid : validChunked chunks epc fd.card c.width = true)
-    (hinb : chunksInBounds chunks K = true) (hsz : p.words.size = K) :
-    (packedSetChunked (doms := doms) (V := V) chunks epc fa v p).words.size = K := by
-  unfold validChunked at hvalid
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
-  obtain ⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, _⟩, hall⟩ := hvalid
-  unfold packedSetChunked
-  rw [lfd.set_eq_setFrom_zero]
-  apply lfd.setFrom_preserves (fun p' => p'.words.size = K) _ 0 fa v p _ hsz
-  intro idx _ _ val p' hp'
-  dsimp only
-  split
-  · rename_i hci
-    have hciMem := List.mem_range.mpr hci
-    have h1 := List.all_eq_true.mp hall _ hciMem
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at h1
-    have h2 := List.all_eq_true.mp hinb _ hciMem
-    simp only [decide_eq_true_eq] at h2
-    have hlocEq : chunks.uget (idx.toUInt64 / epc).toUSize hci = chunks[(idx.toUInt64 / epc).toUSize.toNat]! := by
-      rw [Array.uget, getElem!_pos chunks ((idx.toUInt64 / epc).toUSize).toNat hci]
-    rw [hlocEq, PackedK.modifyWord_size_of_lt _ _ _ (by rw [hp', loc_unpack_lane h1.1.1.1]; exact h2), hp']
-  · exact hp'
-
-theorem packedSetChunked_isChunkWriter {doms : List Type} {V : Type}
-    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
-    (K : Nat) (chunks : Array Nat) (epc : UInt64)
-    (fa : Veil.FieldUpdatePat doms) (v : Veil.CanonicalField doms V)
-    (hK : K < 2 ^ 32)
-    (hvalid : validChunked chunks epc fd.card c.width = true)
-    (hinb : chunksInBounds chunks K = true) :
-    IsChunkWriter (chunkEntries chunks epc.toNat fd.card c.width) K
-      (packedSetChunked (doms := doms) (V := V) chunks epc fa v) := by
-  unfold validChunked at hvalid
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
-  obtain ⟨⟨⟨⟨⟨hwPos, hepcPos⟩, hcardLe⟩, hcard32⟩, hch32⟩, hall⟩ := hvalid
-  let cs := chunkEntries chunks epc.toNat fd.card c.width
-  have hfn : packedSetChunked (doms := doms) (V := V) chunks epc fa v =
-      fd.setFrom (fun idx val p' =>
-        let i := idx.toUInt64
-        let ci := (i / epc).toUSize
-        if h : ci.toNat < chunks.size then
-          let loc := (chunks.uget ci h).toUInt64
-          let off := (loc &&& 63) + (i % epc) * c.width.toUInt64
-          p'.modifyWord (loc >>> 6).toUSize fun w => BitCodec.setAt (α := V) w off val
-        else p') 0 fa v := by
-    funext p; unfold packedSetChunked; rw [lfd.set_eq_setFrom_zero]
-  rw [hfn]
-  apply lfd.setFrom_writer (IsChunkWriter cs K) (IsChunkWriter.id cs K) (fun _ _ => IsChunkWriter.comp)
-  intro idx _ hhi val
-  have hidx : idx < fd.card := by simpa using hhi
-  have ⟨hdiv, hmod⟩ := chunk_div_mod (epc := epc) (by omega : idx < 2 ^ 32)
-  have hciNat : idx / epc.toNat < chunks.size := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
-  have hciLt : ((idx.toUInt64 / epc).toUSize).toNat < chunks.size := by rwa [hdiv]
-  have h1 := List.all_eq_true.mp hall (idx / epc.toNat) (List.mem_range.mpr hciNat)
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at h1
-  have h2 := List.all_eq_true.mp hinb (idx / epc.toNat) (List.mem_range.mpr hciNat)
-  simp only [decide_eq_true_eq] at h2
-  have hlocEq : chunks.uget (idx.toUInt64 / epc).toUSize hciLt = chunks[idx / epc.toNat]! := by
-    simp only [Array.uget, hdiv, getElem!_pos chunks (idx / epc.toNat) hciNat]
-  have hremLt := rem_lt_min_epc hepcPos hidx
-  have hmul : (idx % epc.toNat + 1) * c.width ≤ Nat.min epc.toNat (fd.card - (idx / epc.toNat) * epc.toNat) * c.width :=
-    Nat.mul_le_mul_right c.width hremLt
-  have hmodU : (idx.toUInt64 % epc) = (idx % epc.toNat).toUInt64 := by
-    have hlt64 : idx % epc.toNat < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.mod_le _ _) (by omega)
-    apply UInt64.toNat_inj.mp; rw [hmod, toUInt64_toNat_of_lt64 hlt64]
-  have ho := elem_off_toNat_pos (chunks[idx / epc.toNat]!.toUInt64 &&& 63) (idx % epc.toNat) c.width hwPos
-    (by rw [loc_unpack_off h1.1.1.1]; omega)
-  have heq : (fun p' : PackedK =>
-      let i := idx.toUInt64; let ci := (i / epc).toUSize
-      if h : ci.toNat < chunks.size then
-        let loc := (chunks.uget ci h).toUInt64
-        let off := (loc &&& 63) + (i % epc) * c.width.toUInt64
-        p'.modifyWord (loc >>> 6).toUSize fun w => BitCodec.setAt (α := V) w off val
-      else p') =
-      fun p' => p'.modifyWord (chunks[idx / epc.toNat]!.toUInt64 >>> 6).toUSize fun w =>
-        BitCodec.setAt (α := V) w ((chunks[idx / epc.toNat]!.toUInt64 &&& 63) + (idx % epc.toNat).toUInt64 * c.width.toUInt64) val := by
-    funext p'; simp only [hciLt, ↓reduceDIte, hlocEq, hmodU]
-  rw [heq]
-  refine IsChunkWriter.ofWordWriter hK (chunks[idx / epc.toNat]!.toUInt64 >>> 6).toUSize
-    (chunks[idx / epc.toNat]! &&& 63)
-    ((chunks[idx / epc.toNat]! &&& 63) + Nat.min epc.toNat (fd.card - (idx / epc.toNat) * epc.toNat) * c.width) _
-    (by rw [loc_unpack_lane h1.1.1.1]; exact h2)
-    ⟨(chunks[idx / epc.toNat]! >>> 6, chunks[idx / epc.toNat]! &&& 63,
-      Nat.min epc.toNat (fd.card - (idx / epc.toNat) * epc.toNat) * c.width),
-      List.mem_map.mpr ⟨idx / epc.toNat, List.mem_range.mpr hciNat, rfl⟩,
-      (loc_unpack_lane h1.1.1.1).symm, Nat.le_refl _, Nat.le_refl _⟩
-    (IsWordWriter.setAt _ val
-      (by rw [ho, loc_unpack_off h1.1.1.1]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega)
-      (by rw [ho, loc_unpack_off h1.1.1.1]; omega)
-      (by rw [ho, loc_unpack_off h1.1.1.1]; rw [Nat.add_mul, Nat.one_mul] at hmul; omega))
-
-theorem packedSetChunked_allNone_absorb {doms : List Type} {V : Type}
-    [fd : FinDomain doms] [lfd : LawfulFinDomain doms] [c : BitCodec V]
-    (K : Nat) (chunks : Array Nat) (epc : UInt64)
-    (dec : Veil.IteratedProd (doms.map DecidableEq))
-    (fa : Veil.FieldUpdatePat doms) (v v0 : Veil.CanonicalField doms V) (p : PackedK)
-    (hvalid : validChunked chunks epc fd.card c.width = true)
-    (hinb : chunksInBounds chunks K = true) (hsz : p.words.size = K) :
-    packedSetChunked (doms := doms) (V := V) chunks epc fa v
-      (packedSetChunked (doms := doms) (V := V) chunks epc (allNonePat doms) v0 p) =
-    packedSetChunked (doms := doms) (V := V) chunks epc (allNonePat doms) (v0.set dec fa v) p := by
-  unfold validChunked at hvalid
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
-  obtain ⟨⟨⟨⟨⟨hwPos, hepcPos⟩, hcardLe⟩, hcard32⟩, hch32⟩, hall⟩ := hvalid
-  have hciProp : ∀ ci, ci < chunks.size →
-      let loc := chunks[ci]!
-      loc < 2 ^ 32 ∧ (loc >>> 6) < K ∧
-      (loc &&& 63) + Nat.min epc.toNat (fd.card - ci * epc.toNat) * c.width ≤ 62 ∧
-      ∀ cj, cj < chunks.size → ci ≠ cj →
-        chunkDisjoint (loc >>> 6, loc &&& 63, Nat.min epc.toNat (fd.card - ci * epc.toNat) * c.width)
-          (chunks[cj]! >>> 6, chunks[cj]! &&& 63, Nat.min epc.toNat (fd.card - cj * epc.toNat) * c.width) = true := by
-    intro ci hci
-    have h1 := List.all_eq_true.mp hall ci (List.mem_range.mpr hci)
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at h1
-    have h2 := List.all_eq_true.mp hinb ci (List.mem_range.mpr hci)
-    simp only [decide_eq_true_eq] at h2
-    refine ⟨h1.1.1.1, h2, h1.1.2, fun cj hcj hne => ?_⟩
-    have h3 := List.all_eq_true.mp h1.2 cj (List.mem_range.mpr hcj)
-    simp only [Bool.or_eq_true, beq_iff_eq] at h3
-    exact h3.resolve_left hne
-  unfold packedSetChunked
-  apply FinDomain.set_allNone_absorb (fun st : PackedK => st.words.size = K) _ dec fa v v0 p
-  · intro idx hidx val st hst; dsimp only
-    have ⟨hdiv, _⟩ := chunk_div_mod (epc := epc) (by omega : idx < 2 ^ 32)
-    have hciNat : idx / epc.toNat < chunks.size := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
-    have hciLt : ((idx.toUInt64 / epc).toUSize).toNat < chunks.size := by rwa [hdiv]
-    have hci := hciProp (idx / epc.toNat) hciNat
-    have hlocEq : chunks.uget (idx.toUInt64 / epc).toUSize hciLt = chunks[idx / epc.toNat]! := by
-      simp only [Array.uget, hdiv, getElem!_pos chunks (idx / epc.toNat) hciNat]
-    simp only [hciLt, ↓reduceDIte, hlocEq]
-    rw [PackedK.modifyWord_size_of_lt _ _ _ (by rw [hst, loc_unpack_lane hci.1]; exact hci.2.1), hst]
-  · intro idx1 idx2 h1 h2 hne v1 v2 st hst
-    have ⟨hdiv1, hmod1⟩ := chunk_div_mod (epc := epc) (by omega : idx1 < 2 ^ 32)
-    have ⟨hdiv2, hmod2⟩ := chunk_div_mod (epc := epc) (by omega : idx2 < 2 ^ 32)
-    have hci1Nat : idx1 / epc.toNat < chunks.size := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
-    have hci2Nat : idx2 / epc.toNat < chunks.size := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
-    have hci1Lt : ((idx1.toUInt64 / epc).toUSize).toNat < chunks.size := by rwa [hdiv1]
-    have hci2Lt : ((idx2.toUInt64 / epc).toUSize).toNat < chunks.size := by rwa [hdiv2]
-    have hci1 := hciProp (idx1 / epc.toNat) hci1Nat
-    have hci2 := hciProp (idx2 / epc.toNat) hci2Nat
-    have hloc1 : chunks.uget (idx1.toUInt64 / epc).toUSize hci1Lt = chunks[idx1 / epc.toNat]! := by
-      simp only [Array.uget, hdiv1, getElem!_pos chunks (idx1 / epc.toNat) hci1Nat]
-    have hloc2 : chunks.uget (idx2.toUInt64 / epc).toUSize hci2Lt = chunks[idx2 / epc.toNat]! := by
-      simp only [Array.uget, hdiv2, getElem!_pos chunks (idx2 / epc.toNat) hci2Nat]
-    have hrem1 := rem_lt_min_epc hepcPos h1
-    have hrem2 := rem_lt_min_epc hepcPos h2
-    have hm1 : (idx1 % epc.toNat + 1) * c.width ≤ Nat.min epc.toNat (fd.card - (idx1 / epc.toNat) * epc.toNat) * c.width :=
-      Nat.mul_le_mul_right c.width hrem1
-    have hm2 : (idx2 % epc.toNat + 1) * c.width ≤ Nat.min epc.toNat (fd.card - (idx2 / epc.toNat) * epc.toNat) * c.width :=
-      Nat.mul_le_mul_right c.width hrem2
-    have hmodU1 : (idx1.toUInt64 % epc) = (idx1 % epc.toNat).toUInt64 := by
-      have hlt64 : idx1 % epc.toNat < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.mod_le _ _) (by omega)
-      apply UInt64.toNat_inj.mp; rw [hmod1, toUInt64_toNat_of_lt64 hlt64]
-    have hmodU2 : (idx2.toUInt64 % epc) = (idx2 % epc.toNat).toUInt64 := by
-      have hlt64 : idx2 % epc.toNat < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.mod_le _ _) (by omega)
-      apply UInt64.toNat_inj.mp; rw [hmod2, toUInt64_toNat_of_lt64 hlt64]
-    have ho1 := elem_off_toNat_pos (chunks[idx1 / epc.toNat]!.toUInt64 &&& 63) (idx1 % epc.toNat) c.width hwPos
-      (by rw [loc_unpack_off hci1.1]; omega)
-    have ho2 := elem_off_toNat_pos (chunks[idx2 / epc.toNat]!.toUInt64 &&& 63) (idx2 % epc.toNat) c.width hwPos
-      (by rw [loc_unpack_off hci2.1]; omega)
-    have hl1 : ((chunks[idx1 / epc.toNat]!.toUInt64 >>> 6).toUSize).toNat < st.words.size := by
-      rw [hst, loc_unpack_lane hci1.1]; exact hci1.2.1
-    have hl2 : ((chunks[idx2 / epc.toNat]!.toUInt64 >>> 6).toUSize).toNat < st.words.size := by
-      rw [hst, loc_unpack_lane hci2.1]; exact hci2.2.1
-    dsimp only
-    simp only [hci1Lt, hci2Lt, ↓reduceDIte, hloc1, hloc2, hmodU1, hmodU2]
-    by_cases hsameC : idx1 / epc.toNat = idx2 / epc.toNat
-    · have hneRem : idx1 % epc.toNat ≠ idx2 % epc.toNat := by
-        intro hr
-        have hd1 := Nat.div_add_mod idx1 epc.toNat
-        have hd2 := Nat.div_add_mod idx2 epc.toNat
-        rw [hsameC, hr] at hd1; omega
-      have hlaneEq : (chunks[idx1 / epc.toNat]!.toUInt64 >>> 6).toUSize = (chunks[idx2 / epc.toNat]!.toUInt64 >>> 6).toUSize := by
-        rw [hsameC]
-      rw [hlaneEq, PackedK.modifyWord_modifyWord_same st _ _ _ hl2, PackedK.modifyWord_modifyWord_same st _ _ _ hl2]
-      congr 1; funext w
-      apply BitCodec.setAt_setAt_comm w _ _ v2 v1
-        (by rw [ho2, loc_unpack_off hci2.1]; rw [Nat.add_mul, Nat.one_mul] at hm2; omega)
-        (by rw [ho1, loc_unpack_off hci1.1]; rw [Nat.add_mul, Nat.one_mul] at hm1; omega)
-      rw [ho1, ho2, ← hsameC, loc_unpack_off hci1.1]
-      rcases Nat.lt_or_gt_of_ne hneRem with hlt | hgt
-      · right; have := Nat.mul_le_mul_right c.width (show idx1 % epc.toNat + 1 ≤ idx2 % epc.toNat by omega); rw [Nat.add_mul, Nat.one_mul] at this; omega
-      · left; have := Nat.mul_le_mul_right c.width (show idx2 % epc.toNat + 1 ≤ idx1 % epc.toNat by omega); rw [Nat.add_mul, Nat.one_mul] at this; omega
-    · by_cases hl : (chunks[idx1 / epc.toNat]!.toUInt64 >>> 6).toUSize = (chunks[idx2 / epc.toNat]!.toUInt64 >>> 6).toUSize
-      · rw [hl, PackedK.modifyWord_modifyWord_same st _ _ _ hl2, PackedK.modifyWord_modifyWord_same st _ _ _ hl2]
-        congr 1; funext w
-        have hlaneEq : chunks[idx1 / epc.toNat]! >>> 6 = chunks[idx2 / epc.toNat]! >>> 6 := by
-          have := congrArg USize.toNat hl; rwa [loc_unpack_lane hci1.1, loc_unpack_lane hci2.1] at this
-        have hdisj := chunkDisjoint_prop (hci1.2.2.2 (idx2 / epc.toNat) hci2Nat hsameC)
-        dsimp only at hdisj
-        apply BitCodec.setAt_setAt_comm w _ _ v2 v1
-          (by rw [ho2, loc_unpack_off hci2.1]; rw [Nat.add_mul, Nat.one_mul] at hm2; omega)
-          (by rw [ho1, loc_unpack_off hci1.1]; rw [Nat.add_mul, Nat.one_mul] at hm1; omega)
-        rw [ho1, ho2, loc_unpack_off hci1.1, loc_unpack_off hci2.1]
-        rw [Nat.add_mul, Nat.one_mul] at hm1 hm2
-        rcases hdisj with hneL | hlo | hhi
-        · exact absurd hlaneEq hneL
-        · right; omega
-        · left; omega
-      · exact PackedK.modifyWord_modifyWord_comm st _ _ _ _ hl2 hl1 (Ne.symm hl)
-  · intro idx hidx v1 v2 st hst
-    have ⟨hdiv, hmod⟩ := chunk_div_mod (epc := epc) (by omega : idx < 2 ^ 32)
-    have hciNat : idx / epc.toNat < chunks.size := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
-    have hciLt : ((idx.toUInt64 / epc).toUSize).toNat < chunks.size := by rwa [hdiv]
-    have hci := hciProp (idx / epc.toNat) hciNat
-    have hlocEq : chunks.uget (idx.toUInt64 / epc).toUSize hciLt = chunks[idx / epc.toNat]! := by
-      simp only [Array.uget, hdiv, getElem!_pos chunks (idx / epc.toNat) hciNat]
-    have hremLt := rem_lt_min_epc hepcPos hidx
-    have hm : (idx % epc.toNat + 1) * c.width ≤ Nat.min epc.toNat (fd.card - (idx / epc.toNat) * epc.toNat) * c.width :=
-      Nat.mul_le_mul_right c.width hremLt
-    have hmodU : (idx.toUInt64 % epc) = (idx % epc.toNat).toUInt64 := by
-      have hlt64 : idx % epc.toNat < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.mod_le _ _) (by omega)
-      apply UInt64.toNat_inj.mp; rw [hmod, toUInt64_toNat_of_lt64 hlt64]
-    have ho := elem_off_toNat_pos (chunks[idx / epc.toNat]!.toUInt64 &&& 63) (idx % epc.toNat) c.width hwPos
-      (by rw [loc_unpack_off hci.1]; omega)
-    have hl : ((chunks[idx / epc.toNat]!.toUInt64 >>> 6).toUSize).toNat < st.words.size := by
-      rw [hst, loc_unpack_lane hci.1]; exact hci.2.1
-    dsimp only
-    simp only [hciLt, ↓reduceDIte, hlocEq, hmodU]
-    rw [PackedK.modifyWord_modifyWord_same st _ _ _ hl]
-    congr 1; funext w
-    exact BitCodec.setAt_setAt_same w _ v1 v2
-      (by rw [ho, loc_unpack_off hci.1]; rw [Nat.add_mul, Nat.one_mul] at hm; omega)
-  · exact hsz
+  rw [packedSetChunked2_eq_packedSetChunked _ _ _ _ _ _ _ _ hvalid,
+      packedSetChunked2_eq_packedSetChunked _ _ _ _ _ _ _ _ hvalid,
+      packedSetChunked2_eq_packedSetChunked _ _ _ _ _ _ _ _ hvalid]
+  exact packedSetChunked_allNone_absorb K _ epc dec fa v v0 p
+    (validChunked2_imp_validChunked hvalid) (chunksInBounds_chunks2 hvalid hl0 hl1) hsz
 
 end Veil.ModelChecker.Packed

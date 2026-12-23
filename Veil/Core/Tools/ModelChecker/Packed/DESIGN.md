@@ -26,7 +26,7 @@ fields, `Option α`, and nested finite-set codomains (`BitVecAsFinset`, `ArrayAs
 ### Kernel-Proved (Strictly `[propext, Classical.choice, Quot.sound]`, 0 `sorry`, 0 `unsafe`, 0 `@[implemented_by]`, 0 `native_decide`)
 1. **`Word.lean` slice & lane-update laws:** `PackedK.getWord_modifyWord_same`, `getWord_modifyWord_other`,
    `modifyWord_size_of_lt`, `ValidWords`, `zero_validWords`, `modifyWord_validWords`,
-   `modifyWord_modifyWord_{same,comm}`, `ext_of_valid`, `hashSlice_congr`,
+   `modifyWord_modifyWord_{same,comm}`, `ext_of_valid`,
    `hashSlotOccupied_eq_hashSlice`, `copySlice_*`, `pushSlice_*`.
 2. **`BitCodec.lean` lossless codecs & bit-slice read/write laws:** `BitCodec.encode_lt`, `decode_encode`
    for `Bool`, `PUnit`, `FinEncodable`, `prod`, `ofEquiv`, `option` (`BitCodec.option`), and all 4 finite-set
@@ -39,18 +39,16 @@ fields, `Option α`, and nested finite-set codomains (`BitVecAsFinset`, `ArrayAs
    `BitCodec.width == fl.elemBits` and `FinDomain.card == fl.domCard` in the kernel (`by decide`) and emits
    kernel-checked `Veil.LawfulStateAccess Dom Cod PackedK`, `setField_words_size`, `setField_isChunkWriter`,
    `setField_absorb`, and `setField_comm` per packed model.
-4. **`StateAccess.lean`:** `StateAccess.setField_preserves_rel` (observational equivalence `StateAccess.Rel`
-   between any two lawful state representations is preserved by `setField`).
-5. **`FlatSet.lean` hash-set membership specification:** `FlatPackedKSet.empty_wf`, `contains_empty`,
+4. **`FlatSet.lean` hash-set membership specification:** `FlatPackedKSet.empty_wf`, `contains_empty`,
    `insert_wf`, `contains_insert_self`, `contains_insert_of_contains`, `of_contains_insert`.
-6. **End-to-end BFS soundness (`Engine.lean` + `Simulation.lean`):** `runPackedKSeq_sound` proves that
+5. **End-to-end BFS soundness (`Engine.lean` + `Simulation.lean`):** `runPackedKSeq_sound` proves that
    whenever `runPackedKSeq` terminates with `safe = true ∧ capped = false` (guaranteed empty frontier;
    hitting `maxStates`, `maxLevels`, or capacity overflow always sets `capped = true`), **every packed
    state reachable from `initStates` under `expand` satisfies `checkInv`**.
    `PackedKRefinement.safety_of_packed` and `PackedKRefinement.safety_of_enumerable` (via
    `EnumerableTransitionSystem.reachable_equiv_relational`) connect `runPackedKSeq_sound` directly to
    Veil's `EnumerableTransitionSystem.reachable`.
-7. **Auto-emitted per-model `LawfulPackedKModel` + `PackedKRefinement` + `safety_of_packed` (`ProveRefinement.lean`, `BridgeCore.lean`, `Extract.lean`):**
+6. **Auto-emitted per-model `LawfulPackedKModel` + `PackedKRefinement` + `safety_of_packed` (`ProveRefinement.lean`, `BridgeCore.lean`, `Extract.lean`):**
    For every packed model emitted via `#veil_pack_model` or `#model_check`, Lean's kernel automatically checks:
    - `encodePacked_{validWords,words_size}`, `{getField,setField}_encodePacked` (algebraic simulation of `encodePacked`);
    - `initPacked_eq`, `checkInvPacked_eq`, and `nextFoldPacked_eq` (from `streamFoldMultiExec`'s kernel proof,
@@ -63,7 +61,7 @@ fields, `Option α`, and nested finite-set codomains (`BitVecAsFinset`, `ArrayAs
    `German55` K=3, `Tpc32` K=3, `Dining20` K=3, `Dining30` K=5, `BcastByz4`, `PaxosFol3`, `SCP4Wide` K=7/376b,
    `NonZeroDefaultMC`, `OptionFlatPackedMC`) and all 15 `auto_packed_bench` models emit and kernel-check all
    three declarations with `#print axioms` strictly `[propext, Classical.choice, Quot.sound]`.
-8. **Zero IO-loop gap in 1-thread mode (`Runner.lean`):** When `sequential := true` (`parallelCfg := none`),
+7. **Zero IO-loop gap in 1-thread mode (`Runner.lean`):** When `sequential := true` (`parallelCfg := none`),
    `runPackedKForModelCheck` invokes the kernel-proved pure `runPackedKSeq ctx maxStates (initPow2 := 10)`
    directly (after the initial assumption and cancellation check). Combined with the per-model `safety_of_packed`
    theorem, a SAFE uncapped 1-thread `#model_check (sequential := true)` run has **zero unverified semantic gaps**
@@ -89,7 +87,7 @@ fields, `Option α`, and nested finite-set codomains (`BitVecAsFinset`, `ArrayAs
 
 ## Architecture (CoqEAL-Style Refinement)
 
-1. **`Veil.StateAccess` & `LawfulStateAccess`** (`Veil/Frontend/DSL/State/StateAccess.lean`, 75 LOC):
+1. **`Veil.StateAccess` & `LawfulStateAccess`** (`Veil/Frontend/DSL/State/StateAccess.lean`, 45 LOC):
    - Whole-state `getField` / `setField` indexed by a module's `State.Label`.
    - `#gen_state` (`StateTheory.lean`) emits `@[inline, wpSimp, actSimp, nextSimp, invSimp] instStateAccessState` for `State χ` (definitionally equal to `FieldRepresentation.get` / `setSingle`).
    - `DoElab/Context.lean` and `DoElab/Assign.lean` route all Veil action state reads/writes through `Veil.StateAccess.getField` / `setField`.
@@ -117,21 +115,21 @@ fields, `Option α`, and nested finite-set codomains (`BitVecAsFinset`, `ArrayAs
 
 | Area / File | LOC | Role |
 |---|---:|---|
-| `Veil/Core/Tools/ModelChecker/Packed/Word.lean` | 575 | `PackedK`, `ensureLane`, SplitMix64 `hashSlice`, `copySlice`/`pushSlice` + 3-axiom slice/lane/`ValidWords` laws |
+| `Veil/Core/Tools/ModelChecker/Packed/Word.lean` | 559 | `PackedK`, `ensureLane`, SplitMix64 `hashSlice`, `copySlice`/`pushSlice` + 3-axiom slice/lane/`ValidWords` laws |
 | `Veil/Core/Tools/ModelChecker/Packed/FlatSet.lean` | 1,793 | Stride-`K` unboxed `FlatPackedKSet` + 3-axiom membership & WF proofs |
 | `Veil/Core/Tools/ModelChecker/Packed/Engine.lean` | 1,141 | `PackedKModel`, `runPackedKSeq`, `runPackedKSeq_sound`, `runPackedKPar`, `runPackedKIO`, trace recon |
-| `Veil/Core/Tools/ModelChecker/Packed/Simulation.lean` | 1,333 | 3-axiom `PackedKRefinement.safety_of_{packed,enumerable}`, `AllOkSize`/`SimRes` combinators, `mkLawfulPackedKModel`, `mkPackedKRefinement` |
+| `Veil/Core/Tools/ModelChecker/Packed/Simulation.lean` | 835 | 3-axiom `PackedKRefinement.safety_of_{packed,enumerable}`, single-sided `HasOkEq` normalizers + `AllOkSize`/`SimRes` combinators, `mkLawfulPackedKModel`, `mkPackedKRefinement` |
 | `Veil/Core/Tools/ModelChecker/Packed/Runner.lean` | 164 | `#model_check` adapter (direct `runPackedKSeq` for `sequential := true`), `packedResultToNoViolation`, progress/cancel, `Trace`/`TracePicks` decoder |
 | `Veil/Core/Tools/ModelChecker/Packed/BitCodec.lean` | 521 | 3-axiom typed `BitCodec`s (incl. `option`, `prod`, `ofEquiv`, 4 finsets) + slice read/write/comm laws |
-| `Veil/Core/Tools/ModelChecker/Packed/PackedStateAccess.lean` | 2,282 | Arity-generic `FinDomain`, single/chunked accessors + 3-axiom `LawfulStateAccess`, `IsChunkWriter`, size/absorb/comm laws |
+| `Veil/Core/Tools/ModelChecker/Packed/PackedStateAccess.lean` | 1,943 | Arity-generic `FinDomain`, single/2-chunk/N-chunk accessors + 3-axiom `LawfulStateAccess`, `IsChunkWriter`, size/absorb/comm laws (2-chunk laws transported from N-chunk) |
 | `Veil/Core/Tools/ModelChecker/Packed/Layout.lean` | 343 | Meta-only `(toDomain, toCodomain)` layout + wide-field chunking + `cvc5` `QF_LIA` solver |
 | `Veil/Core/Tools/ModelChecker/Packed/DeriveStateAccess.lean` | 499 | `elabCommandChecked`, auto `BitCodec`, kernel width/card check, `StateAccess`, `LawfulStateAccess`, writer/absorb/comm proofs |
-| `Veil/Core/Tools/ModelChecker/Packed/ProveRefinement.lean` | 1,906 | Per-model 3-axiom proof synthesizer (`encodePacked` laws, `LawfulPackedKModel`, `PackedKRefinement`, `safety_of_packed`) |
-| `Veil/Core/Tools/ModelChecker/Packed/BridgeCore.lean` | 875 | Zero-rewrite `.ext` retargeting, Loom extraction, `default` init, kernel-checked emission + per-model proofs |
+| `Veil/Core/Tools/ModelChecker/Packed/ProveRefinement.lean` | 1,578 | Per-model 3-axiom proof synthesizer (`encodePacked` laws, `LawfulPackedKModel`, `PackedKRefinement`, `safety_of_packed`) |
+| `Veil/Core/Tools/ModelChecker/Packed/BridgeCore.lean` | 879 | Zero-rewrite `.ext` retargeting, Loom extraction, `default` init, kernel-checked emission + per-model proofs |
 | `Veil/Core/Tools/ModelChecker/Packed/Bridge.lean` | 45 | `#veil_pack_model` syntax wrapper |
-| **Subtotal `Packed/*.lean`** | **11,477** | **Runtime + full 3-axiom verification & per-model refinement proofs** |
-| Core Veil (`Base`, `DSL`, `Frontend/`) | +507 / -67 | `StateAccess`, `DoElab`, `Extract` deforestation + kernel-proved bind streaming, `#gen_state`, `#model_check` dispatch |
-| Tests & Benchmarks (`VeilTest/`, `Benchmarks/`, `lakefile`) | +2,585 / -2 | `TrustAudit`, `ExtractionSimplifiesFieldRep`, `PackedLayoutTest`, `PackedModelCheckTest`, `AutoPackedBench` |
+| **Subtotal `Packed/*.lean`** | **10,300** | **Runtime + full 3-axiom verification & per-model refinement proofs** |
+| Core Veil (`Base`, `DSL`, `Frontend/`) | +477 / -67 | `StateAccess`, `DoElab`, `Extract` deforestation + kernel-proved bind streaming, `#gen_state`, `#model_check` dispatch |
+| Tests & Benchmarks (`VeilTest/`, `Benchmarks/`, `lakefile`) | +2,690 / -2 | `TrustAudit`, `ExtractionSimplifiesFieldRep`, `PackedLayoutTest`, `PackedModelCheckTest`, `AutoPackedBench` |
 
 ## Verified Benchmarks (Apple Silicon, Unmodified Veil Modules, Zero Manual `BitCodec`)
 
@@ -159,8 +157,8 @@ Verified gates:
 - `VeilTest.TrustAudit`: PASS (0 `implemented_by`, 0 `unsafe`, strictly `[propext, Classical.choice, Quot.sound]`, auditing `PackedK` Seq/Par/IO/Trace/Runner, `FlatPackedKSet` proofs, `runPackedKSeq_sound`, `PackedKRefinement.safety_of_{packed,enumerable}`, `mkLawfulPackedKModel`, `mkPackedKRefinement`, `BitCodec.option` + finsets, `PackedStateAccess` / `IsChunkWriter` / `ValidWords` laws + positive control).
 - `VeilTest.Regression.ExtractionSimplifiesFieldRep`: PASS, 0 warnings (all 24 `#guard_no_field_representation` checks enforce zero leaked `StateAccess.getField`/`setField`/`instStateAccessState` and zero `FieldRepresentation` ops across `Default`, `Array`, `BitVec`, and `CanonicalField`).
 - `VeilTest.PackedLayoutTest`: PASS, 0 warnings.
-- `VeilTest.PackedModelCheckTest`: PASS, 0 warnings (all existing tests + all `[P0]`/`[P1]` regressions + direct 1-thread `runPackedKForModelCheck` contract + kernel-checked `LawfulStateAccess`, `LawfulPackedKModel`, `PackedKRefinement`, and `safety_of_packed` `#print axioms` audits strictly `[propext, Classical.choice, Quot.sound]` across all 13 models: `Tpc3`, `German22`, `Dining5`, `AwsBuggy`, `German55`, `Tpc32`, `Dining20`, `Dining30`, `BcastByz4`, `PaxosFol3`, `SCP4Wide`, `NonZeroDefaultMC`, `OptionFlatPackedMC`).
-- `Examples.TLA.EWD840` & `auto_packed_bench`: all PASS, 0 warnings; zero hot-path regression (3-run medians: `tpc8` 8t `223.6 ms`, `german33` 1M 8t `155.1 ms`, `german55` 1M 8t `254.5 ms`).
+- `VeilTest.PackedModelCheckTest`: PASS, 0 warnings (all existing tests + all `[P0]`/`[P1]`/`[P2]` regressions + non-vacuous 2-state `TwoStatePackedCtx` refinement proof + direct 1-thread `runPackedKForModelCheck` contract + kernel-checked `LawfulStateAccess`, `LawfulPackedKModel`, `PackedKRefinement`, and `safety_of_packed` `#print axioms` audits strictly `[propext, Classical.choice, Quot.sound]` across all 13 models: `Tpc3`, `German22`, `Dining5`, `AwsBuggy`, `German55`, `Tpc32`, `Dining20`, `Dining30`, `BcastByz4`, `PaxosFol3`, `SCP4Wide`, `NonZeroDefaultMC`, `OptionFlatPackedMC`).
+- `Examples.TLA.EWD840` & `auto_packed_bench`: all PASS, 0 warnings; zero hot-path regression (3-run medians: `tpc8` 8t `219.7 ms`, `german33` 1M 8t `148.2 ms`, `german55` 1M 8t `251.6 ms`).
 
 ## Remaining Limitations
 
