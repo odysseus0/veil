@@ -142,7 +142,10 @@ individual pending : nodeSet
 `TSet` provides membership (`∈`, `contains`), `empty`, `isEmpty`, `insert`,
 `remove`, `union`, `diff`, `intersection`, `filter`, `map`, `filterMap`,
 `count`, `ofList`/`toList`, `subsets`, and `TSet.isSubset`. Carriers include
-`Std.ExtTreeSet`, `OrdList`, and `OrdArray`. `TMultiset` (carrier
+`Std.ExtTreeSet`, `OrdList`, `OrdArray`, and `WordSet`. `WordSet` stores a set
+over a `FinEncodable` type as bits, and `#model_check` turns the loops over it in
+the actions into bit operations; use it for a set that guards keep asking about,
+such as the messages sent. `TMultiset` (carrier
 `TMapMultiset`) has the same membership interface and also counts
 multiplicities; use it only when multiplicity matters.
 

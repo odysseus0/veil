@@ -16,6 +16,8 @@ public meta import Veil.Core.UI.Trace.TraceDisplay
 public meta import Veil.Core.Tools.ModelChecker.Concrete.Checker
 public meta import Veil.Core.Tools.ModelChecker.Simulation
 public meta import Veil.Frontend.DSL.Action.Extract
+public import Veil.Frontend.DSL.Module.Util.SetMask
+public meta import Veil.Frontend.DSL.Module.Util.SetMask
 public meta import Veil.Frontend.DSL.Module.Util.Enumeration
 public meta import Veil.Frontend.DSL.Module.Util.Instantiation
 public meta import Veil.Util.Multiprocessing
@@ -652,8 +654,8 @@ private def mkIdentWithModName (em : ExecutableModule) (name : Name) : Ident :=
 simulations do not read them. -/
 private def mkTransitionSystemTerm (em : ExecutableModule) (instSortArgs : Array Term) (th : Ident) :
     CommandElabM Term :=
-  `(letI : $(mkIdent ``LogSwitch) := ⟨false⟩
-    $(mkIdentWithModName em `enumerableTransitionSystem) $instSortArgs* $th)
+  `(veil_masks% (letI : $(mkIdent ``LogSwitch) := ⟨false⟩
+    $(mkIdentWithModName em `enumerableTransitionSystem) $instSortArgs* $th))
 
 /-- The module's `pickSource`, which logs picks (`LogSwitch`): recovering a counterexample trace
 takes the picks of its states from it. -/
