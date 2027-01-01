@@ -61,7 +61,8 @@ def check {κ : Type} [BEq κ] [Display κ] (search : String) (label : Fin nBits
 def checkSequential {κ : Type} {T : Type → Type} [BEq κ] [Display κ] [LabelTable κ T]
     (label : Fin nBits → κ) : IO Unit := do
   let (id, token) ← allocProgressInstance (.modelCheck {})
-  let res ← breadthFirstSearchSequential (fp := fingerprint) (T := T) params (sys label) 60000 id token
+  let res ← breadthFirstSearchSequential (fp := fingerprint) (T := T)
+    (Log := Std.HashMap Nat (LogEntry Nat κ)) (Queue := fQueue _) params (sys label) 60000 id token
   let sctx := res.val.val
   check "sequential" label (ActionStatDisplay.ofTable (κ := κ) sctx.actionStats)
     (sctx.log.toList.map Prod.snd)

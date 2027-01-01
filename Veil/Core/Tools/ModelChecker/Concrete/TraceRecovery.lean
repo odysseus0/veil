@@ -1,5 +1,6 @@
 module
 
+public import Veil.Util.ShardedMapUInt
 public import Veil.Core.Tools.ModelChecker.Concrete.Core
 
 @[expose] public section
@@ -26,21 +27,14 @@ variable {σ κ σₕ : Type}
 /-- A log as recovery reads it: what was recorded for a fingerprint, if anything. -/
 abbrev LogLookup (σₕ κ : Type) := σₕ → Option (LogEntry σₕ κ)
 
-/-- The log held in a hash map. -/
-def logLookup [BEq σₕ] [Hashable σₕ] (m : Std.HashMap σₕ (LogEntry σₕ κ)) : LogLookup σₕ κ :=
-  fun y => m[y]?
-
-@[simp, grind =] theorem logLookup_apply [BEq σₕ] [Hashable σₕ]
-    {m : Std.HashMap σₕ (LogEntry σₕ κ)} {y : σₕ} : logLookup m y = m[y]? := rfl
-
 /-- `look` with `x` mapped to `e`. -/
 def lookUpdate [BEq σₕ] (look : LogLookup σₕ κ) (x : σₕ) (e : LogEntry σₕ κ) : LogLookup σₕ κ :=
   fun y => if x == y then some e else look y
 
-theorem logLookup_insert [BEq σₕ] [Hashable σₕ] [LawfulBEq σₕ] [LawfulHashable σₕ]
-    {m : Std.HashMap σₕ (LogEntry σₕ κ)} {x : σₕ} {e : LogEntry σₕ κ} :
-    logLookup (m.insert x e) = lookUpdate (logLookup m) x e := by
-  funext y ; simp [logLookup, lookUpdate, Std.HashMap.getElem?_insert]
+theorem get?_insert_eq_lookUpdate [BEq σₕ] [Hashable σₕ] {S : Type} [Membership σₕ S]
+    [MapShard σₕ (LogEntry σₕ κ) S] {s : S} {x : σₕ} {e : LogEntry σₕ κ} :
+    MapShard.get? (MapShard.insert s x e) = lookUpdate (MapShard.get? s) x e :=
+  funext fun _ => MapShard.get?_insert
 
 /-- `rep` with `x` mapped to `s`. -/
 def repUpdate [BEq σₕ] (rep : σₕ → Option σ) (x : σₕ) (s : σ) : σₕ → Option σ :=
@@ -152,10 +146,11 @@ theorem LogInvariants.rep_isSome_iff {look : LogLookup σₕ κ} {rep : σₕ �
   | init i => obtain ⟨s, hs, _⟩ := h.init_ok x i he ; grind
   | step p l i => obtain ⟨_, _, s, _, hs, _⟩ := h.step_ok x p l i he ; grind
 
-/-- For a log held in a hash map: every fingerprint with a representative is in the map. -/
-theorem LogInvariants.mem_of_rep_isSome {m : Std.HashMap σₕ (LogEntry σₕ κ)} {rep : σₕ → Option σ}
-    {dep : σₕ → Nat} (h : LogInvariants sys (logLookup m) rep dep) : ∀ x, (rep x).isSome → x ∈ m := by
-  intro x hx ; exact Std.HashMap.mem_iff_isSome_getElem?.mpr (h.rep_mem x hx)
+/-- Every fingerprint with a representative is in the log. -/
+theorem LogInvariants.mem_of_rep_isSome {S : Type} [Membership σₕ S] [MapShard σₕ (LogEntry σₕ κ) S]
+    {m : S} {rep : σₕ → Option σ} {dep : σₕ → Nat} (h : LogInvariants sys (MapShard.get? m) rep dep) :
+    ∀ x, (rep x).isSome → x ∈ m :=
+  fun x hx => MapShard.mem_iff_isSome_get?.mpr (h.rep_mem x hx)
 
 /-! ### Completeness of recovery under the invariant -/
 

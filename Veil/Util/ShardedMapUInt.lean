@@ -136,7 +136,10 @@ instance : MapShard α β (HAMTMapShard α β) where
 
 end HAMTMapShard
 
-/-- `HashMap` as the map type of shards, for `ShardedHashMapUSize`. -/
+/-- `HashMap` as the map type of shards, for `ShardedHashMapUSize` and for the log of the sequential
+search. The value type comes last, as for `TreeMapShard`. -/
+abbrev HashMapShard (α : Type u) [BEq α] [Hashable α] (β : Type v) := HashMap α β
+
 instance [BEq α] [Hashable α] [LawfulBEq α] [LawfulHashable α] : MapShard α β (HashMap α β) where
   empty := HashMap.emptyWithCapacity 8
   insert s k v := s.insert k v

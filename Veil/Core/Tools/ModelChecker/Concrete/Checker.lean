@@ -91,7 +91,10 @@ variable {ρ σ κ σₕ α : Type} {m : Type → Type}
   -- that it is built only when there is a trace.
   (pickSource : Unit → PickSource σ κ)
   [fp : StateFingerprint σ σₕ] {ShardOf : Type → Type} [Membership σₕ (ShardOf (LogEntry σₕ κ))]
-  [MapShard σₕ (LogEntry σₕ κ) (ShardOf (LogEntry σₕ κ))] [Repr σₕ] [Inhabited σₕ]
+  [MapShard σₕ (LogEntry σₕ κ) (ShardOf (LogEntry σₕ κ))]
+  {LogOf : Type → Type} [Membership σₕ (LogOf (LogEntry σₕ κ))] [MapShard σₕ (LogEntry σₕ κ) (LogOf (LogEntry σₕ κ))]
+  {QueueOf : Type → Type} [Membership (QueueItem σₕ σ) (QueueOf (QueueItem σₕ σ))]
+  [SearchQueue (QueueItem σₕ σ) (QueueOf (QueueItem σₕ σ))] [Repr σₕ] [Inhabited σₕ]
   (params : SearchParameters ρ σ)
   (parallelCfg : Option ParallelConfig)
   (progressInstanceId : Nat)
@@ -102,7 +105,8 @@ set, the log for recovering traces) are still referenced; they are released only
 returns. The caller picks the fingerprint type `σₕ` and its `StateFingerprint` instance, and the
 map type of the shards of the parallel search's seen set, which also holds its log, as a function
 `ShardOf` of the type of the values. Traces are recovered in `sys`, from the log of the search,
-with the picks of their states from `pickSource`. -/
+with the picks of their states from `pickSource`. `LogOf` is the map type of the sequential search's
+log, as `ShardOf` is for the parallel one, and `QueueOf` the type of its list of states to visit. -/
 def findReachableThen (finish : ModelCheckingResult ρ σ κ σₕ → m α) : m α := do
   let assumptionViolations := params.violatedAssumptions th
   unless assumptionViolations.isEmpty do
@@ -119,13 +123,15 @@ def findReachableThen (finish : ModelCheckingResult ρ σ κ σₕ → m α) : m
       (mctx.property.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.log_invs, h.toViolationTerminationSound⟩) h_fin
     return (← keepingThen mctx (finish result)).1
   | none => do
-    let ⟨sctx, h_fin⟩ ← breadthFirstSearchSequential (σₕ := σₕ) params sys 60000 progressInstanceId cancelToken
-    let result := searchResult sys pickSource params sctx.val.base (logLookup sctx.val.log) sctx.val.log.size
+    let ⟨sctx, h_fin⟩ ← breadthFirstSearchSequential (σₕ := σₕ) (Log := LogOf (LogEntry σₕ κ))
+      (Queue := QueueOf (QueueItem σₕ σ)) params sys 60000 progressInstanceId cancelToken
+    let result := searchResult sys pickSource params sctx.val.base (MapShard.get? sctx.val.log)
+      (KeyShard.size σₕ sctx.val.log)
       (sctx.property.2.elim fun rep h => h.elim fun dep h => ⟨rep, dep, h.log_invs, h.toViolationTerminationSound⟩) h_fin
     return (← keepingThen sctx (finish result)).1
 
 def findReachable : m (ModelCheckingResult ρ σ κ σₕ) :=
-  findReachableThen (σₕ := σₕ) (ShardOf := ShardOf) sys pickSource params parallelCfg progressInstanceId cancelToken pure
+  findReachableThen (σₕ := σₕ) (ShardOf := ShardOf) (LogOf := LogOf) (QueueOf := QueueOf) sys pickSource params parallelCfg progressInstanceId cancelToken pure
 
 end
 

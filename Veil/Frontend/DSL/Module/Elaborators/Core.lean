@@ -531,6 +531,11 @@ structure ModelCheckCommandConfig extends ModelCheckerConfig where
   /-- Applied to the fingerprint type, the map type of the shards of the parallel search's seen set,
   as a function of the type of its values; defaults to `TreeMapShard` (`Std.TreeMap`). -/
   seenSet : Term := mkCIdent ``TreeMapShard
+  /-- The same for the sequential search; defaults to `HashMapShard` (`Std.HashMap`). -/
+  log : Term := mkCIdent ``HashMapShard
+  /-- The sequential search's list of states to visit, as a function of the type of its elements;
+  defaults to `fQueue`. -/
+  queue : Term := mkCIdent ``fQueue
 
 declare_command_config_elab elabModelCheckCommandConfig ModelCheckCommandConfig where
   option fingerprintType := fun cfg item => do
@@ -539,6 +544,12 @@ declare_command_config_elab elabModelCheckCommandConfig ModelCheckCommandConfig 
   option seenSet := fun cfg item => do
     item.checkNotBool
     return { cfg with seenSet := ⟨item.value⟩ }
+  option log := fun cfg item => do
+    item.checkNotBool
+    return { cfg with log := ⟨item.value⟩ }
+  option queue := fun cfg item => do
+    item.checkNotBool
+    return { cfg with queue := ⟨item.value⟩ }
   -- A full ordinary configuration leaves the separately specified fingerprint type and seen set
   -- unchanged.
   option config := fun cfg item => do
@@ -754,7 +765,7 @@ private def mkExecutionCall (em : ExecutableModule) (config : ModelCheckerConfig
       $call))
 
 /-- Build the core model checker call syntax (without parallel config). -/
-private def mkModelCheckerCall (em : ExecutableModule) (config : ModelCheckerConfig) (fingerprintType seenSet : Term)
+private def mkModelCheckerCall (em : ExecutableModule) (config : ModelCheckerConfig) (fingerprintType seenSet log queue : Term)
     (instantiation theoryTerm : Term) : CommandElabM Term :=
   mkExecutionCall em config instantiation theoryTerm fun ectx => do
   -- A counterexample's trace takes the picks of its states from the module's pick source.
@@ -768,6 +779,7 @@ private def mkModelCheckerCall (em : ExecutableModule) (config : ModelCheckerCon
   `(($(mkIdent ``Veil.ModelChecker.Concrete.findReachableThen)
        ($(mkIdent `σₕ) := $fingerprintType)
        ($(mkIdent `ShardOf) := $seenSet $fingerprintType)
+       ($(mkIdent `LogOf) := $log $fingerprintType) ($(mkIdent `QueueOf) := $queue)
        ($(ectx.sysWithoutLog)) (fun _ => $pickSource)
        $(ectx.searchParams) : _ → _ → _ → _ → IO _))
 
@@ -880,7 +892,7 @@ def elabModelCheckBuild : CommandElab := fun stx => do
     theoryTerm? elabConfig fun ecctx => do
     let commandCfg := ecctx.config
     mkModelCheckerCall ecctx.executable commandCfg.toModelCheckerConfig commandCfg.fingerprintType
-      commandCfg.seenSet ecctx.instantiation ecctx.theory
+      commandCfg.seenSet commandCfg.log commandCfg.queue ecctx.instantiation ecctx.theory
 
 @[command_elab Veil.modelCheck, incremental]
 def elabModelCheck : CommandElab :=
@@ -893,7 +905,7 @@ def elabModelCheck : CommandElab :=
       | true, _ => pure none
       | false, some cfg => pure (some cfg)
       | false, none => pure (some { numSubTasks := ← getNumCores, thresholdToParallel := defaultThresholdToParallel })
-    let callExpr ← mkModelCheckerCall ecctx.executable config commandCfg.fingerprintType commandCfg.seenSet ecctx.instantiation ecctx.theory
+    let callExpr ← mkModelCheckerCall ecctx.executable config commandCfg.fingerprintType commandCfg.seenSet commandCfg.log commandCfg.queue ecctx.instantiation ecctx.theory
     return (callExpr, parallelCfg)
 
 /-- Resolve simulation bounds from command syntax and options, and choose a seed. -/

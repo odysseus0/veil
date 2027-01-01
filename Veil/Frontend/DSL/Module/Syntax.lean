@@ -476,7 +476,10 @@ how much memory the search can spare:
   to the limit, the system compresses or pages out the checker's memory, and the
   search becomes slower than with the default.
 
-The sequential search does not use this set.
+The sequential search does not use this set. It has its own options: `log` picks the map type of its
+seen set in the same way (default `HashMapShard`, a `Std.HashMap`), and `queue` the type of its
+list of states to visit, as a function of the type of the elements, which needs a `SearchQueue`
+instance (default `fQueue`).
 
 As with the other options, write the theory term (`{}` if empty) before these
 options, or the first one is parsed as the theory.

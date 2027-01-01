@@ -70,6 +70,8 @@ Options follow the theory, e.g.
 | `parallelCfg` | one subtask per core | Tunes the parallel search (`numSubTasks`, `thresholdToParallel`, `numSubSteps`) |
 | `fingerprintType` | `Nat` | Type of the stored state fingerprints; `UInt64` keeps the full hash but uses more memory |
 | `seenSet` | `TreeMapShard` | Map type of the shards of the parallel search's seen set, which also records how the search first reached each state; `HAMTMapShard` is usually faster but uses more memory per state |
+| `log` | `HashMapShard` | The same for the sequential search |
+| `queue` | `fQueue` | The sequential search's list of states to visit |
 
 The `#model_check` docstring describes `fingerprintType` and `seenSet` in
 detail.

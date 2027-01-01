@@ -56,8 +56,10 @@ example : ¬ Veil.Function.Injective fingerprint.view := by
   contradiction
 
 abbrev Stats := LabelVector Unit
+abbrev Log := Std.HashMap Bool (LogEntry Bool Unit)
+abbrev Queue := fQueue (QueueItem Bool State)
 
-def initial : SequentialSearchContext State Unit Bool Stats :=
+def initial : SequentialSearchContext State Unit Bool Stats Log Queue :=
   SequentialSearchContext.initial sys
 
 example : SequentialSearchContextInvariants sys params .none initial :=
@@ -65,12 +67,13 @@ example : SequentialSearchContextInvariants sys params .none initial :=
 
 -- The unreachable state has a seen fingerprint, but is still unreachable.
 example : fingerprint.view State.unreachable ∈ initial.log := by
-  exact (SequentialSearchContext.initial_invs (T := Stats) sys params).1.init_states_included
+  exact (SequentialSearchContext.initial_invs (T := Stats) (Log := Log) (Queue := Queue) sys params).1.init_states_included
     .initial (by simp [sys])
 
 example : ¬ sys.reachable .unreachable := fun h => reachable_ne_unreachable h rfl
 
-example {sctx : SequentialSearchContext State Unit Bool Stats}
+example {Log Queue : Type} [Membership Bool Log] [Membership (QueueItem Bool State) Queue]
+    [SearchQueue (QueueItem Bool State) Queue] {sctx : SequentialSearchContext State Unit Bool Stats Log Queue}
     (h_invs : SequentialSearchContextInvariants sys params .none sctx)
     (h_finished : sctx.base.finished = some .exploredAllReachableStates) :
     ∀ s, sys.reachable s → fingerprint.view s ∈ sctx.log :=

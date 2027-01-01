@@ -13,18 +13,22 @@ namespace Veil.ModelChecker.Concrete
 section Sequential
 
 /-- The state of a sequential search. Its log doubles as its seen set. -/
-structure SequentialSearchContext (σ κ σₕ : Type) (T : Type → Type) [fp : StateFingerprint σ σₕ] [LabelTable κ T] where
+structure SequentialSearchContext (σ κ σₕ : Type) (T : Type → Type) (Log Queue : Type)
+    [fp : StateFingerprint σ σₕ] [LabelTable κ T] where
   base : BaseSearchContext σ κ σₕ
   /-- The statistics of each label. -/
   actionStats : T ActionStat
   /-- The seen set, with how each seen state was first reached; `recoverTrace` rebuilds a
   counterexample trace from it. -/
-  log : Std.HashMap σₕ (LogEntry σₕ κ)
-  queue : fQueue (QueueItem σₕ σ)
+  log : Log
+  /-- The states that are seen but not expanded yet. -/
+  queue : Queue
 
 variable {ρ σ κ σₕ : Type} {T : Type → Type}
   [fp : StateFingerprint σ σₕ]
   [LabelTable κ T]
+  {Log Queue : Type} [Membership σₕ Log] [MapShard σₕ (LogEntry σₕ κ) Log]
+  [Membership (QueueItem σₕ σ) Queue] [SearchQueue (QueueItem σₕ σ) Queue]
   {th : ρ}
   (sys : EnumerableTransitionSystem ρ (List ρ) σ (List σ) Int κ (Transitions κ Int σ) th)
   (params : SearchParameters ρ σ)
@@ -32,7 +36,7 @@ variable {ρ σ κ σₕ : Type} {T : Type → Type}
 /-- A sequential search context is stable closed if for any reachable state `u`
 that has been seen and has been fully processed (i.e., not in the queue, not being
 processed), then all its successful successors have also been seen. -/
-abbrev SequentialSearchContext.isStableClosed (sctx : SequentialSearchContext σ κ σₕ T)
+abbrev SequentialSearchContext.isStableClosed (sctx : SequentialSearchContext σ κ σₕ T Log Queue)
   -- (Optional) state that is currently being processed
   (stateInTransit : Option σ) : Prop :=
   Function.InjectiveOn fp.view sys.reachable →
@@ -46,26 +50,26 @@ abbrev SequentialSearchContext.isStableClosed (sctx : SequentialSearchContext σ
 -- (e.g., arguments), otherwise some reference counting will boom?
 structure SequentialSearchContextInvariants
   (stateInTransit : Option σ)
-  (sctx : SequentialSearchContext σ κ σₕ T)
+  (sctx : SequentialSearchContext σ κ σₕ T Log Queue)
 extends @SearchContextInvariants ρ σ κ σₕ fp th sys params (fun (x : σₕ) (st : σ) => ∃ d, ⟨x, st, d⟩ ∈ sctx.queue) (· ∈ sctx.log)
 where
   -- NOTE: should be strengthened to talk about depth, with this
   -- being a special case
   init_states_included : ∀ s ∈ sys.initStates, (fp.view s) ∈ sctx.log
-  terminate_empty_queue : sctx.base.finished = some (.exploredAllReachableStates) → sctx.queue.isEmpty
+  terminate_empty_queue : sctx.base.finished = some (.exploredAllReachableStates) → SearchQueue.isEmpty sctx.queue
   stable_closed : sctx.isStableClosed sys stateInTransit
 
 /-- The log of a sequential search describes, through the representatives `rep`, the states
 the search has queued and the violations it has recorded. Kept apart from
 `SequentialSearchContextInvariants`, since it is preserved for a growing `rep`. -/
-structure SequentialSearchContext.LogSound (sctx : SequentialSearchContext σ κ σₕ T)
+structure SequentialSearchContext.LogSound (sctx : SequentialSearchContext σ κ σₕ T Log Queue)
     (rep : σₕ → Option σ) (dep : σₕ → Nat) : Prop
     extends BaseSearchContext.ViolationTerminationSound sys params sctx.base rep where
-  log_invs : LogInvariants sys (logLookup sctx.log) rep dep
+  log_invs : LogInvariants sys (MapShard.get? sctx.log) rep dep
   queue_rep : ∀ item ∈ sctx.queue, rep item.fingerprint = some item.state
 
 abbrev LawfulSequentialSearchContext (stateInTransit : Option σ := .none) : Type :=
-  Subtype (α := SequentialSearchContext σ κ σₕ T) fun sctx =>
+  Subtype (α := SequentialSearchContext σ κ σₕ T Log Queue) fun sctx =>
     SequentialSearchContextInvariants sys params stateInTransit sctx ∧ ∃ rep dep, sctx.LogSound sys params rep dep
 
 end Sequential

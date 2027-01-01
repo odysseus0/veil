@@ -420,6 +420,33 @@ theorem mem_dequeue_iff {α : Type} (q q' : fQueue α) (x y : α)
 
 end fQueue
 
+/-- The operations, and their specifications, that a search needs from its list `Q` of elements `α` to
+visit. Only the elements are specified, not their order. Every reachable state is visited in any order,
+but only first in, first out gives the shortest counterexample and the right depth for `maxDepth`. -/
+class SearchQueue (α : outParam Type) (Q : Type) [Membership α Q] where
+  ofList : List α → Q
+  enqueue : Q → α → Q
+  dequeue? : Q → Option (α × Q)
+  isEmpty : Q → Bool
+  size : Q → Nat
+  mem_ofList {l : List α} {x : α} : x ∈ ofList l ↔ x ∈ l
+  mem_enqueue {q : Q} {x y : α} : x ∈ enqueue q y ↔ x ∈ q ∨ x = y
+  mem_dequeue? {q q' : Q} {x y : α} : dequeue? q = some (y, q') → (x ∈ q ↔ x ∈ q' ∨ x = y)
+  isEmpty_of_dequeue? {q : Q} : dequeue? q = none → isEmpty q
+  isEmpty_iff {q : Q} : isEmpty q ↔ ∀ x, x ∉ q
+
+instance : SearchQueue α (fQueue α) where
+  ofList := fQueue.ofList
+  enqueue := fQueue.enqueue
+  dequeue? := fQueue.dequeue?
+  isEmpty := fQueue.isEmpty
+  size := fQueue.size
+  mem_ofList := (fQueue.mem_ofList _ _).symm
+  mem_enqueue := fQueue.mem_enqueue_iff _ _ _
+  mem_dequeue? := fQueue.mem_dequeue_iff _ _ _ _
+  isEmpty_of_dequeue? := fQueue.isEmpty_of_dequeue?_none _
+  isEmpty_iff := fQueue.not_mem_iff_isEmpty _
+
 
 
 namespace Std.HashSet
