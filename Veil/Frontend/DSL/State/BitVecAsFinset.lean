@@ -31,6 +31,16 @@ and comparison here are compiler primitives that the C backend inlines. -/
 @[simp] theorem BitVec.getLsbInline_eq_getLsbD (x : BitVec w) (i : Nat) :
     x.getLsbInline i = x.getLsbD i := rfl
 
+/-- `2 ^ n`. `Nat` would call into the big number library for it. -/
+@[inline] def Nat.twoPow (n : Nat) : Nat := if n < 64 then ((1 : UInt64) <<< n.toUInt64).toNat else 2 ^ n
+
+theorem Nat.twoPow_eq (n : Nat) : Nat.twoPow n = 2 ^ n := by
+  unfold Nat.twoPow; split
+  · next h =>
+    have : 2 ^ n < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) h
+    simp [Nat.toUInt64, UInt64.toNat_ofNat', Nat.shiftLeft_eq, Nat.mod_eq_of_lt h, Nat.mod_eq_of_lt this]
+  · rfl
+
 /-- The bit vector of width `n` whose lowest `k` bits are set. -/
 def BitVec.lowOnes (n k : Nat) : BitVec n := BitVec.setWidth n (BitVec.allOnes k)
 
@@ -124,10 +134,26 @@ def members (s : BitVecAsFinset α) : Array α :=
 def empty : BitVecAsFinset α := ⟨0⟩
 /-- The full set containing all elements of `α`. -/
 def full : BitVecAsFinset α := ⟨BitVec.allOnes _⟩
-def insert (a : α) (s : BitVecAsFinset α) : BitVecAsFinset α :=
-  ⟨s.bits ||| BitVec.twoPow _ (inst.equiv a)⟩
-def erase (a : α) (s : BitVecAsFinset α) : BitVecAsFinset α :=
-  ⟨s.bits &&& ~~~BitVec.twoPow _ (inst.equiv a)⟩
+
+theorem twoPow_lt (a : α) : Nat.twoPow (inst.equiv a).val < 2 ^ inst.card := by
+  rw [Nat.twoPow_eq]; exact Nat.pow_lt_pow_right (by decide) (inst.equiv a).isLt
+
+-- On `Nat`, as `getLsbInline` above: `BitVec.twoPow` and `~~~` are calls into the library.
+@[inline] def insert (a : α) (s : BitVecAsFinset α) : BitVecAsFinset α :=
+  ⟨BitVec.ofNatLT (s.bits.toNat ||| Nat.twoPow (inst.equiv a).val) (Nat.or_lt_two_pow s.bits.isLt (twoPow_lt a))⟩
+@[inline] def erase (a : α) (s : BitVecAsFinset α) : BitVecAsFinset α :=
+  let b := Nat.twoPow (inst.equiv a).val
+  ⟨BitVec.ofNatLT ((s.bits.toNat ||| b) ^^^ b)
+    (Nat.xor_lt_two_pow (Nat.or_lt_two_pow s.bits.isLt (twoPow_lt a)) (twoPow_lt a))⟩
+
+theorem getLsbD_insert (a : α) (s : BitVecAsFinset α) (i : Nat) :
+    (s.insert a).bits.getLsbD i = (s.bits.getLsbD i || decide ((inst.equiv a).val = i)) := by
+  simp [insert, BitVec.getLsbD, Nat.twoPow_eq, Nat.testBit_two_pow]
+theorem getLsbD_erase (a : α) (s : BitVecAsFinset α) (i : Nat) :
+    (s.erase a).bits.getLsbD i = (s.bits.getLsbD i && !decide ((inst.equiv a).val = i)) := by
+  simp only [erase, BitVec.getLsbD, Nat.twoPow_eq, BitVec.toNat_ofNatLT, Nat.testBit_xor, Nat.testBit_or, Nat.testBit_two_pow]
+  cases s.bits.toNat.testBit i <;> cases decide ((inst.equiv a).val = i) <;> rfl
+
 def inter (s t : BitVecAsFinset α) : BitVecAsFinset α := ⟨s.bits &&& t.bits⟩
 def union (s t : BitVecAsFinset α) : BitVecAsFinset α := ⟨s.bits ||| t.bits⟩
 def ofList (l : List α) : BitVecAsFinset α := l.foldl (fun s a => s.insert a) empty

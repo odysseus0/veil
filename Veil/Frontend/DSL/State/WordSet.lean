@@ -56,17 +56,7 @@ theorem ext_mem {s t : WordSet α} (h : ∀ a, a ∈ s ↔ a ∈ t) : s = t := b
 
 /-! ## Operations -/
 
-/-- `2 ^ r`. `Nat` would call into the big number library for it. -/
-@[inline] def bit (r : Nat) : Nat := if r < 64 then ((1 : UInt64) <<< r.toUInt64).toNat else 2 ^ r
-
-theorem bit_eq (r : Nat) : bit r = 2 ^ r := by
-  unfold bit; split
-  · next h =>
-    have : 2 ^ r < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) h
-    simp [Nat.toUInt64, UInt64.toNat_ofNat', Nat.shiftLeft_eq, Nat.mod_eq_of_lt h, Nat.mod_eq_of_lt this]
-  · rfl
-
-theorem testBit_bit (r i : Nat) : (bit r).testBit i = decide (r = i) := by rw [bit_eq, Nat.testBit_two_pow]
+theorem testBit_bit (r i : Nat) : (Nat.twoPow r).testBit i = decide (r = i) := by rw [Nat.twoPow_eq, Nat.testBit_two_pow]
 
 def empty : WordSet α where
   words := Array.replicate ((fe.card + 61) / 62) 0
@@ -108,11 +98,11 @@ theorem mem_modify {s : WordSet α} {a b : α} {f : Nat → Nat} {hf} : b ∈ s.
   rw [mem_iff, modify, getD_modify _ _ _ _ (div_lt_size s a)]
 
 @[inline] def insert (a : α) (s : WordSet α) : WordSet α :=
-  s.modify a (· ||| bit ((fe.equiv a).val % 62)) fun x r h => by
+  s.modify a (· ||| Nat.twoPow ((fe.equiv a).val % 62)) fun x r h => by
     simp only [Nat.testBit_or, testBit_bit] at h; grind
 
 @[inline] def erase (a : α) (s : WordSet α) : WordSet α :=
-  s.modify a (fun x => let b := bit ((fe.equiv a).val % 62); (x ||| b) ^^^ b) fun x r h => by
+  s.modify a (fun x => let b := Nat.twoPow ((fe.equiv a).val % 62); (x ||| b) ^^^ b) fun x r h => by
     simp only [Nat.testBit_or, Nat.testBit_xor, testBit_bit] at h; grind
 
 theorem equiv_eq_iff {a b : α} : (fe.equiv a).val / 62 = (fe.equiv b).val / 62 ∧
@@ -166,10 +156,10 @@ theorem mem_ofList {a : α} {l : List α} : a ∈ ofList l ↔ a ∈ l := by
   simpa [ofList, not_mem_empty] using key l empty
 
 /-- The bits of word `n / 62` up to bit `n % 62`. -/
-@[inline] def upTo (s : WordSet α) (n : Nat) : Nat := s.words.getD (n / 62) 0 % bit (n % 62 + 1)
+@[inline] def upTo (s : WordSet α) (n : Nat) : Nat := s.words.getD (n / 62) 0 % Nat.twoPow (n % 62 + 1)
 
 theorem log2_upTo {s : WordSet α} {n : Nat} (h : s.upTo n ≠ 0) : (s.upTo n).log2 ≤ n % 62 :=
-  Nat.le_of_lt_succ ((Nat.log2_lt h).mpr (by rw [upTo, bit_eq]; exact Nat.mod_lt _ (Nat.two_pow_pos _)))
+  Nat.le_of_lt_succ ((Nat.log2_lt h).mpr (by rw [upTo, Nat.twoPow_eq]; exact Nat.mod_lt _ (Nat.two_pow_pos _)))
 
 /-- The elements with a number below `n`, before `acc`. It goes down from one set bit to the next. -/
 @[specialize] def toListGo (s : WordSet α) : (n : Nat) → n ≤ fe.card → List α → List α
@@ -211,7 +201,7 @@ theorem below_skip (s : WordSet α) (m d : Nat) (hn : m + d ≤ fe.card)
 
 theorem test_upTo {s : WordSet α} {n r : Nat} (hr : r ≤ n % 62) :
     s.test (62 * (n / 62) + r) = (s.upTo n).testBit r := by
-  rw [test_eq, upTo, bit_eq, Nat.testBit_mod_two_pow, show (62 * (n / 62) + r) / 62 = n / 62 by omega,
+  rw [test_eq, upTo, Nat.twoPow_eq, Nat.testBit_mod_two_pow, show (62 * (n / 62) + r) / 62 = n / 62 by omega,
     show (62 * (n / 62) + r) % 62 = r by omega]
   simp [show r < n % 62 + 1 by omega]
 

@@ -836,6 +836,7 @@ are rejected by the proxy machinery. -/
     unless (← getEnv).contains enumListName do
       Veil.Deriving.mkEnumList declName
     let ctorThmName := generatedName `Enumeration declName `enumList_getElem?_ctorIdx_eq
+    let enumArrayName := generatedName `Enumeration declName `enumArray
     let x ← liftCoreM <| mkIdent <$> mkFreshUserName `x
     -- CHECK Will this proof result in huge proof object?
     let cmd ← `(command|
@@ -843,12 +844,12 @@ are rejected by the proxy machinery. -/
         $(mkIdent `card):ident := $(mkIdent ``List.length) $(mkIdent enumListName)
         $(mkIdent `equiv):ident :=
           { $(mkIdent `toFun):ident := fun $x:ident => ⟨$(mkIdent ctorIdxName) $x, $(mkIdent ``enumList_getElem?_ctorIdx_eq_implies_ctorIdx_lt) $(mkIdent ctorThmName) $x⟩
-            $(mkIdent `invFun):ident := fun $x:ident => $(mkIdent enumListName)[$x]
+            $(mkIdent `invFun):ident := fun $x:ident => $(mkIdent enumArrayName)[$x]
             $(mkIdent `left_inv):ident := by
-              whnf ; intros ; simp only [$(mkIdent ``Fin.getElem_fin):ident]
+              whnf ; intros ; simp only [$(mkIdent enumArrayName):ident, $(mkIdent ``Fin.getElem_fin):ident, $(mkIdent ``List.getElem_toArray):ident]
               try (rw [$(mkIdent ``List.getElem_eq_iff):ident] ; apply $(mkIdent ctorThmName))
             $(mkIdent `right_inv):ident := by
-              whnf ; simp only [$(mkIdent ``Fin.getElem_fin):ident] ; unfold $(mkIdent enumListName) ; dsimp ; decide
+              whnf ; simp only [$(mkIdent enumArrayName):ident, $(mkIdent ``Fin.getElem_fin):ident, $(mkIdent ``List.getElem_toArray):ident] ; unfold $(mkIdent enumListName) ; dsimp ; decide
           })
     elabVeilCommand cmd
     return true

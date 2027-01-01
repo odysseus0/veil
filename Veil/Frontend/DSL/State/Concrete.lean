@@ -274,10 +274,11 @@ instance {cmp : α → α → Ordering} [Std.TransCmp cmp] : FinmapLike α Bool 
 
 instance [FinEncodable α] [DecidableEq α] : LawfulFinmapLike (BitVecAsFinset α) where
   insert_get a a' b mp := by
-    simp only [FinmapLike.get, FinmapLike.insert, BitVecAsFinset.insert, BitVecAsFinset.erase,
-      BitVec.getLsbInline_eq_getLsbD]
-    have := FinEncodable.equiv (α := α) |>.injective
-    split_ifs <;> simp_all <;> grind [Fin.val_inj]
+    simp only [FinmapLike.get, FinmapLike.insert, BitVec.getLsbInline_eq_getLsbD]
+    have : ((FinEncodable.equiv a).val = (FinEncodable.equiv a').val) = (a = a') :=
+      propext (Fin.val_inj.trans ⟨fun h => FinEncodable.equiv.injective h, congrArg _⟩)
+    cases b <;> simp only [Bool.false_eq_true, ite_false, ite_true, BitVecAsFinset.getLsbD_insert,
+      BitVecAsFinset.getLsbD_erase, this] <;> split_ifs <;> simp_all
 
 instance [DecidableEq α] [Hashable α] [LawfulHashable α] : LawfulFinmapLike (Std.HashSet α) where
   insert_get a a' b mp := by
@@ -321,22 +322,61 @@ instance [FinEncodable α] [FinEncodable β] : FinEncodable (BitVecAsFinmap α �
     left_inv := fun _ => rfl
     right_inv := fun _ => rfl }
 
-instance [FinEncodable α] [FinEncodable β] [Inhabited β] : FinmapLike α β (BitVecAsFinmap α β) where
-  get mp a :=
-    -- this special check is kind of annoying, but there seems no better way?
-    let ida := FinEncodable.equiv a
-    -- bit range: `[ida * (bitLength β), (ida + 1) * (bitLength β))`
-    let bl := Nat.bitLength (FinEncodable.card β)
-    let res := mp.bits.extractLsb' (ida * bl) bl
-    FinEncodable.equiv.invFun <| Fin.minCast (FinEncodable.card β) FinEncodable.card_ne_0_if_Inhabited res.toFin
-  insert a b mp :=
-    let ida := FinEncodable.equiv a
-    let bl := Nat.bitLength (FinEncodable.card β)
-    let offset := ida * bl
-    let oldval := mp.bits.extractLsb' offset bl
-    let idb := FinEncodable.equiv b
-    let newval := BitVec.ofFin <| idb.castLE Nat.bitLength_range
-    ⟨mp.bits ^^^ ((newval ^^^ oldval |>.zeroExtend _) <<< offset)⟩
+namespace BitVecAsFinmap
+
+variable [inst : FinEncodable α] [instβ : FinEncodable β]
+
+/-- The number of the value at `a`. The bits are read as a `Nat`: the operations of `BitVec` are calls into the
+library, and these are single instructions as long as the map fits in a word. -/
+@[inline] def entry (mp : BitVecAsFinmap α β) (a : α) : Nat :=
+  let bl := Nat.bitLength instβ.card
+  (mp.bits.toNat >>> ((inst.equiv a).val * bl)) &&& (Nat.twoPow bl - 1)
+
+theorem testBit_entry (mp : BitVecAsFinmap α β) (a : α) (r : Nat) : (mp.entry a).testBit r =
+    (decide (r < Nat.bitLength instβ.card) && mp.bits.toNat.testBit ((inst.equiv a).val * Nat.bitLength instβ.card + r)) := by
+  rw [entry, Nat.twoPow_eq, Nat.and_two_pow_sub_one_eq_mod, Nat.testBit_mod_two_pow, Nat.testBit_shiftRight]
+
+theorem xor_lt (mp : BitVecAsFinmap α β) (a : α) (b : β) : (instβ.equiv b).val ^^^ mp.entry a < 2 ^ Nat.bitLength instβ.card := by
+  refine Nat.xor_lt_two_pow (Nat.lt_of_lt_of_le (instβ.equiv b).isLt Nat.bitLength_range) ?_
+  rw [entry, Nat.twoPow_eq, Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (Nat.two_pow_pos _)
+
+/-- `mp` with the bits flipped in which the value at `a` differs from `b`. -/
+@[inline] def put (a : α) (b : β) (mp : BitVecAsFinmap α β) : BitVecAsFinmap α β :=
+  ⟨BitVec.ofNatLT (mp.bits.toNat ^^^ (((instβ.equiv b).val ^^^ mp.entry a) * Nat.twoPow ((inst.equiv a).val * Nat.bitLength instβ.card))) (by
+    have hw := Nat.mul_le_mul_right (Nat.bitLength instβ.card) (Nat.succ_le_of_lt (inst.equiv a).isLt)
+    rw [Nat.succ_mul] at hw
+    refine Nat.xor_lt_two_pow mp.bits.isLt (Nat.lt_of_lt_of_le ?_ (Nat.pow_le_pow_right (by decide) hw))
+    rw [Nat.twoPow_eq, Nat.pow_add, Nat.mul_comm]; exact Nat.mul_lt_mul_of_pos_left (xor_lt mp a b) (Nat.two_pow_pos _))⟩
+
+theorem entry_put [DecidableEq α] (mp : BitVecAsFinmap α β) (a a' : α) (b : β) :
+    (mp.put a b).entry a' = if a = a' then (instβ.equiv b).val else mp.entry a' := by
+  have hx := fun r h => Nat.testBit_lt_two_pow (i := r) (Nat.lt_of_lt_of_le (xor_lt mp a b) (Nat.pow_le_pow_right (by decide) h))
+  refine Nat.eq_of_testBit_eq fun r => ?_
+  rw [testBit_entry, put, BitVec.toNat_ofNatLT, Nat.testBit_xor, Nat.twoPow_eq, Nat.testBit_mul_two_pow]
+  split
+  · next h =>
+    subst h
+    by_cases hr : r < Nat.bitLength instβ.card
+    · simp only [hr, Nat.testBit_xor, testBit_entry, decide_true, Bool.true_and, Nat.le_add_right, Nat.add_sub_cancel_left]
+      rw [Bool.xor_comm, Bool.xor_assoc, Bool.xor_self, Bool.xor_false]
+    · simp [hr, Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (instβ.equiv b).isLt
+        (Nat.le_trans Nat.bitLength_range (Nat.pow_le_pow_right (by decide) (Nat.le_of_not_lt hr))))]
+  · next h =>
+    rw [testBit_entry]
+    by_cases hr : r < Nat.bitLength instβ.card
+    · have hne : (inst.equiv a).val ≠ (inst.equiv a').val := fun e => h (inst.equiv.injective (Fin.ext e))
+      rcases Nat.lt_or_gt_of_ne hne with hl | hl <;>
+        (have := Nat.mul_le_mul_right (Nat.bitLength instβ.card) (Nat.succ_le_of_lt hl); rw [Nat.succ_mul] at this)
+      · rw [hx _ (by omega)]; simp
+      · rw [decide_eq_false (p := _ ≤ _) (by omega)]; simp
+    · simp [hr]
+
+end BitVecAsFinmap
+
+instance [FinEncodable α] [instβ : FinEncodable β] [Inhabited β] : FinmapLike α β (BitVecAsFinmap α β) where
+  -- this special check is kind of annoying, but there seems no better way?
+  get mp a := let i := mp.entry a; if h : i < instβ.card then instβ.equiv.symm ⟨i, h⟩ else default
+  insert := BitVecAsFinmap.put
 
 instance [inst : FinEncodable α] : FinmapLike α β (ArrayAsFinmap α β) where
   get mp a := mp.val[(inst.equiv a).val]'(mp.property ▸ (inst.equiv a).isLt)
@@ -365,49 +405,8 @@ instance {cmp : α → α → Ordering} [Std.TransCmp cmp] [Inhabited β] : Finm
 
 instance [FinEncodable α] [FinEncodable β] [Inhabited β] [DecidableEq α] : LawfulFinmapLike (BitVecAsFinmap α β) where
   insert_get a a' b mp := by
-    dsimp only [FinmapLike.get, FinmapLike.insert]
-    split_ifs with h2
-    · subst a'
-      have tmp1 : ↑(FinEncodable.equiv a) + 1 ≤ FinEncodable.card α := by grind
-      rw [BitVec.extractLsb'_xor, BitVec.zeroExtend]
-      rewrite (occs := .neg [1]) [← BitVec.setWidth_ushiftRight_eq_extractLsb]
-      rw [BitVec.shiftLeft_then_ushiftRight_eq]
-      on_goal 2=>
-        rw [Nat.add_comm, Nat.mul_comm, ← Nat.mul_add_one, Nat.mul_comm]
-        apply Nat.mul_le_mul_right ; assumption
-      repeat rw [BitVec.setWidth_xor]
-      repeat rw [BitVec.setWidth_setWidth_of_le, BitVec.setWidth_eq]
-      all_goals try apply Nat.le_mul_of_pos_left ; grind
-      rewrite (occs := .pos [1]) [BitVec.xor_comm, BitVec.xor_assoc, BitVec.xor_self]
-      simp only [BitVec.xor_zero, BitVec.toFin_ofFin]
-      simp only [Equiv.invFun_as_coe]
-      symm ; rw [← Equiv.apply_eq_iff_eq_symm_apply]
-      ext ; dsimp ; symm ; trans ; apply Nat.min_eq_left
-      all_goals grind
-    · congr 3
-      rw [BitVec.extractLsb'_xor, BitVec.zeroExtend, BitVec.xor_getself_iff]
-      ext i hi ; simp only [BitVec.getElem_extractLsb', BitVec.getLsbD_shiftLeft]
-      set ida' := ↑(FinEncodable.equiv a')
-      set ida := ↑(FinEncodable.equiv a)
-      cases h : (decide (ida' * Nat.bitLength (FinEncodable.card β) + i < ida * Nat.bitLength (FinEncodable.card β)))
-      · simp at h
-        simp only [BitVec.getLsbD_setWidth]
-        rw [BitVec.getLsbD_of_ge] ; simp
-        generalize Nat.bitLength (FinEncodable.card β) = bl at *
-        have tmp1 : (ida : Nat) < ↑ida' := by
-          rcases Nat.lt_trichotomy ida ida' with hlt | heq | hgt
-          · assumption
-          · simp [ida', ida, ← Fin.ext_iff] at heq ; contradiction
-          · have tmp2 : (↑ida' + 1) * bl ≤ ↑ida' * bl + i := by
-              trans (↑ida * bl)
-              · apply Nat.mul_le_mul_right ; assumption
-              · assumption
-            grind
-        rw [Nat.sub_add_comm, ← Nat.mul_sub_right_distrib]
-        on_goal 2=> exact Nat.mul_le_mul_right _ (Nat.le_of_lt tmp1)
-        apply Nat.le_add_right_of_le
-        apply Nat.le_mul_of_pos_left ; grind
-      · simp
+    simp only [FinmapLike.get, FinmapLike.insert, BitVecAsFinmap.entry_put]
+    split <;> simp
 
 instance [DecidableEq α] [inst : FinEncodable α] : LawfulFinmapLike (ArrayAsFinmap α β) where
   insert_get a a' b mp := by
