@@ -20,6 +20,11 @@ structure SafetyProperty (ρ σ : Type) where
 def SafetyProperty.holdsOn (p : SafetyProperty ρ σ) (th : ρ) (st : σ) : Bool :=
   @decide (p.property th st) (p.decidable th st)
 
+theorem SafetyProperty.mk_congr {n : Name} {p q : ρ → σ → Prop} {dp : ∀ th st, Decidable (p th st)}
+    {dq : ∀ th st, Decidable (q th st)} (h : p = q) :
+    (⟨n, p⟩ : SafetyProperty ρ σ) = ⟨n, q⟩ := by
+  subst h; congr
+
 instance : Inhabited (SafetyProperty ρ σ) where
   default := {
     name := Name.anonymous

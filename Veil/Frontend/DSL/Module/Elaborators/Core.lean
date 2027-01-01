@@ -677,9 +677,9 @@ private def mkSearchParameters (em : ExecutableModule) (config : ModelCheckerCon
         ($(mkIdent `property) := fun $(mkIdent `th) => $(mkIdentWithModName em name) $(mkIdent `th)))
   -- Build SafetyProperty.mk syntax for a state assertion
   let mkProp (name : Name) : CommandElabM Term :=
-    `($(mkIdent ``Veil.ModelChecker.SafetyProperty.mk)
+    `(veil_masks% ($(mkIdent ``Veil.ModelChecker.SafetyProperty.mk)
         ($(mkIdent `name) := $(quote name))
-        ($(mkIdent `property) := fun $(mkIdent `th) $(mkIdent `st) => $(mkIdentWithModName em name) $(mkIdent `th) $(mkIdent `st)))
+        ($(mkIdent `property) := fun $(mkIdent `th) $(mkIdent `st) => $(mkIdentWithModName em name) $(mkIdent `th) $(mkIdent `st))))
   let assumptionList ← `([$((← em.assumptions.mapM mkAssumption)),*])
   let safetyList ← `([$((← (if includeSafetyAndDeadlock then em.invariants else #[]).mapM mkProp)),*])
   -- FIXME: Only recognizing the first termination property might confuse users

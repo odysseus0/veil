@@ -4,19 +4,20 @@ public meta import Lean
 public import Veil.Frontend.DSL.State.SetMask
 public meta import Veil.Frontend.DSL.State.SetMask
 public import Veil.Frontend.DSL.Action.Extract
+public import Veil.Core.Tools.ModelChecker.Interface
 
 /-!
 # Turning loops over a set into masks
 
-`veil_masks% sys` elaborates `sys`, the transition system that `#model_check` is about to search. If its
-state has a `WordSet`, the loops over that set in the actions become masks, and the result is the new
-system. It takes three steps:
+`veil_masks% t` elaborates `t`, the transition system that `#model_check` is about to search, or one of the
+properties it checks. If the state has a `WordSet`, the loops over that set become masks, and the result is the new
+system or property. It takes three steps:
 
-1. `unfoldActions` unfolds the actions down to the questions they ask of a set. This is by definition.
-2. `maskStep?` recognizes four such questions and rewrites each with a lemma of `State/SetMask.lean`: `∃` and `∀`
-   over the elements of a set, `TSet.filter`, and the list of the elements to pick from. `simp` puts the
-   rewrites together, with their proof.
-3. `elabMasks` adds the new system, and the theorem `system_eq` that it equals the one it was given.
+1. `unfoldActions` unfolds the actions, or the property, down to the questions they ask of a set. This is by definition.
+2. `maskStep?` and `coversStep?` recognize five such questions and rewrite each with a lemma of `State/SetMask.lean`:
+   `∃` and `∀` over the elements of a set, `∀ x, r x → f x ∈ s`, `TSet.filter`, and the list of the elements to pick
+   from. `simp` puts the rewrites together, with their proof.
+3. `elabMasks` adds the theorem `system_eq` or `property_eq`, that the result equals what it was given.
 
 The parts of a condition that don't mention the element, such as the ballot in "is there a 1a message for
 ballot `b`?", are the key of its table of masks. A condition whose key has too many values stays a loop.
@@ -32,7 +33,7 @@ initialize registerTraceClass `veil.setMask
 
 register_option veil.modelChecker.setMasks : Bool := {
   defValue := true
-  descr := "`#model_check` turns the loops over a `WordSet` in the actions into masks"
+  descr := "`#model_check` turns the loops over a `WordSet` in the actions and the properties into masks"
 }
 
 /-! ## The condition and its key -/
@@ -189,7 +190,25 @@ private def useMask (ref : MaskRef) (baseName thm : Name) (c : MaskedCond) (e s 
       mkAppOptM thm #[none, none, some c.keyInst, none, some t, some c.cond, some ht, some s, some c.key]
     else mkAppOptM thm #[none, none, some c.keyInst, none, some t, some c.cond, none, some ht, some s, some c.key]
 
-/-- Rewrite `e` if it is one of the four questions, or the list of all values of a type. -/
+/-- Rewrite `e` if it is `∀ x, r x → f x ∈ s`. -/
+private def coversStep? (ref : MaskRef) (baseName : Name) (e : Expr) : OptionT MetaM Simp.Result := do
+  let .forallE _ β (.forallE _ r (.app (.app (.app (.const ``Eq _) _) mem) (.const ``Bool.true _)) _) _ := e | failure
+  unless mem.isAppOfArity ``Veil.TSet.contains 5 && !mem.hasLooseBVar 0 do failure
+  let s := mem.appArg!
+  if s.hasLooseBVars || !(← whnfR mem.getAppArgs[1]!).isAppOf ``Veil.WordSet then failure
+  let r := Expr.lam `x β r .default
+  unless ← (withLocalDeclD `x β fun x => isProp (r.beta #[x])) do failure
+  let f := Expr.lam `x β (mem.appFn!.appArg!.lowerLooseBVars 1 1) .default
+  let q ← withLocalDeclD `a mem.getAppArgs[0]! fun a => do
+    let body ← withLocalDeclD `x β fun x => do
+      mkAppM ``Exists #[← mkLambdaFVars #[x] (mkAnd (r.beta #[x]) (← mkEq (f.beta #[x]) a))]
+    return (← abstractCond a body, ← mkLambdaFVars #[a] (← mkAppM ``Iff.refl #[body]))
+  let (c, hq) := q
+  let (t, ht) ← condTable ref baseName c .values
+  rewriteBy e <| ← mkAppOptM ``Veil.WordSet.forall_imp_contains_eq_covers
+    #[none, none, some c.keyInst, none, some t, some c.cond, none, some ht, some s, some c.key, some β, some r, some f, some hq]
+
+/-- Rewrite `e` if it is one of the other four questions, or the list of all values of a type. -/
 private def maskStep? (ref : MaskRef) (baseName : Name) (e : Expr) : OptionT MetaM Simp.Result := do
   -- `∃ x : { a // a ∈ s }, q x.val`
   if let some (ty, p) := e.app2? ``Exists then
@@ -261,7 +280,7 @@ private partial def rewriteToMasks (ref : MaskRef) (baseName : Name) (e : Expr) 
     -- The log is switched off during the search.
     if e.isAppOf ``MonadPersistentLog.log then return .done { expr := e }
     try
-      if let some r ← (maskStep? ref baseName e).run then return .visit r
+      if let some r ← (coversStep? ref baseName e <|> maskStep? ref baseName e).run then return .visit r
     catch ex => trace[veil.setMask] "not a mask: {ex.toMessageData}"
     return .continue
   let (r, _) ← Simp.main e' ctx (methods := { pre })
@@ -297,7 +316,7 @@ private def unfoldActions (modName : Name) (e : Expr) : MetaM Expr :=
       let i := info.numParams + 1 + info.numIndices
       unless i < args.size do return .continue
       let major ← whnfI args[i]!
-      unless (← isConstructorApp? major).isSome do return .continue
+      unless major.isFVar && info.ctors.length == 1 && info.numIndices == 0 && !info.isRec || (← isConstructorApp? major).isSome do return .continue
       return .visit <| ← withConfig (fun c => { c with zeta := false, zetaDelta := false }) <|
         whnfCore (mkAppN e.getAppFn (args.set! i major))
     unless modName.isPrefixOf n do return .continue
@@ -326,39 +345,82 @@ private def step? (sys : Expr) : Option Expr :=
 
 syntax (name := veilMasks) "veil_masks% " term : term
 
+/-- Put masks in the step of `sys`, whose body is `body`. -/
+private def maskSystem (baseName : Name) (sys : Expr) : MetaM (Option Expr) := do
+  let some body ← unfoldDefinition? sys | return none
+  let some step := step? body | trace[veil.setMask] "no step in {body}"; return none
+  let modName := step.getAppFn.constName!.getPrefix.getPrefix
+  let r ← rewriteToMasks (← IO.mkRef {}) baseName (← unfoldActions modName step)
+  trace[veil.setMask] "the step with masks: {r.expr}"
+  let name := baseName ++ `step
+  let decl := Declaration.defnDecl {
+    name, levelParams := [], «type» := ← inferType step, value := r.expr, hints := .abbrev, «safety» := .safe }
+  addDecl decl
+  compileDecl decl
+  -- `system_eq`: the system that is searched is the one that was asked for.
+  let ofStep := Expr.lam `step (← inferType step) (← kabstract body step) .default
+  let new := ofStep.beta #[mkConst name]
+  let eqTy ← mkEq new sys
+  let h ← mkCongrArg ofStep (← mkEqSymm (← mkExpectedTypeHint (← r.getProof) (← mkEq step (mkConst name))))
+  addDecl <| .thmDecl {
+    name := baseName ++ `system_eq, levelParams := [], «type» := eqTy, value := ← mkExpectedTypeHint h eqTy }
+  return new
+
+/-- Write the reads of the state's fields where they are used. A property names each field first, and
+`∀ a, r a → f a ∈ s` isn't to be seen behind `let s := st.msgs`. -/
+private def inlineReads (e : Expr) : MetaM Expr := do
+  let e := (← Veil.Simp.dsimp #[``id, ``instIsSubStateOfRefl.getFrom_id, ``instIsSubReaderOfRefl.readFrom_id,
+    -- a quorum is its bits, which are a better key than its place in the list of quorums
+    ``BitVecAsFinset.instMembershipSubtype] { zeta := false, instances := true, failIfUnchanged := false } e).expr
+  Core.transform e (post := fun e => do
+    let .letE _ _ v b _ := e | return .done e
+    let v' := v.consumeMData
+    unless v'.isLambda || v'.getAppFn.isConst && (← getProjectionFnInfo? v'.getAppFn.constName!).isSome do return .done e
+    return .visit (b.instantiate1 v).headBeta)
+
+/-- Put masks in the property `sys`, such as an invariant. -/
+private def maskProperty (baseName : Name) (sys : Expr) : MetaM (Option Expr) := do
+  let args := sys.getAppArgs
+  let prop := args[3]!
+  let some modName := (prop.getLambdaBody.getAppFn.constName?).map (·.getPrefix) | return none
+  let ref ← IO.mkRef {}
+  let prop' ← inlineReads (← unfoldActions modName prop)
+  let r0 ← Veil.Simp.simp #[``and_imp, ``WordSet.forall_imp_const] {} prop'
+  let r ← r0.mkEqTrans (← rewriteToMasks ref baseName r0.expr)
+  if (← ref.get).tables.isEmpty then return none
+  trace[veil.setMask] "the property with masks: {r.expr}"
+  let dec ← synthInstance <| ← lambdaTelescope r.expr fun xs b => do mkForallFVars xs (← mkAppM ``Decidable #[b])
+  let new := mkAppN sys.getAppFn (args.set! 3 r.expr |>.set! 4 dec)
+  let eqTy ← mkEq new sys
+  let h ← mkAppOptM ``Veil.ModelChecker.SafetyProperty.mk_congr
+    #[none, none, some args[2]!, none, none, some dec, some args[4]!, some (← mkEqSymm (← r.getProof))]
+  addDecl <| .thmDecl {
+    name := baseName ++ `property_eq, levelParams := [], «type» := eqTy, value := ← mkExpectedTypeHint h eqTy }
+  return new
+
 open Elab Term in
 @[term_elab veilMasks] def elabMasks : TermElab := fun stx ty? => do
+  if (← ty?.mapM instantiateMVars).any (·.hasExprMVar) then tryPostpone
   let sys ← elabTerm stx[1] ty?
   unless veil.modelChecker.setMasks.get (← getOptions) do return sys
   -- `.partial`: the errors about what is left open are for the command to report.
   synthesizeSyntheticMVars (postpone := .partial)
   let sys ← instantiateMVars sys
-  if sys.hasExprMVar then return sys
+  if sys.hasExprMVar then
+    trace[veil.setMask] "left open: {sys}"
+    return sys
   let closed ← inlineInstantiation sys
   -- Nothing changes for a model without a `WordSet`.
-  unless ← closed.getAppArgs.anyM fun a => return (← whnfR a).isAppOf ``Veil.WordSet do return sys
+  let usesWordSet ← closed.getUsedConstants.anyM fun n =>
+    return n == ``Veil.WordSet || (← whnfR (← mkConstWithLevelParams n)).isAppOf ``Veil.WordSet
+  unless usesWordSet do return sys
   if closed.hasFVar || closed.hasMVar then
-    trace[veil.setMask] "the system isn't closed: {closed}"
+    trace[veil.setMask] "the term isn't closed: {closed}"
     return sys
-  let some body ← unfoldDefinition? closed | return sys
-  let some step := step? body | trace[veil.setMask] "no step in {body}"; return sys
-  let modName := step.getAppFn.constName!.getPrefix.getPrefix
   let baseName ← mkAuxDeclName `masks
-  let r ← rewriteToMasks (← IO.mkRef {}) baseName (← unfoldActions modName step)
-  trace[veil.setMask] "the step with masks: {r.expr}"
   withOptions (Elab.async.set · false) do
-    let name := baseName ++ `step
-    let decl := Declaration.defnDecl {
-      name, levelParams := [], «type» := ← inferType step, value := r.expr, hints := .abbrev, «safety» := .safe }
-    addDecl decl
-    compileDecl decl
-    -- `system_eq`: the system that is searched is the one that was asked for.
-    let ofStep := Expr.lam `step (← inferType step) (← kabstract body step) .default
-    let new := ofStep.beta #[mkConst name]
-    let eqTy ← mkEq new closed
-    let h ← mkCongrArg ofStep (← mkEqSymm (← mkExpectedTypeHint (← r.getProof) (← mkEq step (mkConst name))))
-    addDecl <| .thmDecl {
-      name := baseName ++ `system_eq, levelParams := [], «type» := eqTy, value := ← mkExpectedTypeHint h eqTy }
-    return new
+    let new ← if closed.isAppOfArity ``Veil.ModelChecker.SafetyProperty.mk 5 then maskProperty baseName closed
+      else maskSystem baseName closed
+    return new.getD sys
 
 end Veil.SetMask

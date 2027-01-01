@@ -69,6 +69,12 @@ action Forget (b : ballot) {
 }
 
 invariant [someoneHasNotVoted] ∃ n, ¬ voted n
+-- `∀ x, r x → f x ∈ s`, `∀` and `∃`, in an invariant
+invariant [oneDecision] ∀ n b1 b2, (∀ m, m ≠ n → msgSet.contains (.vote m b1) msgs) ∧
+  (∀ m, m ≠ n → msgSet.contains (.vote m b2) msgs) → b1 = b2
+invariant [votesAreCounted] ∀ b, (∃ m : { m // m ∈ msgs }, (match m.val with
+    | .vote _ b' => decide (b' = b)
+    | _ => false) = true) → ∃ n, voted n
 
 #gen_spec
 
@@ -149,6 +155,21 @@ theorem masked_eq_original : masked = original := masked.masks_1.system_eq
 /-- info: 'MaskedPaxos.masked_eq_original' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms masked_eq_original
+
+abbrev consistency : ModelChecker.SafetyProperty (Theory (Fin 3) (Fin 2) (MinQuorum (Fin 3)) 1 Msgs Accs)
+    (State (FieldConcreteType (Fin 3) (Fin 2) (MinQuorum (Fin 3)) 1 Msgs Accs)) :=
+  { name := `Consistency, property := fun th st => Consistency th st }
+
+def maskedConsistency := veil_masks% (ModelChecker.SafetyProperty.mk (name := `Consistency)
+  (ρ := Theory (Fin 3) (Fin 2) (MinQuorum (Fin 3)) 1 Msgs Accs)
+  (σ := State (FieldConcreteType (Fin 3) (Fin 2) (MinQuorum (Fin 3)) 1 Msgs Accs))
+  (property := fun th st => Consistency th st))
+
+theorem maskedConsistency_eq : maskedConsistency = consistency := maskedConsistency.masks_1.property_eq
+
+/-- info: 'MaskedPaxos.maskedConsistency_eq' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms maskedConsistency_eq
 
 -- No loop over the messages is left in the step.
 open Lean in
