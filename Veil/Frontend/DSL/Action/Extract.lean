@@ -632,6 +632,34 @@ switch tested at run time, `[(if sw.enabled then [w] else [], DivM.res (Except.o
     ((MonadPersistentLog.log w : VeilMultiExecM κ ε ρ σ PUnit) >>= fun _ => pure x)
       = fun _ s => [([w], DivM.res (Except.ok x, s))] := rfl
 
+/-- A pick and what follows it: the results of `k` for every candidate. -/
+def pickThen (xs : List τ) (k : τ → VeilMultiExecM κ ε ρ σ α) : VeilMultiExecM κ ε ρ σ α :=
+  fun r s => xs.flatMap fun x => k x r s
+
+@[multiExtractSimp] theorem opMap_eq_pickThen (xs : List τ) (k : τ → VeilMultiExecM κ ε ρ σ α) :
+    MonadFlatMap'.opMap xs k = pickThen xs k := rfl
+
+/-- The results of `f` for each element, in front of `acc`, in reverse. Most candidates of a pick
+fail a `require` and have no results. They cost nothing here, and an array with `List.flatMap`. -/
+@[specialize] def flatMapRev (f : τ → List β) : List τ → List β → List β
+  | [], acc => acc
+  | x :: xs, acc => match f x with
+    | [] => flatMapRev f xs acc
+    | y :: ys => flatMapRev f xs (ys.reverseAux (y :: acc))
+
+theorem flatMapRev_eq (f : τ → List β) (xs : List τ) (acc : List β) :
+    flatMapRev f xs acc = (xs.flatMap f).reverse ++ acc := by
+  induction xs generalizing acc with
+  | nil => rfl
+  | cons x xs ih => rw [flatMapRev]; split <;> simp_all [List.reverseAux_eq]
+
+@[inline] def pickThenImpl (xs : List τ) (k : τ → VeilMultiExecM κ ε ρ σ α) : VeilMultiExecM κ ε ρ σ α :=
+  fun r s => (flatMapRev (fun x => k x r s) xs []).reverse
+
+@[csimp] theorem pickThen_eq_pickThenImpl : @pickThen = @pickThenImpl := by
+  funext κ ε ρ σ τ α xs k r s
+  rw [pickThenImpl, flatMapRev_eq, List.append_nil, List.reverse_reverse, pickThen]
+
 end VeilMultiExecM
 
 end PreSimplifiedContinuationFacingPrimitives
