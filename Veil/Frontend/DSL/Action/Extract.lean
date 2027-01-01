@@ -639,6 +639,9 @@ def pickThen (xs : List τ) (k : τ → VeilMultiExecM κ ε ρ σ α) : VeilMul
 @[multiExtractSimp] theorem opMap_eq_pickThen (xs : List τ) (k : τ → VeilMultiExecM κ ε ρ σ α) :
     MonadFlatMap'.opMap xs k = pickThen xs k := rfl
 
+theorem pickThen_singleton (x : τ) (k : τ → VeilMultiExecM κ ε ρ σ α) : pickThen [x] k = k x := by
+  funext r s; simp [pickThen]
+
 /-- The results of `f` for each element, in front of `acc`, in reverse. Most candidates of a pick
 fail a `require` and have no results. They cost nothing here, and an array with `List.flatMap`. -/
 @[specialize] def flatMapRev (f : τ → List β) : List τ → List β → List β

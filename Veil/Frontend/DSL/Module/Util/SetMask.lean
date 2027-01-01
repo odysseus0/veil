@@ -16,7 +16,8 @@ system or property. It takes three steps:
 1. `unfoldActions` unfolds the actions, or the property, down to the questions they ask of a set. This is by definition.
 2. `maskStep?` and `coversStep?` recognize five such questions and rewrite each with a lemma of `State/SetMask.lean`:
    `∃` and `∀` over the elements of a set, `∀ x, r x → f x ∈ s`, `TSet.filter`, and the list of the elements to pick
-   from. `simp` puts the rewrites together, with their proof.
+   from. A question about a filtered set becomes one about the whole set first, so the filtered set is never built.
+   `simp` puts the rewrites together, with their proof.
 3. `elabMasks` adds the theorem `system_eq` or `property_eq`, that the result equals what it was given.
 
 The parts of a condition that don't mention the element, such as the ballot in "is there a 1a message for
@@ -190,6 +191,11 @@ private def useMask (ref : MaskRef) (baseName thm : Name) (c : MaskedCond) (e s 
       mkAppOptM thm #[none, none, some c.keyInst, none, some t, some c.cond, some ht, some s, some c.key]
     else mkAppOptM thm #[none, none, some c.keyInst, none, some t, some c.cond, none, some ht, some s, some c.key]
 
+/-- Rewrite the question `q` about `s`, if `s` is a filtered set, to one about the whole set. -/
+private def filterStep? (thm : Name) (e s q : Expr) : OptionT MetaM Simp.Result := do
+  let r ← rewriteBy e (← mkAppM thm #[s.getAppArgs[3]!, s.appArg!, q])
+  return { r with expr := ← Core.betaReduce r.expr }
+
 /-- Rewrite `e` if it is `∀ x, r x → f x ∈ s`. -/
 private def coversStep? (ref : MaskRef) (baseName : Name) (e : Expr) : OptionT MetaM Simp.Result := do
   let .forallE _ β (.forallE _ r (.app (.app (.app (.const ``Eq _) _) mem) (.const ``Bool.true _)) _) _ := e | failure
@@ -217,6 +223,7 @@ private def maskStep? (ref : MaskRef) (baseName : Name) (e : Expr) : OptionT Met
       let b := replaceVal (p.beta #[x]) x a
       if b.containsFVar x.fvarId! then failure
       mkLambdaFVars #[a] b
+    if s.isAppOfArity ``Veil.TSet.filter 5 then return ← filterStep? ``Veil.WordSet.exists_mem_filter e s q
     let c ← withLocalDeclD `a α fun a => abstractCond a (q.beta #[a])
     return ← useMask ref baseName ``Veil.WordSet.exists_mem_eq_meets c e s .ask
   -- `∀ x : { a // a ∈ s }, q x.val`
@@ -227,6 +234,7 @@ private def maskStep? (ref : MaskRef) (baseName : Name) (e : Expr) : OptionT Met
       if b.containsFVar x.fvarId! then failure
       unless ← Meta.isProp b do failure
       mkLambdaFVars #[a] b
+    if s.isAppOfArity ``Veil.TSet.filter 5 then return ← filterStep? ``Veil.WordSet.forall_mem_filter e s q
     let c ← withLocalDeclD `a α fun a => abstractCond a (q.beta #[a])
     return ← useMask ref baseName ``Veil.WordSet.forall_mem_eq_not_meets c e s .askNot
   -- `TSet.filter s p`
@@ -249,6 +257,19 @@ private def maskStep? (ref : MaskRef) (baseName : Name) (e : Expr) : OptionT Met
       abstractCond a b
     return ← useMask ref baseName ``Veil.WordSet.allValues_eq_maskedValues c e s .values
   failure
+
+/-- `veil_let x := a`, a pick from `[a]`, is a `let`. If `a` is a filtered `WordSet`, put it where it is
+asked, which is free. -/
+private def nameStep? (e : Expr) : OptionT MetaM Simp.Result := do
+  unless e.isAppOfArity ``Extract.VeilMultiExecM.pickThen 8 do failure
+  let some (_, a, l) := e.appFn!.appArg!.app3? ``List.cons | failure
+  unless l.isAppOf ``List.nil do failure
+  let prf ← mkAppM ``Extract.VeilMultiExecM.pickThen_singleton #[a, e.appArg!]
+  let k := e.appArg!
+  let filtered := a.isAppOfArity ``Veil.TSet.filter 5 && (← whnfR a.getAppArgs[1]!).isAppOf ``Veil.WordSet
+  let expr ← if filtered then Core.betaReduce (mkApp k a)
+    else pure <| .letE `x (← inferType a) a (k.beta #[.bvar 0]) true
+  return { expr, proof? := some (← mkExpectedTypeHint prf (← mkEq e expr)) }
 
 /-- Rewrite the loops in `e` to masks. The result carries a proof of `e = e'`. -/
 private partial def rewriteToMasks (ref : MaskRef) (baseName : Name) (e : Expr) : MetaM Simp.Result := do
@@ -280,7 +301,7 @@ private partial def rewriteToMasks (ref : MaskRef) (baseName : Name) (e : Expr) 
     -- The log is switched off during the search.
     if e.isAppOf ``MonadPersistentLog.log then return .done { expr := e }
     try
-      if let some r ← (coversStep? ref baseName e <|> maskStep? ref baseName e).run then return .visit r
+      if let some r ← (nameStep? e <|> coversStep? ref baseName e <|> maskStep? ref baseName e).run then return .visit r
     catch ex => trace[veil.setMask] "not a mask: {ex.toMessageData}"
     return .continue
   let (r, _) ← Simp.main e' ctx (methods := { pre })

@@ -177,6 +177,20 @@ theorem forall_mem_eq_not_meets {q : κ → α → Prop} [∀ k a, Decidable (¬
   simp only [mem_ofPred, decide_eq_true_eq, not_exists, not_and, Classical.not_not]
   exact ⟨fun h a ha => h ⟨a, mem_tset.mpr ha⟩, fun h ⟨a, ha⟩ => h a (mem_tset.mp ha)⟩
 
+theorem mem_filter_tset {s : WordSet α} {p : α → Bool} {a : α} : a ∈ TSet.filter s p ↔ a ∈ s ∧ p a = true := by
+  rw [mem_tset, mem_tset]
+  exact (mem_ofList (α := α)).trans (by rw [List.mem_filter, mem_toList])
+
+theorem exists_mem_filter (s : WordSet α) (p : α → Bool) (q : α → Prop) :
+    (∃ x : { a : α // a ∈ TSet.filter s p }, q x.val) = ∃ x : { a : α // a ∈ s }, p x.val = true ∧ q x.val :=
+  propext ⟨fun ⟨⟨a, h⟩, hq⟩ => have h := mem_filter_tset.mp h; ⟨⟨a, h.1⟩, h.2, hq⟩,
+    fun ⟨⟨a, h⟩, hp, hq⟩ => ⟨⟨a, mem_filter_tset.mpr ⟨h, hp⟩⟩, hq⟩⟩
+
+theorem forall_mem_filter (s : WordSet α) (p : α → Bool) (q : α → Prop) :
+    (∀ x : { a : α // a ∈ TSet.filter s p }, q x.val) = ∀ x : { a : α // a ∈ s }, p x.val = true → q x.val :=
+  propext ⟨fun h ⟨a, ha⟩ hp => h ⟨a, mem_filter_tset.mpr ⟨ha, hp⟩⟩,
+    fun h ⟨a, ha⟩ => have ha := mem_filter_tset.mp ha; h ⟨a, ha.1⟩ ha.2⟩
+
 /-- Ask what doesn't depend on `x` once, and not for every `x`. -/
 theorem forall_imp_const {β : Type u} {p : Prop} {q : β → Prop} : (∀ x, p → q x) ↔ (p → ∀ x, q x) :=
   ⟨fun h hp x => h x hp, fun h x hp => h hp x⟩
