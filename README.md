@@ -1,3 +1,116 @@
+# This fork: smaller states for `#model_check`
+
+A fork of [verse-lab/veil](https://github.com/verse-lab/veil). This branch is a small diff on top of its `main`. A spec
+says "a set of messages" or "a relation". Here the checker can store both as bits, and work on them with bit operations,
+in Veil's own search. The steps and the properties of the model stay as they are.
+
+Paxos with 3 acceptors, 3 values and `maxBallot := 2`, on one thread:
+
+| [`Examples/TLA/Paxos.lean`](Examples/TLA/Paxos.lean) | Time |
+|---|---|
+| Veil's `main` | 6.9 s |
+| sets as bits, and loops over them as masks | 2.1 s |
+| **and the other fields packed** | **1.7 s** |
+
+All of them find the same 362,361 states and no violation. Medians of seven whole runs of the compiled
+checker, in turns, on a shared 4-core Xeon at 2.1 GHz.
+
+## 1. A loop over a set becomes one bit operation
+
+Many guards ask something about a set of messages. Paxos has this one in `Phase2a`, shortened here:
+
+```lean
+require ¬ ∃ m ∈ msgs, m is a 2a message of ballot b
+```
+
+The search answers it by walking through `msgs`, in every state and for every `b`. When there are finitely many
+possible messages, the set can be stored as bits, one for each possible message. That alone doesn't remove the loop, and
+with the loops as written the bits take twice as long as the sorted list. But the condition is a set too, the set of all 2a messages of ballot `b`.
+So `#model_check` makes one mask for each `b` before the search starts, and the guard becomes
+
+```lean
+msgs &&& mask[b] = 0
+```
+
+The same goes for `∀ m ∈ msgs, …`, for `filter`, for picking a message that satisfies a condition, and for
+`∀ a ∈ Q, vote a v ∈ msgs`, "all of `Q` voted for `v`", where `msgs` has to cover the mask. The actions and the
+properties are both rewritten.
+
+**Use it** by naming `WordSet` in place of `OrdList`:
+
+```lean
+deriving instance Veil.FinEncodable for Msg   -- numbers the messages
+#model_check { …, MsgSet := WordSet _ } {}
+```
+
+**Where it helps.** The elements of the set come from a type with few enough values, and the actions keep asking about
+the set. Of the examples we have only measured a gain on Paxos. In `MultiPaxos` a message carries a whole set of votes, so there
+are too many possible messages. A condition with more than 4,096 values for the things it depends on stays a loop.
+
+**Where it is.**
+
+- [`WordSet`](Veil/Frontend/DSL/State/WordSet.lean) is the set, with 62 bits in each `Nat`. This Paxos has 244 possible
+  messages. In one `Nat` of 244 bits every operation allocates memory, and the masks were slower than the sorted list.
+- [`State/SetMask.lean`](Veil/Frontend/DSL/State/SetMask.lean) has the masks, and one lemma for each kind of loop. A mask
+  knows which of its words have a bit, and only those are compared.
+- [`Util/SetMask.lean`](Veil/Frontend/DSL/Module/Util/SetMask.lean) unfolds the actions and properties of the model that is
+  being checked, finds the loops and lets `simp` rewrite them with those lemmas. What doesn't depend on `x` is asked before
+  a loop over `x`. A question about `s.filter p` becomes one about `s`, so the filtered set is never built.
+
+## 2. The other fields are packed
+
+**Use it** by naming the packed types in the model, before `#gen_state`:
+
+```lean
+veil_set_field_representation relation Veil.BitVecAsFinset
+veil_set_field_representation function Veil.BitVecAsFinmap
+```
+
+Veil has both types already, and proves that they behave like a relation and a function. They were slow, because each
+read and write called the library for big numbers. A field with up to 62 bits is one unboxed `Nat`, and now a read is a
+shift and a mask.
+
+| Model | States | Packed, before | Arrays | **Packed, now** |
+|---|---|---|---|---|
+| Two-phase commit, 8 managers | 1,745,408 | 19 s | 5.9 s | **5.3 s** |
+| German's cache, 3 nodes, 2 values | 1,663,929 | 15 s | 5.1 s | **5.5 s** |
+
+So packed fields are about three times faster than they were. Against arrays they are 10% faster or slower in these two
+models, and about 20% faster in Paxos.
+
+**Where it doesn't help.** Every field needs a fixed number of values. About 12 of the 30 models in `Examples/TLA` have
+that, and the others have counters without a bound, or lists. A field with more than 62 bits is a big number again: in
+`BcastByz`, where nodes map to sets of messages, packing takes 1.5 s in place of 0.17 s. So it is a choice, not a default.
+
+## 3. Two changes to the search
+
+- **It is written against "a map" and "a list".** Its seen set is any `MapShard`, the class that the parallel search
+  already uses, and its list of states to visit any `SearchQueue`, five laws about membership. Its proofs use the laws
+  only. The options are `log` and `queue`, and the defaults are what was fixed before.
+- **A choice without results costs nothing** ([`Extract.lean`](Veil/Frontend/DSL/Action/Extract.lean)). Each choice of a pick
+  gives a list of next states, and most are empty because a `require` fails. This helps models with picks, with or without the
+  rest: 9% on `Bakery`, 5% on `MultiPaxos`, and nothing on `Raft` and `Percolator`.
+
+We also tried a flat hash table in place of `Std.HashMap`, and left it out. It gained 5% on two-phase commit and nothing on
+Paxos. Veil's seen set holds a 63-bit hash of each state, which `Std.HashMap` stores unboxed already.
+
+## What is proved
+
+**For each model,** the system that is searched equals the one that was written, as a theorem `system_eq` that Lean's
+kernel checks, and the same for each property, `property_eq`. For Paxos they depend only on `propext`, `Classical.choice`
+and `Quot.sound`. The packed types and the search keep Veil's own laws and theorems, proved again for the new code.
+
+**Only tested:** that the whole command gives the same answer. [`VeilTest/SetMask.lean`](VeilTest/SetMask.lean) compares the
+number of states and the counterexample on a model that has all of these loops, and checks that no loop over the messages
+is left in Paxos.
+
+To run the comparison: `lake build Veil Examples.TLA.Paxos && lake env lean Benchmarks/SetMask.lean`. With the two lines
+of part 2 in `Examples/TLA/Paxos.lean`, its third checker is the 1.7 s one.
+
+The commits can be read in order. This page is one of its own, so that it is easy to leave out.
+
+---
+
 # Veil: A Multi-Modal Verifier for Transition Systems
 
 <!-- [![Actions status](https://github.com/verse-lab/veil/actions/workflows/ci.yml/badge.svg)](https://github.com/verse-lab/veil/actions) -->
